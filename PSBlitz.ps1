@@ -578,7 +578,8 @@ function Format-XML {
 
 #Function to format exception messages
 function Format-ExceptionMsg {
-	$ErrorMessage = $error[0] 
+	param ([System.Management.Automation.ErrorRecord]$ErrorRecord = $error[0])
+	$ErrorMessage = $ErrorRecord
 	
 	[string]$ErrorMessageString = $ErrorMessage | Select-Object -ExpandProperty Exception | Select-Object -ExpandProperty Message
 	try {
@@ -614,19 +615,26 @@ function Format-ExceptionMsg {
 }
 #Function to return error messages in the catch block
 function Invoke-ErrMsg {
+	param ([System.Management.Automation.ErrorRecord]$ErrorRecord = $error[0])
 	$StepRunTime = (New-TimeSpan -Start $StepStart -End $StepEnd).TotalSeconds
 	$RunTime = [Math]::Round($StepRunTime, 2)
-	if ($RunTime -ge $CmdTimeout) {
+	$IsTimeout = $false
+	$Ex = $ErrorRecord.Exception
+	while ($Ex) {
+		if (($Ex -is [System.Data.SqlClient.SqlException]) -and ($Ex.Number -eq -2)) {
+			$IsTimeout = $true
+			break
+		}
+		$Ex = $Ex.InnerException
+	}
+	if ($IsTimeout) {
 		Write-Host @RedXTimeout
-		Write-PSBlitzDebug " - $RunTime seconds" 
-		$OutErr = Format-ExceptionMsg
-		Write-Host "  $OutErr" -fore Red	
 	} else {
 		Write-Host @RedX
-		Write-PSBlitzDebug " - $RunTime seconds" 
-		$OutErr = Format-ExceptionMsg
-		Write-Host "  $OutErr" -fore Red		
 	}
+	Write-PSBlitzDebug " - $RunTime seconds"
+	$OutErr = Format-ExceptionMsg $ErrorRecord
+	Write-Host "  $OutErr" -fore Red
 }
 function Get-FileIntegrity {
 	param (
@@ -673,10 +681,11 @@ function Add-LogRow {
 		[Parameter(Position = 1, Mandatory = $true)]
 		[string]$StepStatus,
 		[Parameter(Position = 2, Mandatory = $false)]
-		[string]$MoreInfo = ""
+		[string]$MoreInfo = "",
+		[System.Management.Automation.ErrorRecord]$ErrorRecord = $error[0]
 	)
 	$ExecTime = Get-ExecTime
-	$ErrMsg = Format-ExceptionMsg
+	$ErrMsg = Format-ExceptionMsg $ErrorRecord
 	$LogRow = $LogTbl.NewRow()
 	$LogRow.Step = $StepName
 	$LogRow.StartDate = $StepStart.ToString("yyyy-MM-dd HH:mm:ss")
@@ -796,9 +805,9 @@ function Invoke-PSBlitzQuery {
 				Add-LogRow $StepNameIn "Transient error, retrying" "Attempt $AttemptCount of $MaxRetries"
 				Start-Sleep -Seconds $RetryDelaySeconds
 			} else {
-				Invoke-ErrMsg
+				Invoke-ErrMsg $_
 				$script:StepOutcome = "Failure"
-				Add-LogRow $StepNameIn $script:StepOutcome
+				Add-LogRow $StepNameIn $script:StepOutcome -ErrorRecord $_
 				break
 			}
 		} finally {
@@ -961,9 +970,9 @@ function Convert-TableToHtml {
         
 		return $htmlTableOut
 	} catch {
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		if ($DebugInfo) {
-			Add-LogRow "->Convert data to HTML" "Failure"
+			Add-LogRow "->Convert data to HTML" "Failure" -ErrorRecord $_
 		}
 	}
 }
@@ -1040,9 +1049,9 @@ function Convert-QueryTableToHtml {
 		return $htmlTableOut
 	} catch {
 		#Write-Host " Error converting query table to HTML: $_" -ForegroundColor Red
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		if ($DebugInfo) {
-			Add-LogRow "->Convert query data to HTML" "Failure"
+			Add-LogRow "->Convert query data to HTML" "Failure" -ErrorRecord $_
 		}
 	}
 
@@ -1091,9 +1100,9 @@ function Export-PlansAndDeadlocks {
 				} catch {
 					#still exporting the file, but no longer formatting the XML and also loggin the error
 					Write-Host "  ->Error formatting XML for $FileName" -ForegroundColor Red
-					Invoke-ErrMsg
+					Invoke-ErrMsg $_
 					$DataTable.Rows[$RowNum][$XMLColName] | Set-Content -Path "$XMLFilePath" -Force
-					Add-LogRow "->Potentially malformed XML - $FileName" "Failure"
+					Add-LogRow "->Potentially malformed XML - $FileName" "Failure" -ErrorRecord $_
 				}
 			}
 			if ($FileNameFromColumn -eq $false) {
@@ -1110,7 +1119,7 @@ function Export-PlansAndDeadlocks {
 			Write-Host " - $RunTime seconds" -Fore Yellow
 		}
 	} catch {
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		#Write-Host " Error exporting deadlock and plan data: $_" -ForegroundColor Red
 	}
 }
@@ -1261,12 +1270,12 @@ function Convert-TableToExcel {
 		}
 		
 	} catch {
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		#Write-Host " Error converting table to Excel: $_" -ForegroundColor Red
 		Write-Host "  Debug Column: $script:DebugCol"
 		Write-Host "  Debug Value: $script:DebugValue"
 		if ($DebugInfo) {
-			Add-LogRow "->Write data to Excel worksheet" "Failure"
+			Add-LogRow "->Write data to Excel worksheet" "Failure" -ErrorRecord $_
 		}
 	}
 }
@@ -1619,13 +1628,6 @@ if (([string]::IsNullOrEmpty($ServerName)) -and (-not $GUI)) {
 		$pos = $ServerName.IndexOf(",")
 		$HostName = $ServerName.Substring(0, $pos)
 		$InstName = $ServerName -replace ",", "-"
-		if ($HostName -like "tcp:*") {
-			$HostName = $HostName -replace "tcp:", ""
-		}
-		if ($HostName -like ".") {
-			$pos = $HostName.IndexOf(".")
-			$HostName = $HostName.Substring(0, $pos)
-		}
 	} else	{
 		$InstName = $ServerName
 		$HostName = $ServerName
@@ -1633,9 +1635,8 @@ if (([string]::IsNullOrEmpty($ServerName)) -and (-not $GUI)) {
 	if ($HostName -like "tcp:*") {
 		$HostName = $HostName -replace "tcp:", ""
 	}
-	if ($HostName -like ".") {
-		$pos = $HostName.IndexOf(".")
-		$HostName = $HostName.Substring(0, $pos)
+	if ((-not $IsAzure) -and ($HostName -like "*.*") -and ($HostName -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) {
+		$HostName = $HostName.Split('.')[0]
 	}
 	#Return help menu if $ServerName is ? or Help
 	if ("?", "Help" -contains $ServerName) {
@@ -1768,6 +1769,12 @@ if (([string]::IsNullOrEmpty($ServerName)) -and (-not $GUI)) {
 		$InstName = $ServerName
 		$HostName = $ServerName
 	}
+	if ($HostName -like "tcp:*") {
+		$HostName = $HostName -replace "tcp:", ""
+	}
+	if ((-not $IsAzure) -and ($HostName -like "*.*") -and ($HostName -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) {
+		$HostName = $HostName.Split('.')[0]
+	}
 }
 
 ## did we get valid date time here?
@@ -1858,7 +1865,7 @@ if (($IsAzure -eq $false) -and ([string]::IsNullOrEmpty($ASDBName)) -and ($IsAzu
 		$StepEnd = Get-Date
 	} catch {
 		$StepEnd = Get-Date
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		$Help = Read-Host -Prompt "Need help?[Y/N]"
 		if ($Help -eq "Y") {
 			Get-PSBlitzHelp
@@ -1970,7 +1977,7 @@ try {
 	$StepEnd = Get-Date
 } catch {
 	$StepEnd = Get-Date
-	Invoke-ErrMsg
+	Invoke-ErrMsg $_
 	$Help = Read-Host -Prompt "Need help?[Y/N]"
 	if ($Help -eq "Y") {
 		Get-PSBlitzHelp
@@ -3512,8 +3519,8 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 						try {
 							Save-HtmlFile $html3 $HtmlFileName $HTMLOutDir $DebugInfo "Complete "
 						} catch {
-							Invoke-ErrMsg
-							Add-LogRow "->Write Complete HTML file" "Failure"
+							Invoke-ErrMsg $_
+							Add-LogRow "->Write Complete HTML file" "Failure" -ErrorRecord $_
 						}
 				
 					}
@@ -3527,8 +3534,8 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 						try {
 							Save-HtmlFile $html3 $HtmlFileName $HTMLOutDir $DebugInfo "Partial "
 						} catch {
-							Invoke-ErrMsg
-							Add-LogRow "->Write Partial HTML file" "Failure"
+							Invoke-ErrMsg $_
+							Add-LogRow "->Write Partial HTML file" "Failure" -ErrorRecord $_
 						}
 					}
 
