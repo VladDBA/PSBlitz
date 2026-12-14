@@ -737,11 +737,12 @@ function Invoke-PSBlitzQuery {
 		$TransientErrors += -2 
 	}
 
-	$script:PSBlitzSet = New-Object System.Data.DataSet
+
 	$AttemptCount = 0
 	$RetrySuccess = $false
 
 	while ($AttemptCount -le $MaxRetries -and -not $RetrySuccess) {
+		$script:PSBlitzSet = New-Object System.Data.DataSet
 		$AttemptCount++
 		$IBQConnection = New-Object System.Data.SqlClient.SqlConnection
 		$IBQConnection.ConnectionString = $ConnStringIn
@@ -800,9 +801,9 @@ function Invoke-PSBlitzQuery {
 
 			if ($IsTransient -and $AttemptCount -le $MaxRetries) {
 				Write-Host @RedX
-				Write-Host "  ->Transient error on attempt $AttemptCount/$MaxRetries. Retrying in $RetryDelaySeconds seconds..." -ForegroundColor Yellow -NoNewline
+				Write-Host "  ->Transient error. Retry $AttemptCount/$MaxRetries in $RetryDelaySeconds seconds..." -ForegroundColor Yellow -NoNewline
 				Write-PSBlitzDebug " - Attempt $AttemptCount failed (transient), retrying..."
-				Add-LogRow $StepNameIn "Transient error, retrying" "Attempt $AttemptCount of $MaxRetries"
+				Add-LogRow $StepNameIn "Transient error, retrying" "Retry $AttemptCount of $MaxRetries"
 				Start-Sleep -Seconds $RetryDelaySeconds
 			} else {
 				Invoke-ErrMsg $_
