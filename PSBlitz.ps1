@@ -169,12 +169,12 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Setting this parameter to 0 will skip the Query Store analysis step altogether.
 
 .PARAMETER QueryStoreIntervalStart
- Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm:ss'.
+ Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm'.
  If not specified, the script will get the top 20 queries from the past 7 days.
  If provided, the script will validate the format and use it as the lower bound for queries retrieved from Query Store.
 
 .PARAMETER QueryStoreIntervalEnd
- Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm:ss'.
+ Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm'.
  If -QueryStoreIntervalStart is provided and -QueryStoreIntervalEnd is not provided,
  it defaults to the current date and time.
  If provided, the script will validate the format and use it as the upper bound for queries retrieved from Query Store.
@@ -368,7 +368,7 @@ $ResourceList = @("PSBlitzOutput.xlsx", "spBlitz_NonSPLatest.sql", "spBlitzCache
 	"spBlitzWho_NonSPLatest.sql", "GetBlitzWhoData.sql", "GetInstanceInfo.sql", "GetTempDBUsageInfo.sql", 
 	"GetOpenTransactions.sql", "GetStatsInfoForWholeDB.sql", "GetIndexInfoForWholeDB.sql", "GetDbInfo.sql", 
 	"GetAzureSQLDBInfo.sql", "GetObjectsWithDangerousOptions.sql", "searchtable.js", "sorttable.js", "styles.css", 
-	"copy.js", "spQuickieStore_NonSPLatest.sql", "spBlitzBackups_NonSPLatest.sql", "GetQSStatus.sql", "dark-mode.js")
+	"copy.js", "spQuickieStore_NonSPLatest.sql", "spBlitzBackups_NonSPLatest.sql", "GetSecurityChecks.sql","GetQSStatus.sql", "dark-mode.js")
 
 ## we use these to make sure someone didn't modify the scripts in the Resources folder
 $storedHashes = @{
@@ -2240,9 +2240,9 @@ if ($ToHTML) {
 } else {
 	###Set output Excel name and destination
 	if (!([string]::IsNullOrEmpty($CheckDB))) {
-		$OutExcelFName = "Active_$InstName_$CheckDB.xlsx"
+		$OutExcelFName = "PSBlitzOutput_${InstName}_${CheckDB}.xlsx"
 	} else {
-		$OutExcelFName = "Active_$InstName.xlsx"
+		$OutExcelFName = "PSBlitzOutput_${InstName}.xlsx"
 	}
 	$OutExcelF = Join-Path -Path $OutDir -ChildPath $OutExcelFName
 	###Copy Excel template to output directory
@@ -4776,7 +4776,7 @@ finally {
 				} elseif ($File.Name -like "BlitzFirst_Storage*") {
 					$PageName = "Storage Stats"
 					$Description = "Database file usage and throughput since the last instance restart."
-					$Description += "<br><span class=`"$(if($Top3Waits -ge 10){"warnings-desc"}else{"additional-desc"})`">Highest average storage stall: $TopAvgStall milliseconds</span>"
+					$Description += "<br><span class=`"$(if($TopAvgStall -ge 10){"warnings-desc"}else{"additional-desc"})`">Highest average storage stall: $TopAvgStall milliseconds</span>"
 				} elseif ($File.Name -like "BlitzFirst_Waits*") {
 					$PageName = "Wait Stats"
 					$Description = "Instance-wide wait stats since last instance restart."
@@ -4849,7 +4849,7 @@ finally {
 					$Description += "all databases on the instance."
 				}
 				if ($HighestVLF -ge 300) {
-					$Description += "<br><span class=`"warning-desc`">High VLF count detected: $HighestVLF</span>"
+					$Description += "<br><span class=`"warnings-desc`">High VLF count detected: $HighestVLF</span>"
 				}
 			
 				$AdditionalInfo = ""
