@@ -47,12 +47,16 @@ DECLARE @xp_cmdshell_init_state BIT,
                     ELSE 'huh?'
                   END),
         @instance_name          NVARCHAR(128),
-        @version                TINYINT = ISNULL(CAST(SERVERPROPERTY('ProductMajorVersion') AS TINYINT), 0),
+        @machine_name           NVARCHAR(128) = CAST(SERVERPROPERTY('MachineName') AS NVARCHAR(128)),
+        /*ProductMajorVersion is NULL on older builds, so derive the major version from ProductVersion instead*/
+        @version                TINYINT = ISNULL(CAST(PARSENAME(CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(128)), 4) AS TINYINT), 0),
         @is_sysadmin            BIT = 0,
         @db_name                NVARCHAR(128),
         @quoted_db_name         NVARCHAR(130),
         @safe_for_ppc           BIT,
         @ext_rest_endpoint_enabled BIT = 0,
+        @clr_enabled            BIT = 0,
+        @clr_strict_security    BIT = 0,
         @error_message           NVARCHAR(4000),
         @engine_edition TINYINT = (SELECT CAST(SERVERPROPERTY('EngineEdition') AS TINYINT));
 
@@ -83,12 +87,34 @@ CREATE TABLE #Results
      [Findings Group] VARCHAR(60),
      [Finding]          NVARCHAR(200),
      [Database]       NVARCHAR(128),
-     [Details]        NVARCHAR(2000),
-     [Recommendation] NVARCHAR(1000),
-     [URL]            NVARCHAR(200),
+     [Details]        NVARCHAR(MAX),
+     [Recommendation] NVARCHAR(2000),
+     [URL]            NVARCHAR(400),
      [FindingHL] AS ISNULL(N'<a href=''' + [URL]
                + N''' target=''_blank''>' + [Finding] + N'</a>', [Finding])
   );
+
+/*Several checks silently return nothing (or false positives) without sysadmin, so make that visible up front*/
+IF ( @is_sysadmin = 0 )
+  BEGIN
+      INSERT INTO #Results
+                  ([Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Details],
+                   [Recommendation],
+                   [URL])
+      VALUES      (1,
+                   'Incomplete Results',
+                   N'Checks executed without sysadmin privileges',
+                   N'The security checks were executed as ' + QUOTENAME(SUSER_SNAME())
+                   + N', which is not a member of the sysadmin role.' + @crlf
+                   + N'The following checks are either skipped or may return incomplete results: local Administrators group membership, service account privileges,'
+                   + @crlf
+                   + N'weak password detection, failed login auditing and error log retention, SQL Server Agent jobs, and database level checks for databases the login cannot access.',
+                   N'Re-run the security checks using a login that is a member of the sysadmin role to get a complete picture.',
+                   NULL);
+  END;
 
 /*Password candidates*/
 IF OBJECT_ID('tempdb..#PassCandidates') IS NOT NULL
@@ -162,14 +188,26 @@ IF ( @OS = 'windows' )
               @local_admins_group_name      NVARCHAR(256),
               @sql_svc                      NVARCHAR(256),
               @sql_svc_account              NVARCHAR(256),
+              @sql_svc_account_norm         NVARCHAR(256),
               @sql_svc_is_admin             BIT = 0,
               @sql_svc_is_localsystem       BIT = 0,
               @sql_agent_svc                NVARCHAR(256),
               @sql_agent_svc_account        NVARCHAR(256),
+              @sql_agent_svc_account_norm   NVARCHAR(256),
               @sql_agent_svc_is_admin       BIT = 0,
               @sql_agent_svc_is_localsystem BIT = 0,
               @proxy_win_user               NVARCHAR(256) = NULL,
-              @could_not_get_local_admins   BIT = 0;
+              @proxy_win_user_norm          NVARCHAR(256) = NULL,
+              @could_not_get_local_admins   BIT = 0,
+              @default_engine_account       NVARCHAR(160),
+              @default_agent_account        NVARCHAR(160),
+              @xp_priority                  TINYINT,
+              @xp_finding                   NVARCHAR(200),
+              @xp_details                   NVARCHAR(MAX),
+              @xp_recommendation            NVARCHAR(2000),
+              @cmd                          NVARCHAR(300),
+              @first_member_id              INT,
+              @last_member_id               INT;
       DECLARE @LocalAdmins TABLE
         (
            [ID]              INT NOT NULL IDENTITY(1, 1),
@@ -177,42 +215,78 @@ IF ( @OS = 'windows' )
            [WinUserType]     NVARCHAR(8),
            [Privilege]       NVARCHAR(9),
            [MappedLoginName] NVARCHAR(256),
-           [PermissionPath]  NVARCHAR(256)
+           [PermissionPath]  NVARCHAR(256),
+           [NormalizedName]  NVARCHAR(1000)
         );
 
-      /*get sql server svc info */
-      SELECT @sql_svc = [servicename],
-             @sql_svc_account = [service_account],
-             @sql_svc_is_localsystem = CASE
-                                         WHEN LOWER([service_account]) IN ( N'localsystem', N'nt authority\system' ) THEN 1
-                                         ELSE 0
-                                       END
-      FROM   [sys].[dm_server_services]
-      WHERE  [servicename] LIKE N'SQL Server%'
-             AND [servicename] NOT LIKE N'SQL Server%Agent%';
+      /*default virtual accounts differ between default and named instances*/
+      IF SERVERPROPERTY('InstanceName') IS NULL
+        BEGIN
+            SELECT @default_engine_account = N'NT Service\MSSQLSERVER',
+                   @default_agent_account = N'NT Service\SQLSERVERAGENT';
+        END;
+      ELSE
+        BEGIN
+            SELECT @default_engine_account = N'NT Service\MSSQL$' + @instance_name,
+                   @default_agent_account = N'NT Service\SQLAgent$' + @instance_name;
+        END;
 
-      SELECT @sql_agent_svc = [servicename],
-             @sql_agent_svc_account = [service_account],
-             @sql_agent_svc_is_localsystem = CASE
-                                               WHEN LOWER([service_account]) IN ( N'localsystem', N'nt authority\system' ) THEN 1
-                                               ELSE 0
-                                             END
-      FROM   [sys].[dm_server_services]
-      WHERE  [servicename] LIKE N'SQL Server%Agent%';
+      /*get sql server svc info - requires VIEW SERVER STATE, so it can fail for non-sysadmin callers*/
+      BEGIN TRY
+          SELECT @sql_svc = [servicename],
+                 @sql_svc_account = [service_account],
+                 @sql_svc_is_localsystem = CASE
+                                             WHEN LOWER([service_account]) IN ( N'localsystem', N'nt authority\system' ) THEN 1
+                                             ELSE 0
+                                           END
+          FROM   [sys].[dm_server_services]
+          WHERE  [servicename] LIKE N'SQL Server%'
+                 AND [servicename] NOT LIKE N'SQL Server%Agent%';
+
+          SELECT @sql_agent_svc = [servicename],
+                 @sql_agent_svc_account = [service_account],
+                 @sql_agent_svc_is_localsystem = CASE
+                                                   WHEN LOWER([service_account]) IN ( N'localsystem', N'nt authority\system' ) THEN 1
+                                                   ELSE 0
+                                                 END
+          FROM   [sys].[dm_server_services]
+          WHERE  [servicename] LIKE N'SQL Server%Agent%';
+      END TRY
+      BEGIN CATCH
+          SET @error_message = ERROR_MESSAGE();
+      END CATCH;
+
+      /*local accounts show up as "user" via net localgroup and as "HOST\user" via xp_logininfo,
+      while service accounts can be configured as ".\user" or "HOST\user" - normalize all of them to "user" for comparisons*/
+      SELECT @sql_svc_account_norm = LOWER(CASE
+                                             WHEN @sql_svc_account LIKE N'.\%' THEN SUBSTRING(@sql_svc_account, 3, 256)
+                                             WHEN LEFT(@sql_svc_account, LEN(@machine_name) + 1) = @machine_name + N'\' THEN SUBSTRING(@sql_svc_account, LEN(@machine_name) + 2, 256)
+                                             ELSE @sql_svc_account
+                                           END),
+             @sql_agent_svc_account_norm = LOWER(CASE
+                                                   WHEN @sql_agent_svc_account LIKE N'.\%' THEN SUBSTRING(@sql_agent_svc_account, 3, 256)
+                                                   WHEN LEFT(@sql_agent_svc_account, LEN(@machine_name) + 1) = @machine_name + N'\' THEN SUBSTRING(@sql_agent_svc_account, LEN(@machine_name) + 2, 256)
+                                                   ELSE @sql_agent_svc_account
+                                                 END);
 
       SELECT @xp_cmdshell_init_state = COUNT(1)
       FROM   sys.[configurations]
       WHERE  [name] = 'xp_cmdshell'
              AND [value_in_use] = 1;
 
-      /*if xp_cmdshell is enabled, we're doing some more checks*/
-      IF ( @xp_cmdshell_init_state = 1 AND @is_sysadmin = 1 )
+      /*
+      Build the list of local Administrators group members. Both options require sysadmin.
+      Preferred: xp_cmdshell when it's already enabled (no side effects).
+      Fallback: temporarily create the BUILTIN\Administrators login inside a transaction, use xp_logininfo, then roll back.
+      */
+      IF ( @is_sysadmin = 0 )
         BEGIN
-            SELECT @has_proxy_account = COUNT(1)
-            FROM   sys.[credentials]
-            WHERE  [name] = N'##xp_cmdshell_proxy_account##';
+            SET @could_not_get_local_admins = 1;
+        END;
 
-        /*xp_cmdshell is already enabled, might as well use it to get the list of local admins*/
+      IF ( @xp_cmdshell_init_state = 1
+           AND @is_sysadmin = 1 )
+        BEGIN
             /*detect the administrators group based on SID so we don't have issues with different languages*/
             IF OBJECT_ID('tempdb..#LocalAdminGroupName') IS NOT NULL
               BEGIN
@@ -221,150 +295,320 @@ IF ( @OS = 'windows' )
 
             CREATE TABLE #LocalAdminGroupName
               (
+                 [ID]        INT NOT NULL IDENTITY(1, 1),
                  [GroupName] NVARCHAR(1000)
               );
-            DECLARE @cmd NVARCHAR(300);
-            SET @cmd = N'wmic group where "sid=''S-1-5-32-544''" get name /format:list'
+
+            SET @cmd = N'wmic group where "sid=''S-1-5-32-544''" get name /format:list';
 
             INSERT INTO #LocalAdminGroupName
+                        ([GroupName])
             EXEC /**/xp_cmdshell/**/ @cmd/* added comments around command since some 
             firewalls block this string TL 20210221 */;
 
+            /*the relevant row has the format Name=Administrators, the rest is noise*/
             SELECT @local_admins_group_name = REPLACE(REPLACE(RTRIM(LTRIM([GroupName])), NCHAR(13), N''), NCHAR(10), N'')
             FROM   #LocalAdminGroupName
-            WHERE  [GroupName] LIKE N'%=%'; /*the relevant row has the format Name=Administrators, the rest is noise*/
+            WHERE  [GroupName] LIKE N'%Name=%';
 
-            SELECT @local_admins_group_name = SUBSTRING(@local_admins_group_name, CHARINDEX(N'=', @local_admins_group_name)
-                                                                                  + 1, LEN(@local_admins_group_name));
-            /*fallback*/
-            IF @local_admins_group_name IS NULL OR @local_admins_group_name = N''
+            SELECT @local_admins_group_name = SUBSTRING(@local_admins_group_name, CHARINDEX(N'=', @local_admins_group_name) + 1, LEN(@local_admins_group_name));
+
+            /*wmic has been removed from recent Windows builds, so fall back to PowerShell*/
+            IF ( @local_admins_group_name IS NULL
+                  OR @local_admins_group_name = N'' )
+              BEGIN
+                  TRUNCATE TABLE #LocalAdminGroupName;
+
+                  SET @cmd = N'powershell -NoProfile -NonInteractive -Command "(Get-LocalGroup -SID S-1-5-32-544).Name"';
+
+                  INSERT INTO #LocalAdminGroupName
+                              ([GroupName])
+                  EXEC /**/xp_cmdshell/**/ @cmd;
+
+                  /*a successful call returns exactly one non-empty line, anything else is an error message*/
+                  IF ( (SELECT COUNT(1)
+                        FROM   #LocalAdminGroupName
+                        WHERE  [GroupName] IS NOT NULL) = 1 )
+                    BEGIN
+                        SELECT @local_admins_group_name = REPLACE(REPLACE(RTRIM(LTRIM([GroupName])), NCHAR(13), N''), NCHAR(10), N'')
+                        FROM   #LocalAdminGroupName
+                        WHERE  [GroupName] IS NOT NULL;
+                    END;
+              END;
+
+            /*final fallback*/
+            IF ( @local_admins_group_name IS NULL
+                  OR @local_admins_group_name = N'' )
               BEGIN
                   SET @local_admins_group_name = N'Administrators';
               END;
-            
-            SET @cmd = N'net localgroup ' + @local_admins_group_name;
+
+            SET @cmd = N'net localgroup "' + @local_admins_group_name + N'"';
 
             INSERT INTO @LocalAdmins
                         ([WinUserName])
             EXEC /**/xp_cmdshell/**/ @cmd /* added comments around command since some 
             firewalls block this string TL 20210221 */;
 
-            /*clean results*/
-            DELETE FROM @LocalAdmins
-            WHERE  [ID] >= (SELECT MAX([ID]) - 2
-                          FROM   @LocalAdmins);
+            /*the members list sits between the dashed separator line and the status message that precedes the first empty line*/
+            SELECT @first_member_id = MIN([ID])
+            FROM   @LocalAdmins
+            WHERE  [WinUserName] LIKE N'----%';
 
-            DELETE FROM @LocalAdmins
-            WHERE  [ID] <= 6;
+            SELECT @last_member_id = MIN([ID]) - 2
+            FROM   @LocalAdmins
+            WHERE  [ID] > @first_member_id
+                   AND [WinUserName] IS NULL;
 
-            /*if we're using a proxy account: is it a local admin? what's the win user name?*/
-            IF ( @has_proxy_account = 1 )
+            IF ( @first_member_id IS NULL
+                  OR @last_member_id IS NULL
+                  OR @last_member_id <= @first_member_id )
               BEGIN
-                  SELECT @proxy_is_admin = CASE
-                                             WHEN [la].[WinUserName] IS NULL THEN 0
-                                             ELSE 1
-                                           END,
-                         @proxy_win_user = [c].[credential_identity]
-                  FROM   sys.[credentials] AS [c]
-                         LEFT JOIN @LocalAdmins AS [la]
-                                ON LOWER([c].[credential_identity]) = LOWER([la].[WinUserName])
-                  WHERE  [c].[name] = N'##xp_cmdshell_proxy_account##';
+                  SET @could_not_get_local_admins = 1;
+
+                  DELETE FROM @LocalAdmins;
+              END;
+            ELSE
+              BEGIN
+                  DELETE FROM @LocalAdmins
+                  WHERE  [ID] <= @first_member_id
+                          OR [ID] > @last_member_id;
+
+                  UPDATE @LocalAdmins
+                  SET    [WinUserName] = RTRIM(LTRIM([WinUserName]));
               END;
 
+            DROP TABLE #LocalAdminGroupName;
+        END; /*xp_cmdshell enabled*/
+
+      IF ( @xp_cmdshell_init_state = 0
+           AND @is_sysadmin = 1 )
+        BEGIN
+            /*if xp_cmdshell isn't enabled, we'll be a bit sneaky about seeing who is in the local admin group*/
+            BEGIN TRY
+                BEGIN TRANSACTION;
+
+                IF NOT EXISTS (SELECT 1
+                               FROM   sys.[server_principals]
+                               WHERE  LOWER([name]) = N'builtin\administrators')
+                  BEGIN
+                      CREATE LOGIN [BUILTIN\Administrators] FROM WINDOWS WITH DEFAULT_DATABASE = [master];
+                  END;
+
+                INSERT @LocalAdmins
+                       ([WinUserName],
+                        [WinUserType],
+                        [Privilege],
+                        [MappedLoginName],
+                        [PermissionPath])
+                EXECUTE xp_logininfo
+                  'BUILTIN\Administrators',
+                  'members';
+            END TRY
+            BEGIN CATCH
+                SET @could_not_get_local_admins = 1;
+
+                DELETE FROM @LocalAdmins;
+            END CATCH;
+
+            IF @@TRANCOUNT > 0
+              BEGIN
+                  ROLLBACK TRANSACTION;
+              END;
+        END; /*xp_cmdshell disabled*/
+
+      UPDATE @LocalAdmins
+      SET    [NormalizedName] = LOWER(CASE
+                                        WHEN [WinUserName] LIKE N'.\%' THEN SUBSTRING([WinUserName], 3, 1000)
+                                        WHEN LEFT([WinUserName], LEN(@machine_name) + 1) = @machine_name + N'\' THEN SUBSTRING([WinUserName], LEN(@machine_name) + 2, 1000)
+                                        ELSE [WinUserName]
+                                      END);
+
+      /* at this point we either have a list of members of the local admin group or we know that we couldn't get it */
+      IF ( @could_not_get_local_admins = 0 )
+        BEGIN
             IF ( @sql_svc_is_localsystem = 0 )
               BEGIN
-                  SELECT @sql_svc_is_admin = COUNT(1)
-                  FROM   @LocalAdmins
-                  WHERE  LOWER([WinUserName]) = LOWER(@sql_svc_account);
+                  SELECT @sql_svc_is_admin = CASE
+                                               WHEN EXISTS (SELECT 1
+                                                            FROM   @LocalAdmins
+                                                            WHERE  [NormalizedName] = @sql_svc_account_norm) THEN 1
+                                               ELSE 0
+                                             END;
               END;
 
-            IF ( @sql_agent_svc IS NOT NULL
+            IF ( @sql_agent_svc_account IS NOT NULL
                  AND @sql_agent_svc_is_localsystem = 0 )
               BEGIN
-                  SELECT @sql_agent_svc_is_admin = COUNT(1)
-                  FROM   @LocalAdmins
-                  WHERE  LOWER([WinUserName]) = LOWER(@sql_agent_svc_account);
+                  SELECT @sql_agent_svc_is_admin = CASE
+                                                     WHEN EXISTS (SELECT 1
+                                                                  FROM   @LocalAdmins
+                                                                  WHERE  [NormalizedName] = @sql_agent_svc_account_norm) THEN 1
+                                                     ELSE 0
+                                                   END;
               END;
-
-            /*at this point we can start writing xp_cmdshell findings to the results table*/
-            SELECT @sql = N'SELECT ''Remote Code Execution'','
-                          + CASE
-                              WHEN 1 IN ( @sql_svc_is_admin, @sql_svc_is_localsystem )
-                                   AND @has_proxy_account = 1
-                                   AND @proxy_is_admin = 0 THEN N'1, N''xp_cmdshell enabled - sysadmin privileged OS access'', N''xp_cmdshell is enabled with the proxy account '
-                                                                + QUOTENAME(@proxy_win_user, N'"')
-                                                                + N' configured for non-sysadmin users, which does not appear to be a member of the local Administrators group.'
-                                                                + @crlf
-                                                                + N'However, sysadmin members always bypass the proxy and execute xp_cmdshell as the SQL Server service account '
-                                                                + QUOTENAME(@sql_svc_account, N'"')
-                                                                + N' which is '
-                                                                + CASE
-                                                                    WHEN @sql_svc_is_admin = 1 THEN N'a member of the local Administrators group - meaning any sysadmin can do anything on the host via xp_cmdshell.'
-                                                                    WHEN @sql_svc_is_localsystem = 1 THEN N'the most powerful Windows account - meaning any sysadmin can do absolutely anything on the host via xp_cmdshell.'
-                                                                  END
-                                                                + @crlf
-                                                                + N''',''See service account related findings for specific recommendations.'
-                              WHEN
-                            (
-                              1 IN ( @sql_svc_is_admin, @sql_svc_is_localsystem )
-                              AND @has_proxy_account = 0
-                             )
-                             OR @proxy_is_admin = 1 THEN N'1, N''xp_cmdshell enabled - privileged OS access'', N''xp_cmdshell is enabled and interacting with the OS as the '
-                                                         + ISNULL(N'proxy account '+ QUOTENAME(@proxy_win_user, N'"'), N'SQL Server service account '+QUOTENAME(@sql_svc_account, N'"'))
-                                                         + @crlf + N'which is '
-                                                         + CASE
-                                                             WHEN 1 IN ( @sql_svc_is_admin, @proxy_is_admin ) THEN N'a member of the local Administrators group - meaning that anyone who can use xp_cmdshell can do anything on the host.'
-                                                             WHEN @sql_svc_is_localsystem = 1
-                                                                  AND @has_proxy_account = 0 THEN 'the most powerful Windows account - meaning that anyone who can use xp_cmdshell can do absolutely anything on the host.'
-                                                           END
-                                                         + CASE
-                                                             WHEN @has_proxy_account = 1 THEN N''',''Disable xp_cmdshell. If you really need it, remove '
-                                                                                              + QUOTENAME(@proxy_win_user, N'"')
-                                                                                              + N' from the local Administrators group,'
-                                                                                              + @crlf
-                                                                                              + 'limit OS level permissions and ensure thorough control and audit of the executed code.'
-                                                             ELSE N''',''If you really need xp_cmdshell, configure it with a proxy account, limited OS level permissions and thorough control and audit of the executed code.'
-                                                                  + @crlf
-                                                                  + N'See service account related findings for specific recommendations.'
-                                                           END
-                              WHEN @has_proxy_account = 0
-                                   AND @sql_svc_is_admin = 0
-                                   AND @sql_svc_is_localsystem = 0 THEN N'2, N''xp_cmdshell enabled - SQL Server service account'', N''xp_cmdshell is enabled and interacting with the OS as the '
-                                                                        + N'SQL Server service account '
-                                                                        + QUOTENAME(@sql_svc_account, N'"') + @crlf
-                                                                        + N'which does not appear to be a member of the local Administrators group.'
-                                                                        + @crlf
-                                                                        + N'Anyone who can use xp_cmdshell will interact with the same permissions as the service account.'
-                                                                        + @crlf
-                                                                        + N'This means they will also be able to read/modify/delete database and backup files belonging to this instance.'','
-                                                                        + @crlf
-                                                                        + N'''If you really need xp_cmdshell, configure it with a proxy account, limited OS level permissions and thorough control and audit of the executed code.'
-                              WHEN @has_proxy_account = 1
-                                   AND @proxy_is_admin = 0 THEN N'3, N''xp_cmdshell enabled - proxy account'', N''xp_cmdshell is enabled and interacting with the OS as the '
-                                                                + N'proxy account '
-                                                                + QUOTENAME(@proxy_win_user, N'"') + @crlf
-                                                                + N' which does not appear to be a member of the local Administrators group.'
-                                                                + @crlf
-                                                                + N'Note: sysadmin members bypass the proxy account and always execute xp_cmdshell as the SQL Server service account '
-                                                                + QUOTENAME(@sql_svc_account, N'"')
-                                                                + N', which has read/write access to database and backup files.'','
-                                                                + @crlf
-                                                                + N'''You should still make sure that the proxy account has very limited permissions and file system access,'
-                                                                + @crlf
-                                                                + N'and you have full control and audit of the code that gets executed via xp_cmdshell.'
-                            END
-                          + N''',''https://vladdba.com/xp-cmdshell''';
-
+        END;
+      ELSE IF ( @is_sysadmin = 1 )
+        BEGIN
             INSERT INTO #Results
-                        ([Findings Group],
-                         [Priority],
+                        ([Priority],
+                         [Findings Group],
                          [Finding],
                          [Details],
                          [Recommendation],
                          [URL])
-            EXEC sp_executesql
-              @sql;
-            /*if we a proxy account is set up then check if low-priv users have execute on xp_cmdshell*/
+            VALUES      (3,
+                         'Check Failed',
+                         N'Could not enumerate local Administrators group members',
+                         N'The members of the Windows local Administrators group could not be retrieved via '
+                         + CASE
+                             WHEN @xp_cmdshell_init_state = 1 THEN N'xp_cmdshell (net localgroup).'
+                             ELSE N'xp_logininfo (creating the BUILTIN\Administrators login is likely blocked by a DDL trigger or policy).'
+                           END + @crlf
+                         + N'Findings that depend on this information (local admins, service accounts being local admins, xp_cmdshell privilege level) are incomplete.',
+                         N'Manually review the members of the local Administrators group on the host and check if the SQL Server service accounts are among them.',
+                         N'https://vladdba.com/AdministratorsToSysadmin');
+        END;
+
+      /*xp_cmdshell findings*/
+      IF ( @xp_cmdshell_init_state = 1 )
+        BEGIN
+            SELECT @has_proxy_account = COUNT(1)
+            FROM   sys.[credentials]
+            WHERE  [name] = N'##xp_cmdshell_proxy_account##';
+
+            IF ( @has_proxy_account = 1 )
+              BEGIN
+                  SELECT @proxy_win_user = [credential_identity]
+                  FROM   sys.[credentials]
+                  WHERE  [name] = N'##xp_cmdshell_proxy_account##';
+
+                  SET @proxy_win_user_norm = LOWER(CASE
+                                                     WHEN @proxy_win_user LIKE N'.\%' THEN SUBSTRING(@proxy_win_user, 3, 256)
+                                                     WHEN LEFT(@proxy_win_user, LEN(@machine_name) + 1) = @machine_name + N'\' THEN SUBSTRING(@proxy_win_user, LEN(@machine_name) + 2, 256)
+                                                     ELSE @proxy_win_user
+                                                   END);
+
+                  SELECT @proxy_is_admin = CASE
+                                             WHEN EXISTS (SELECT 1
+                                                          FROM   @LocalAdmins
+                                                          WHERE  [NormalizedName] = @proxy_win_user_norm) THEN 1
+                                             ELSE 0
+                                           END;
+              END;
+
+            IF ( 1 IN ( @sql_svc_is_admin, @sql_svc_is_localsystem )
+                 AND @has_proxy_account = 1
+                 AND @proxy_is_admin = 0 )
+              BEGIN
+                  SELECT @xp_priority = 1,
+                         @xp_finding = N'xp_cmdshell enabled - sysadmin privileged OS access',
+                         @xp_details = N'xp_cmdshell is enabled with the proxy account '
+                                       + QUOTENAME(@proxy_win_user, N'"')
+                                       + N' configured for non-sysadmin users, which '
+                                       + CASE
+                                           WHEN @could_not_get_local_admins = 1 THEN N'may or may not be a member of the local Administrators group (membership could not be verified).'
+                                           ELSE N'does not appear to be a member of the local Administrators group.'
+                                         END
+                                       + @crlf
+                                       + N'However, sysadmin members always bypass the proxy and execute xp_cmdshell as the SQL Server service account '
+                                       + QUOTENAME(ISNULL(@sql_svc_account, N'unknown'), N'"')
+                                       + N' which is '
+                                       + CASE
+                                           WHEN @sql_svc_is_admin = 1 THEN N'a member of the local Administrators group - meaning any sysadmin can do anything on the host via xp_cmdshell.'
+                                           ELSE N'the most powerful Windows account - meaning any sysadmin can do absolutely anything on the host via xp_cmdshell.'
+                                         END,
+                         @xp_recommendation = N'See service account related findings for specific recommendations.';
+              END;
+            ELSE IF ( ( 1 IN ( @sql_svc_is_admin, @sql_svc_is_localsystem )
+                        AND @has_proxy_account = 0 )
+                       OR @proxy_is_admin = 1 )
+              BEGIN
+                  SELECT @xp_priority = 1,
+                         @xp_finding = N'xp_cmdshell enabled - privileged OS access',
+                         @xp_details = N'xp_cmdshell is enabled and interacting with the OS as the '
+                                       + CASE
+                                           WHEN @has_proxy_account = 1 THEN N'proxy account ' + QUOTENAME(@proxy_win_user, N'"')
+                                           ELSE N'SQL Server service account ' + QUOTENAME(ISNULL(@sql_svc_account, N'unknown'), N'"')
+                                         END
+                                       + @crlf + N'which is '
+                                       + CASE
+                                           WHEN 1 IN ( @sql_svc_is_admin, @proxy_is_admin ) THEN N'a member of the local Administrators group - meaning that anyone who can use xp_cmdshell can do anything on the host.'
+                                           ELSE N'the most powerful Windows account - meaning that anyone who can use xp_cmdshell can do absolutely anything on the host.'
+                                         END,
+                         @xp_recommendation = CASE
+                                                WHEN @has_proxy_account = 1 THEN N'Disable xp_cmdshell. If you really need it, remove '
+                                                                                 + QUOTENAME(@proxy_win_user, N'"')
+                                                                                 + N' from the local Administrators group,'
+                                                                                 + @crlf
+                                                                                 + N'limit OS level permissions and ensure thorough control and audit of the executed code.'
+                                                ELSE N'If you really need xp_cmdshell, configure it with a proxy account, limited OS level permissions and thorough control and audit of the executed code.'
+                                                     + @crlf
+                                                     + N'See service account related findings for specific recommendations.'
+                                              END;
+              END;
+            ELSE IF ( @could_not_get_local_admins = 1 )
+              BEGIN
+                  SELECT @xp_priority = 2,
+                         @xp_finding = N'xp_cmdshell enabled',
+                         @xp_details = N'xp_cmdshell is enabled and interacting with the OS as the '
+                                       + CASE
+                                           WHEN @has_proxy_account = 1 THEN N'proxy account ' + QUOTENAME(@proxy_win_user, N'"') + N' for non-sysadmin users and as the SQL Server service account '
+                                                                            + QUOTENAME(ISNULL(@sql_svc_account, N'unknown'), N'"') + N' for sysadmin members.'
+                                           ELSE N'SQL Server service account ' + QUOTENAME(ISNULL(@sql_svc_account, N'unknown'), N'"') + N'.'
+                                         END
+                                       + @crlf
+                                       + N'Local Administrators group membership could not be verified, so the actual level of OS access is unknown.'
+                                       + @crlf
+                                       + N'Anyone who can use xp_cmdshell will interact with the OS with the same permissions as the account it runs under.',
+                         @xp_recommendation = N'If you really need xp_cmdshell, configure it with a proxy account, limited OS level permissions and thorough control and audit of the executed code.'
+                                              + @crlf
+                                              + N'Verify that neither the service account nor the proxy account are members of the local Administrators group.';
+              END;
+            ELSE IF ( @has_proxy_account = 0 )
+              BEGIN
+                  SELECT @xp_priority = 2,
+                         @xp_finding = N'xp_cmdshell enabled - SQL Server service account',
+                         @xp_details = N'xp_cmdshell is enabled and interacting with the OS as the SQL Server service account '
+                                       + QUOTENAME(ISNULL(@sql_svc_account, N'unknown'), N'"') + @crlf
+                                       + N'which does not appear to be a member of the local Administrators group.'
+                                       + @crlf
+                                       + N'Anyone who can use xp_cmdshell will interact with the same permissions as the service account.'
+                                       + @crlf
+                                       + N'This means they will also be able to read/modify/delete database and backup files belonging to this instance.',
+                         @xp_recommendation = N'If you really need xp_cmdshell, configure it with a proxy account, limited OS level permissions and thorough control and audit of the executed code.';
+              END;
+            ELSE
+              BEGIN
+                  SELECT @xp_priority = 3,
+                         @xp_finding = N'xp_cmdshell enabled - proxy account',
+                         @xp_details = N'xp_cmdshell is enabled and interacting with the OS as the proxy account '
+                                       + QUOTENAME(@proxy_win_user, N'"') + @crlf
+                                       + N'which does not appear to be a member of the local Administrators group.'
+                                       + @crlf
+                                       + N'Note: sysadmin members bypass the proxy account and always execute xp_cmdshell as the SQL Server service account '
+                                       + QUOTENAME(ISNULL(@sql_svc_account, N'unknown'), N'"')
+                                       + N', which has read/write access to database and backup files.',
+                         @xp_recommendation = N'You should still make sure that the proxy account has very limited permissions and file system access,'
+                                              + @crlf
+                                              + N'and you have full control and audit of the code that gets executed via xp_cmdshell.';
+              END;
+
+            INSERT INTO #Results
+                        ([Priority],
+                         [Findings Group],
+                         [Finding],
+                         [Details],
+                         [Recommendation],
+                         [URL])
+            VALUES      (@xp_priority,
+                         'Remote Code Execution',
+                         @xp_finding,
+                         @xp_details,
+                         @xp_recommendation,
+                         N'https://vladdba.com/xp-cmdshell');
+
+            /*if a proxy account is set up then check if low-priv users have execute on xp_cmdshell*/
             IF ( @has_proxy_account = 1 )
               BEGIN
                   INSERT INTO #Results
@@ -375,65 +619,34 @@ IF ( @OS = 'windows' )
                                [Details],
                                [Recommendation],
                                [URL])
-                  SELECT 1, DB_NAME(),
+                  SELECT 1,
+                         N'master',
                          'Excessive Privileges',
                          N'Execute permission on xp_cmdshell',
-                         N'The database user ' + QUOTENAME([dp].[name]) 
-                         + N' has explicit EXECUTE permission on xp_cmdshell' 
-                         + CASE 
-                              WHEN [perm].[state] = 'W' THEN N' (WITH GRANT OPTION)' 
-                              ELSE N'.' 
+                         N'The database user ' + QUOTENAME([dp].[name])
+                         + N' has explicit EXECUTE permission on xp_cmdshell'
+                         + CASE
+                             WHEN [perm].[state] = 'W' THEN N' (WITH GRANT OPTION).'
+                             ELSE N'.'
                            END
                          + @crlf
                          + N'Users with EXECUTE permission on xp_cmdshell will interact with the OS as ' + QUOTENAME(@proxy_win_user, N'"') + N'.'
                          + @crlf
                          + N'The only guardrail in this case is the level of privilege that the proxy account has at the OS level.',
-                         N'Revoke the EXECUTE permission on xp_cmdshell from '+ QUOTENAME([dp].[name]) + N' and, if xp_cmdshell is really needed,'
+                         N'Revoke the EXECUTE permission on xp_cmdshell from ' + QUOTENAME([dp].[name]) + N' and, if xp_cmdshell is really needed,'
                          + @crlf
-                         + N' ensure you have full control over the code that '+ QUOTENAME([dp].[name]) + N' can run via xp_cmdshell.',
+                         + N' ensure you have full control over the code that ' + QUOTENAME([dp].[name]) + N' can run via xp_cmdshell.',
                          N'https://vladdba.com/xp-cmdshell'
-                  FROM [sys].[database_permissions] [perm]
-                       INNER JOIN [sys].[database_principals] [dp] 
-                             ON [perm].[grantee_principal_id] = [dp].[principal_id]
-                  WHERE [perm].[type] = 'EX'
-                    AND [perm].[state] IN ('G', 'W')
-                    AND OBJECT_NAME([perm].[major_id]) = N'xp_cmdshell';
+                  FROM   master.sys.[database_permissions] [perm]
+                         INNER JOIN master.sys.[database_principals] [dp]
+                                 ON [perm].[grantee_principal_id] = [dp].[principal_id]
+                  WHERE  [perm].[class] = 1
+                         AND [perm].[type] = 'EX'
+                         AND [perm].[state] IN ( 'G', 'W' )
+                         AND [perm].[major_id] = OBJECT_ID(N'master.sys.xp_cmdshell');
               END;
-        END; /*xp_cmdshell enabled*/
+        END; /*xp_cmdshell findings*/
 
-      IF ( @xp_cmdshell_init_state = 0 )
-        BEGIN
-            /*if xp_cmdshell isn't enabled, we'll be a bit sneaky about seeing who is in the local admin group*/
-            BEGIN TRANSACTION;
-
-            IF NOT EXISTS (SELECT 1
-                           FROM   sys.[server_principals]
-                           WHERE  LOWER([name]) = N'builtin\administrators')
-              BEGIN
-                  BEGIN TRY
-                      CREATE LOGIN [BUILTIN\Administrators] FROM WINDOWS WITH DEFAULT_DATABASE = [master];
-                  END TRY
-                  BEGIN CATCH
-                      SET @could_not_get_local_admins = 1;
-                      RAISERROR ('Could not create BUILTIN\Administrators login',1,1) WITH NOWAIT;
-                  END CATCH;
-              END;
-           IF ( @could_not_get_local_admins = 0 )
-             BEGIN
-            INSERT @LocalAdmins
-                   ([WinUserName],
-                    [WinUserType],
-                    [Privilege],
-                    [MappedLoginName],
-                    [PermissionPath])
-            EXECUTE xp_logininfo
-              'BUILTIN\Administrators',
-              'members';
-               END;
-
-            ROLLBACK TRANSACTION;
-        END; /*xp_cmdshell disabled*/
-  /* at this point we have a list of members of the local admin group */
       /*Win users that are in the Administrators group (except svc accounts)*/
       INSERT INTO #Results
                   ([Priority],
@@ -446,7 +659,7 @@ IF ( @OS = 'windows' )
              'Excessive Privileges',
              N'Member of local Administrators group',
              N'The '
-             + ISNULL(CAST([WinUserType] AS NVARCHAR(256))+ N' ', N'user/group ')
+             + ISNULL(CAST([WinUserType] AS NVARCHAR(256)) + N' ', N'user/group ')
              + [WinUserName]
              + N' is a member of the Windows local Administrators group.'
              + @crlf
@@ -456,7 +669,7 @@ IF ( @OS = 'windows' )
              N'Assess which of these users/groups really need to be members of the Administrators group, remove any users/groups that shouldn''t be there',
              N'https://vladdba.com/AdministratorsToSysadmin'
       FROM   @LocalAdmins
-      WHERE  [WinUserName] NOT IN ( @sql_svc_account, ISNULL(@sql_agent_svc_account, N'') );
+      WHERE  [NormalizedName] NOT IN ( ISNULL(@sql_svc_account_norm, N''), ISNULL(@sql_agent_svc_account_norm, N'') );
 
       /*Service accounts are privileged accounts - admins*/
       INSERT INTO #Results
@@ -470,7 +683,7 @@ IF ( @OS = 'windows' )
              'Excessive Privileges',
              N'SQL Server'
              + CASE
-                 WHEN [WinUserName] = @sql_agent_svc_account THEN N' Agent'
+                 WHEN [NormalizedName] = @sql_agent_svc_account_norm THEN N' Agent'
                  ELSE N''
                END
              + ' service account in Administrators group',
@@ -478,14 +691,14 @@ IF ( @OS = 'windows' )
              + N' service account is a member of the local Administrators group.'
              + @crlf + N'Any login that can '
              + CASE
-                 WHEN [WinUserName] = @sql_agent_svc_account THEN N'create and run jobs'
+                 WHEN [NormalizedName] = @sql_agent_svc_account_norm THEN N'create and run jobs'
                  ELSE N'execute xp_cmdshell'
                END
              + N' can run commands with local administrator privileges on the host OS.',
              N'Remove the service account from the local Administrators group and adhere to the principle of least privilege.',
              N'https://vladdba.com/SQLServerSvcAccount'
       FROM   @LocalAdmins
-      WHERE  [WinUserName] IN ( @sql_svc_account, ISNULL(@sql_agent_svc_account, N'') )
+      WHERE  [NormalizedName] IN ( ISNULL(@sql_svc_account_norm, N''), ISNULL(@sql_agent_svc_account_norm, N'') )
       UNION ALL
       SELECT 1,
              'Excessive Privileges',
@@ -495,8 +708,8 @@ IF ( @OS = 'windows' )
              + N' means any Agent job step that runs OS commands executes with full system privileges on the host.'
              + @crlf
              + N'Anyone who can create or modify a job can take complete control of the host server.',
-             N'Use SQL Server Configuration Manager to switch the service account to either the default one "NT Service\SQLAgent$'
-             + @instance_name
+             N'Use SQL Server Configuration Manager to switch the service account to either the default one "'
+             + @default_agent_account
              + N'" or to a dedicated local/domain account with a strong password and minimal privileges.',
              N'https://vladdba.com/SQLServerSvcAccount'
       WHERE  @sql_agent_svc_account IS NOT NULL
@@ -510,8 +723,8 @@ IF ( @OS = 'windows' )
              + N' means the service has full system privileges on the host.'
              + @crlf
              + N'Any user who can execute xp_cmdshell, either legitimately or as a result of privilege escalation to sysadmin, can run arbitrary OS commands with unrestricted system privileges.',
-             N'Use SQL Server Configuration Manager to switch the service account to either the default one "NT Service\MSSQL$'
-             + @instance_name
+             N'Use SQL Server Configuration Manager to switch the service account to either the default one "'
+             + @default_engine_account
              + N'" or to a dedicated local/domain account with a strong password and minimal privileges.',
              N'https://vladdba.com/SQLServerSvcAccount'
       WHERE  @sql_svc_is_localsystem = 1;
@@ -519,62 +732,115 @@ IF ( @OS = 'windows' )
       /*agent jobs running OS commands - priority bumped up when svc account is high privilege account*/
       IF ( @sql_agent_svc_account IS NOT NULL )
         BEGIN
-            INSERT INTO #Results
-                        ([Priority],
-                         [Findings Group],
-                         [Finding],
-                         [Details],
-                         [Recommendation],
-                         [URL])
-            SELECT CASE
-                     WHEN 1 IN ( @sql_agent_svc_is_localsystem, @sql_agent_svc_is_admin ) THEN 1
-                     ELSE 2
-                   END                                           AS [Priority],
-                   'Remote Code Execution'                       [Findings Group],
-                   N'SQL Server Agent job executing OS commands' AS [Finding],
-                   N'Agent job "' + [j].[name]
-                   + N'" executes commands at the OS level via '
-                   + [js].[subsystem] + N' in step "' + [js].[step_name]
-                   + N'".'
-                   + CASE
-                       WHEN [js].[command] LIKE N'%.ps1%'
-                             OR [js].[command] LIKE N'%.bat%'
-                             OR [js].[command] LIKE N'%.py%' THEN + @crlf
-                                                              + N'It also appears that the step executes at least one '
-                                                              + CASE
-                                                                  WHEN [js].[command] LIKE N'%.ps1%' THEN N'PowerShell'
-                                                                  WHEN [js].[command] LIKE N'%.bat%' THEN N'Batch'
-                                                                  WHEN [js].[command] LIKE N'%.py%' THEN N'Python'
-                                                                END
-                                                              + N' script.'
-                       ELSE N''
-                     END
-                   + CASE
-                       WHEN 1 IN ( @sql_agent_svc_is_localsystem, @sql_agent_svc_is_admin ) THEN + @crlf
-                                                                                                 + N'Note:This finding gets a priority bump because your SQL Server Agent is '
-                                                                                                 + CASE
-                                                                                                     WHEN @sql_agent_svc_is_admin = 1 THEN N'a member of the local Administrators group.'
-                                                                                                     ELSE @sql_agent_svc_account + N'.'
-                                                                                                   END
-                       ELSE N''
-                     END                                         AS [Details],
-                   +CASE
-                      WHEN [js].[command] LIKE N'%.ps1%'
-                            OR [js].[command] LIKE N'%.bat%'
-                            OR [js].[command] LIKE N'%.py%' THEN N'Make sure you know exactly what those scripts do and that it''s nothing malicious.'
-                                                             + @crlf
-                                                             + N'If they''re required, limit who can make changes to them, and always have changes go through a review process.'
-                      ELSE N'Make sure you know exactly what the code does and that it''s nothing malicious.'
-                    END                                          AS [Recommendation],
-                   NULL                                          AS [URL]
-            FROM   msdb.dbo.[sysjobs] AS [j]
-                   INNER JOIN msdb.dbo.[sysjobsteps] AS [js]
-                           ON [j].[job_id] = [js].[job_id]
-            WHERE  [js].[subsystem] IN ( N'PowerShell', N'CmdExec' )
-                   AND [j].[name] <> N'syspolicy_purge_history';
+            BEGIN TRY
+                INSERT INTO #Results
+                            ([Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Details],
+                             [Recommendation],
+                             [URL])
+                SELECT CASE
+                         WHEN [js].[subsystem] <> N'TSQL'
+                              AND [px].[proxy_id] IS NULL
+                              AND 1 IN ( @sql_agent_svc_is_localsystem, @sql_agent_svc_is_admin ) THEN 1
+                         ELSE 2
+                       END                                           AS [Priority],
+                       'Remote Code Execution'                       AS [Findings Group],
+                       N'SQL Server Agent job executing OS commands' AS [Finding],
+                       N'Agent job "' + [j].[name] + N'"'
+                       + CASE
+                           WHEN [j].[enabled] = 0 THEN N' (currently disabled)'
+                           ELSE N''
+                         END
+                       + N' executes commands at the OS level via '
+                       + CASE
+                           WHEN [js].[subsystem] = N'TSQL'
+                                AND [js].[command] LIKE N'%xp_cmdshell%' THEN N'xp_cmdshell in a T-SQL step'
+                           WHEN [js].[subsystem] = N'TSQL' THEN N'OLE Automation procedures in a T-SQL step'
+                           ELSE N'the ' + [js].[subsystem] + N' subsystem'
+                         END
+                       + N' in step "' + [js].[step_name] + N'".'
+                       + CASE
+                           WHEN [js].[subsystem] <> N'TSQL' THEN @crlf + N'The step runs as '
+                                                                 + CASE
+                                                                     WHEN [px].[proxy_id] IS NOT NULL THEN N'the proxy "' + [px].[name] + N'" (credential identity "' + ISNULL([c].[credential_identity], N'unknown') + N'").'
+                                                                     ELSE N'the SQL Server Agent service account "' + @sql_agent_svc_account + N'".'
+                                                                   END
+                           ELSE N''
+                         END
+                       + CASE
+                           WHEN [js].[command] LIKE N'%.ps1%'
+                                 OR [js].[command] LIKE N'%.bat%'
+                                 OR [js].[command] LIKE N'%.py%' THEN @crlf
+                                                                  + N'It also appears that the step executes at least one '
+                                                                  + CASE
+                                                                      WHEN [js].[command] LIKE N'%.ps1%' THEN N'PowerShell'
+                                                                      WHEN [js].[command] LIKE N'%.bat%' THEN N'Batch'
+                                                                      WHEN [js].[command] LIKE N'%.py%' THEN N'Python'
+                                                                    END
+                                                                  + N' script.'
+                           ELSE N''
+                         END
+                       + CASE
+                           WHEN [js].[subsystem] <> N'TSQL'
+                                AND [px].[proxy_id] IS NULL
+                                AND 1 IN ( @sql_agent_svc_is_localsystem, @sql_agent_svc_is_admin ) THEN @crlf
+                                                                                                        + N'Note: This finding gets a priority bump because your SQL Server Agent service account is '
+                                                                                                        + CASE
+                                                                                                            WHEN @sql_agent_svc_is_admin = 1 THEN N'a member of the local Administrators group.'
+                                                                                                            ELSE @sql_agent_svc_account + N'.'
+                                                                                                          END
+                           ELSE N''
+                         END                                         AS [Details],
+                       CASE
+                         WHEN [js].[command] LIKE N'%.ps1%'
+                               OR [js].[command] LIKE N'%.bat%'
+                               OR [js].[command] LIKE N'%.py%' THEN N'Make sure you know exactly what those scripts do and that it''s nothing malicious.'
+                                                                + @crlf
+                                                                + N'If they''re required, limit who can make changes to them, and always have changes go through a review process.'
+                         ELSE N'Make sure you know exactly what the code does and that it''s nothing malicious.'
+                       END                                           AS [Recommendation],
+                       NULL                                          AS [URL]
+                FROM   msdb.dbo.[sysjobs] AS [j]
+                       INNER JOIN msdb.dbo.[sysjobsteps] AS [js]
+                               ON [j].[job_id] = [js].[job_id]
+                       LEFT JOIN msdb.dbo.[sysproxies] AS [px]
+                              ON [js].[proxy_id] = [px].[proxy_id]
+                       LEFT JOIN sys.[credentials] AS [c]
+                              ON [px].[credential_id] = [c].[credential_id]
+                WHERE  ( [js].[subsystem] IN ( N'PowerShell', N'CmdExec' )
+                          OR ( [js].[subsystem] = N'TSQL'
+                               AND ( [js].[command] LIKE N'%xp_cmdshell%'
+                                      OR [js].[command] LIKE N'%sp_OACreate%' ) ) )
+                       /*match the built-in policy cleanup job on what it does, not just on its name, so it cannot be used as a disguise*/
+                       AND NOT ( [j].[name] = N'syspolicy_purge_history'
+                                 AND [js].[subsystem] = N'PowerShell'
+                                 AND [js].[command] LIKE N'%EraseSystemHealthPhantomRecords%'
+                                 AND [js].[command] NOT LIKE N'%xp_cmdshell%'
+                                 AND [js].[command] NOT LIKE N'%Start-Process%'
+                                 AND [js].[command] NOT LIKE N'%Invoke-Expression%' );
+            END TRY
+            BEGIN CATCH
+                SET @error_message = ERROR_MESSAGE();
+
+                INSERT INTO #Results
+                            ([Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Database],
+                             [Details],
+                             [Recommendation])
+                VALUES      (50,
+                             'Check Failed',
+                             N'SQL Server Agent job executing OS commands - failed',
+                             N'msdb',
+                             @error_message,
+                             N'Review the error message for details on what went wrong.');
+            END CATCH;
         END;
 
-      /*service accounts are members of the sysadmin role*/
+      /*SQL Server service account is a member of the sysadmin role (virtual/built-in accounts are expected to be, so they are excluded)*/
       INSERT INTO #Results
                   ([Priority],
                    [Findings Group],
@@ -582,57 +848,92 @@ IF ( @OS = 'windows' )
                    [Details],
                    [Recommendation],
                    [URL])
-      SELECT 2                                                                                                                                              AS [Priority],
-             'Excessive Privileges'                                                                                                                         AS [Findings Group],
-             LEFT([servicename], CHARINDEX(N'(', [servicename])-2)
-             + N' service account in sysadmin'                                                                                                              AS [Finding],
-             N'The '
-             + LEFT([servicename], CHARINDEX(N'(', [servicename])-2)
-             + N' service account "' + [service_account]
+      SELECT 2                                                                                                                                                    AS [Priority],
+             'Excessive Privileges'                                                                                                                               AS [Findings Group],
+             N'SQL Server service account in sysadmin'                                                                                                            AS [Finding],
+             N'The SQL Server service account "' + @sql_svc_account
              + N'" being a sysadmin creates a privilege escalation path.'
              + @crlf
-             + N'If an attacker gains access to the service account they''ll be able to connect to the instance with full sysadmin permissions.'            AS [Details],
-             N'Remove the service account from the sysadmin role and only grant the specific permissions and/or low privilege roles required for its tasks.'AS [Recommendation],
-             NULL                                                                                                                                           AS [URL]
-      FROM   sys.[dm_server_services]
-      WHERE
-      (
-        [servicename] LIKE N'SQL Server Agent (%'
-         OR [servicename] LIKE N'SQL Server (%'
-       )
-      AND IS_SRVROLEMEMBER(N'sysadmin', [service_account]) = 1;
+             + N'If an attacker gains access to the service account (or can run code as it, e.g. via xp_cmdshell) they''ll be able to connect to the instance with full sysadmin permissions.' AS [Details],
+             N'Remove the service account from the sysadmin role. The database engine does not need its own service account to be a sysadmin.'                   AS [Recommendation],
+             N'https://vladdba.com/SQLServerSvcAccount'                                                                                                           AS [URL]
+      WHERE  @sql_svc_account IS NOT NULL
+             AND @sql_svc_is_localsystem = 0
+             AND @sql_svc_account NOT LIKE N'NT SERVICE\%'
+             AND @sql_svc_account NOT LIKE N'NT AUTHORITY\%'
+             AND IS_SRVROLEMEMBER(N'sysadmin', @sql_svc_account) = 1;
   END; /*Windows */
 /*sa state*/
-SELECT @sql = N'SELECT '
-              + CASE
-                  WHEN [name] = N'sa' THEN N'1 AS [Priority], ''Excessive Privileges'' AS [Findings Group], N''sa login is enabled'' AS Finding,'
-                                           + N'N''The sa login is a well-known target for brute-force attacks because its name is predictable and it is always a member of the sysadmin role.'
-                                           + @crlf
-                                           + N'An attacker with sa access can do anything on the instance, including reading all data, dropping databases, or executing OS commands via xp_cmdshell.'' AS [Details],'
-                                           + N'''Disable it so it can no longer be used as a login for connections. '
-                  ELSE N'2 AS [Priority], ''Insufficient Hardening'' AS [Findings Group], N''sa login is enabled and renamed'' AS Finding,'
-                       + N'N''The sa login is identified by its fixed SID (0x01), not its name.'
-                       + @crlf
-                       + N'While renaming it obscures it, any login can query sys.sql_logins and find the account by SID.'' AS [Details],'
-                       + N'''The more meaningful protection is disabling the account entirely.'
-                END
+INSERT INTO #Results
+            ([Priority],
+             [Findings Group],
+             [Finding],
+             [Details],
+             [Recommendation],
+             [URL])
+SELECT CASE
+         WHEN [name] = N'sa' THEN 1
+         ELSE 2
+       END,
+       CASE
+         WHEN [name] = N'sa' THEN 'Excessive Privileges'
+         ELSE 'Insufficient Hardening'
+       END,
+       CASE
+         WHEN [name] = N'sa' THEN N'sa login is enabled'
+         ELSE N'sa login is enabled and renamed'
+       END,
+       CASE
+         WHEN [name] = N'sa' THEN N'The sa login is a well-known target for brute-force attacks because its name is predictable and it is always a member of the sysadmin role.'
+                                  + @crlf
+                                  + N'An attacker with sa access can do anything on the instance, including reading all data, dropping databases, or executing OS commands via xp_cmdshell.'
+         ELSE N'The sa login (currently named ' + QUOTENAME([name]) + N') is identified by its fixed SID (0x01), not its name.'
               + @crlf
-              + N'It can still be used internally as a database owner, to own and execute jobs, etc.'' AS [Recommendation], NULL;'
+              + N'While renaming it obscures it, any login can query sys.sql_logins and find the account by SID.'
+       END,
+       CASE
+         WHEN [name] = N'sa' THEN N'Disable it so it can no longer be used as a login for connections. '
+         ELSE N'The more meaningful protection is disabling the account entirely. '
+       END
+       + @crlf
+       + N'It can still be used internally as a database owner, to own and execute jobs, etc.',
+       NULL
 FROM   sys.[sql_logins]
 WHERE  [sid] = 0x01
        AND [is_disabled] = 0;
 
-INSERT INTO #Results
-            ([Priority],
-             [Findings Group],
-             [Finding],
-             [Details],
-             [Recommendation],
-             [URL])
-EXEC sp_executesql
-  @sql;
+/*mixed mode authentication*/
+IF ( SERVERPROPERTY('IsIntegratedSecurityOnly') = 0 )
+  BEGIN
+      INSERT INTO #Results
+                  ([Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Details],
+                   [Recommendation],
+                   [URL])
+      SELECT 3,
+             'Attack Surface',
+             N'Mixed mode authentication enabled',
+             N'The instance accepts both Windows and SQL Server authentication. There are currently '
+             + CAST(COUNT(1) AS NVARCHAR(10))
+             + N' enabled SQL Server logins (excluding sa and system logins).'
+             + @crlf
+             + N'SQL Server logins rely on passwords stored in SQL Server and are the primary target of brute-force attacks, as they are not subject to Windows account lockout policies.',
+             CASE
+               WHEN COUNT(1) = 0 THEN N'No SQL Server logins other than sa are in use, so consider switching the instance to Windows authentication mode only.'
+               ELSE N'If SQL Server logins are required, make sure they all have strong passwords with CHECK_POLICY enabled.'
+                    + @crlf
+                    + N'Otherwise, consider switching the instance to Windows authentication mode only.'
+             END,
+             N'https://learn.microsoft.com/en-us/sql/relational-databases/security/choose-an-authentication-mode'
+      FROM   sys.[sql_logins]
+      WHERE  [is_disabled] = 0
+             AND [sid] <> 0x01
+             AND [name] NOT LIKE N'##%';
+  END;
 
-/*sysadmins members*/
+/*fixed server role members*/
 INSERT INTO #Results
             ([Priority],
              [Findings Group],
@@ -640,147 +941,82 @@ INSERT INTO #Results
              [Details],
              [Recommendation],
              [URL])
-SELECT 1                                                                                                                AS [Priority],
-       'Excessive Privileges'                                                                                           AS [Findings Group],
-       'sysadmin role member'                                                                                           AS [Finding],
-       QUOTENAME([name])
-       + N' is a member of the sysadmin fixed server role.'
-       + @crlf
-       + N'Members of the sysadmin fixed server role have unrestricted access to every object and operation on the instance.'
-       + @crlf
-       + 'There is no action they cannot perform, including dropping databases, modifying permissions, reading all data,'
-       + @crlf
-       + 'or executing OS-level commands through xp_cmdshell. The membership list should be kept as short as possible.' AS [Details],
-       N'Review if ' + QUOTENAME([name])
-       + ' actually needs sysadmin level privileges.'                                                                   AS [Recommendation],
-       N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles'
-FROM   master.sys.[syslogins]
-WHERE  [sysadmin] = 1
-       AND [sid] <> 0x01
-       AND [denylogin] = 0
-       AND [name] NOT LIKE N'NT SERVICE\%'
-       AND [name] <> N'l_certSignSmDetach';
-
-/*securityadmins*/
-INSERT INTO #Results
-            ([Priority],
-             [Findings Group],
-             [Finding],
-             [Details],
-             [Recommendation],
-             [URL])
-SELECT 1                                                                                                                AS [Priority],
-       'Excessive Privileges'                                                                                           AS [Findings Group],
-       'securityadmin role member'                                                                                      AS [Finding],
-       QUOTENAME([name])
-       + N' is a member of the securityadmin fixed server role.'
-       + @crlf
-       + N'Members of the securityadmin fixed server role manage logins and their properties.'
-       + @crlf
-       + N'They can GRANT, DENY, and REVOKE server-level permissions, they can also GRANT, DENY, and REVOKE database-level permissions if they have access to a database.'
-       + @crlf
-       + N'Additionally, securityadmin can reset passwords for SQL Server logins.'
-       + @crlf
-       + N'An attacker who compromises a securityadmin account can trivially escalate to full control of the instance.' AS [Details],
-       N'Review if ' + QUOTENAME([name])
-       + ' actually needs securityadmin level privileges.'
+SELECT CASE
+         WHEN [r].[name] IN ( N'sysadmin', N'securityadmin' ) THEN 1
+         ELSE 2
+       END                                      AS [Priority],
+       'Excessive Privileges'                   AS [Findings Group],
+       [r].[name] + N' role member'             AS [Finding],
+       QUOTENAME([m].[name])
+       + N' is a member of the ' + [r].[name]
+       + N' fixed server role.' + @crlf
+       + CASE [r].[name]
+           WHEN N'sysadmin' THEN N'Members of the sysadmin fixed server role have unrestricted access to every object and operation on the instance.'
+                                 + @crlf
+                                 + N'There is no action they cannot perform, including dropping databases, modifying permissions, reading all data,'
+                                 + @crlf
+                                 + N'or executing OS-level commands through xp_cmdshell. The membership list should be kept as short as possible.'
+           WHEN N'securityadmin' THEN N'Members of the securityadmin fixed server role manage logins and their properties.'
+                                      + @crlf
+                                      + N'They can GRANT, DENY, and REVOKE server-level permissions, they can also GRANT, DENY, and REVOKE database-level permissions if they have access to a database.'
+                                      + @crlf
+                                      + N'Additionally, securityadmin can reset passwords for SQL Server logins.'
+                                      + @crlf
+                                      + N'An attacker who compromises a securityadmin account can trivially escalate to full control of the instance.'
+           WHEN N'dbcreator' THEN N'Besides creating databases, members of the dbcreator fixed server role can alter, drop, and restore any database, including ones they do not own.'
+                                  + @crlf
+                                  + N'While this role doesn''t have as many privileges as sysadmin, it still represents a significant risk if misused or compromised.'
+           WHEN N'serveradmin' THEN N'Members of the serveradmin fixed server role can change server-wide configuration options and shut down the instance.'
+                                    + @crlf
+                                    + N'While this role doesn''t have as many privileges as sysadmin, it still represents a significant risk if misused or compromised.'
+           WHEN N'##MS_DatabaseManager##' THEN N'Besides creating databases, members of the ##MS_DatabaseManager## fixed server role can alter any database, including ones they do not own.'
+                                               + @crlf
+                                               + N'Additionally, members of this role can potentially elevate their privileges under certain conditions.'
+         END
        + CASE
-           WHEN @version >= 16 THEN + @crlf
-                                    + N'Consider using the new fixed server role ##MS_LoginManager##.'
+           WHEN [m].[type] = 'R' THEN @crlf + N'Note: ' + QUOTENAME([m].[name])
+                                      + N' is a user-defined server role, so all of its members inherit these privileges.'
            ELSE N''
-         END                                                                                                            AS [Recommendation],
-       N'https://vladdba.com/PrivEscPermissions'
-FROM   master.sys.[syslogins]
-WHERE  [securityadmin] = 1
-       AND [denylogin] = 0
-       AND [name] NOT LIKE N'NT SERVICE\%'
-       AND [name] <> N'l_certSignSmDetach';
-
-/*dbcreator role members*/
-INSERT INTO #Results
-            ([Priority],
-             [Findings Group],
-             [Finding],
-             [Details],
-             [Recommendation],
-             [URL])
-SELECT 2,
-       'Excessive Privileges',
-       'dbcreator role member',
-       QUOTENAME([name])
-       + N' is a member of the dbcreator fixed server role.'
-       + @crlf
-       + N'Besides creating databases, members of the dbcreator fixed server role can alter, drop, and restore any database, including ones they do not own.'
-       + @crlf
-       + N'While this role doesn''t have as many privileges as sysadmin, it still represents a significant risk if misused or compromised.',
-       N'Review if ' + QUOTENAME([name])
-       + ' actually needs dbcreator level privileges.',
-       N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles'
-FROM   master.sys.[syslogins]
-WHERE  [dbcreator] = 1
-       AND [denylogin] = 0
-       AND [name] NOT LIKE N'NT SERVICE\%'
-       AND [name] <> N'l_certSignSmDetach';
-       
-/*Serveradmin role member members */
-INSERT INTO #Results
-            ([Priority],
-             [Findings Group],
-             [Finding],
-             [Details],
-             [Recommendation],
-             [URL])
-SELECT 2,
-       'Excessive Privileges',
-       'serveradmin role member',
-       QUOTENAME([name])
-       + N' is a member of the serveradmin fixed server role.'
-       + @crlf
-       + N'Members of the serveradmin fixed server role can change server-wide configuration options and shut down the instance.'
-       + @crlf
-       + N'While this role doesn''t have as many privileges as sysadmin, it still represents a significant risk if misused or compromised.',
-       N'Review if ' + QUOTENAME([name])
-       + ' actually needs serveradmin level privileges.',
-       N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles'
-FROM  master.sys.[syslogins]
-WHERE  [serveradmin] = 1
-       AND [denylogin] = 0
-       AND [name] NOT LIKE N'NT SERVICE\%'
-       AND [name] <> N'l_certSignSmDetach';
-
-/*##MS_DatabaseManager## role member*/
-IF @version >= 16
-   BEGIN
-       SET @sql = N'SELECT 2, ''Excessive Privileges'',
-               ''##MS_DatabaseManager## role member'', QUOTENAME([name])'
-               + N'+N'' is a member of the ##MS_DatabaseManager## fixed server role.'
-               + @crlf
-               + N'Besides creating databases, members of the ##MS_DatabaseManager## fixed server role can alter any database, including ones they do not own.'
-               + @crlf 
-               + N'Additionally, members of this role can potentially elevate their privileges under certain conditions.'','
-               + @crlf
-               + N'N''Review if '' + QUOTENAME([name]) + N'' actually needs ##MS_DatabaseManager## level privileges.'','
-               + @crlf
-               + N'N''https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles-introduced-in-sql-server-2022'''
-               + @crlf 
-               + N'FROM   master.sys.[syslogins]'
-               + @crlf 
-               + N'WHERE  [##MS_DatabaseManager##] = 1'
-               + @crlf 
-               + N'AND [denylogin] = 0'
-               + @crlf 
-               + N'AND [name] NOT LIKE N''NT SERVICE\%'''
-               + @crlf 
-               + N'AND [name] <> N''l_certSignSmDetach''';
-       INSERT INTO #Results
-                   ([Priority],
-                    [Findings Group],
-                    [Finding],
-                    [Details],
-                    [Recommendation],
-                    [URL])
-      EXEC sp_executesql   @sql;
-   END;
+         END                                    AS [Details],
+       N'Review if ' + QUOTENAME([m].[name])
+       + N' actually needs ' + [r].[name]
+       + N' level privileges.'
+       + CASE
+           WHEN [r].[name] = N'securityadmin'
+                AND @version >= 16 THEN @crlf + N'Consider using the new fixed server role ##MS_LoginManager##.'
+           ELSE N''
+         END                                    AS [Recommendation],
+       CASE
+         WHEN [r].[name] = N'securityadmin' THEN N'https://vladdba.com/PrivEscPermissions'
+         WHEN [r].[name] = N'##MS_DatabaseManager##' THEN N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles-introduced-in-sql-server-2022'
+         ELSE N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles'
+       END                                      AS [URL]
+FROM   sys.[server_role_members] AS [rm]
+       INNER JOIN sys.[server_principals] AS [r]
+               ON [rm].[role_principal_id] = [r].[principal_id]
+       INNER JOIN sys.[server_principals] AS [m]
+               ON [rm].[member_principal_id] = [m].[principal_id]
+WHERE  [r].[name] IN ( N'sysadmin', N'securityadmin', N'dbcreator', N'serveradmin', N'##MS_DatabaseManager##' )
+       AND [m].[type] IN ( 'S', 'U', 'G', 'R' )
+       AND [m].[is_disabled] = 0
+       AND [m].[sid] <> 0x01
+       AND [m].[name] NOT LIKE N'NT SERVICE\%'
+       AND [m].[name] <> N'l_certSignSmDetach'
+       /*skip logins that are denied CONNECT SQL, the equivalent of denylogin in the old syslogins view*/
+       AND NOT EXISTS (SELECT 1
+                       FROM   sys.[server_permissions] AS [sp]
+                       WHERE  [sp].[grantee_principal_id] = [m].[principal_id]
+                              AND [sp].[class] = 100
+                              AND [sp].[type] = 'COSQ'
+                              AND [sp].[state] = 'D')
+ORDER  BY CASE [r].[name]
+            WHEN N'sysadmin' THEN 1
+            WHEN N'securityadmin' THEN 2
+            WHEN N'dbcreator' THEN 3
+            WHEN N'serveradmin' THEN 4
+            ELSE 5
+          END,
+          [m].[name];
 
 /*CONTROL SERVER permission*/
 INSERT INTO #Results
@@ -834,7 +1070,7 @@ WHERE  [perm].[state] IN ( 'G', 'W' )
        AND [perm].[type] = 'IAL'
        AND [pri].[type] IN ( 'R', 'S', 'U', 'G' );
 
-/*IMPERSONATE PRIVILEGED LOGINS */
+/*IMPERSONATE / CONTROL on privileged logins */
 INSERT INTO #Results
             ([Priority],
              [Findings Group],
@@ -846,20 +1082,17 @@ SELECT 1,
        'Privilege Escalation Path',
        N'Login with IMPERSONATE permission on privileged logins',
        QUOTENAME([pri].[name])
-       + N' has IMPERSONATE permission on '
-       + QUOTENAME([target].name) + N', which '
        + CASE
-           WHEN [perm2].[permission_name] = N'CONNECT SQL'
-                AND [l].[sysadmin] = 1 THEN N'is a member of the sysadmin role'
-           WHEN [perm2].[permission_name] = N'CONNECT SQL'
-                AND [l].[securityadmin] = 1 THEN N'is a member of the securityadmin role'
-           ELSE N'has the ' + [perm2].[permission_name]
-                + N' permission'
+           WHEN [perm].[type] = 'CL' THEN N' has CONTROL permission (which includes IMPERSONATE) on '
+           ELSE N' has IMPERSONATE permission on '
          END
-       + N'.',
-       N'Review if ' + QUOTENAME([pri].name)
+       + QUOTENAME([target].[name]) + N', which '
+       + [tp].[reason] + N'.' + @crlf
+       + N'This allows ' + QUOTENAME([pri].[name])
+       + N' to execute code with the privileges of ' + QUOTENAME([target].[name]) + N'.',
+       N'Review if ' + QUOTENAME([pri].[name])
        + N' really needs to impersonate '
-       + QUOTENAME([target].name) + N'.' + @crlf
+       + QUOTENAME([target].[name]) + N'.' + @crlf
        + N'If not, revoke the permission.',
        N'https://vladdba.com/PrivEscPermissions'
 FROM   sys.[server_principals] AS [pri]
@@ -867,21 +1100,38 @@ FROM   sys.[server_principals] AS [pri]
                ON [perm].[grantee_principal_id] = [pri].[principal_id]
        INNER JOIN sys.[server_principals] AS [target]
                ON [perm].[major_id] = [target].[principal_id]
-       INNER JOIN sys.[syslogins] AS [l]
-               ON [target].[sid] = [l].[sid]
-       LEFT JOIN sys.[server_permissions] AS [perm2]
-              ON [perm2].[grantee_principal_id] = [target].[principal_id]
+       CROSS APPLY (SELECT CASE
+                             WHEN [target].[sid] = 0x01 THEN N'is the sa login'
+                             WHEN EXISTS (SELECT 1
+                                          FROM   sys.[server_role_members] AS [rm]
+                                                 INNER JOIN sys.[server_principals] AS [r]
+                                                         ON [rm].[role_principal_id] = [r].[principal_id]
+                                          WHERE  [rm].[member_principal_id] = [target].[principal_id]
+                                                 AND [r].[name] = N'sysadmin') THEN N'is a member of the sysadmin role'
+                             WHEN EXISTS (SELECT 1
+                                          FROM   sys.[server_permissions] AS [tperm]
+                                          WHERE  [tperm].[grantee_principal_id] = [target].[principal_id]
+                                                 AND [tperm].[class] = 100
+                                                 AND [tperm].[type] = 'CL'
+                                                 AND [tperm].[state] IN ( 'G', 'W' )) THEN N'has the CONTROL SERVER permission'
+                             WHEN EXISTS (SELECT 1
+                                          FROM   sys.[server_permissions] AS [tperm]
+                                          WHERE  [tperm].[grantee_principal_id] = [target].[principal_id]
+                                                 AND [tperm].[class] = 100
+                                                 AND [tperm].[type] = 'IAL'
+                                                 AND [tperm].[state] IN ( 'G', 'W' )) THEN N'has the IMPERSONATE ANY LOGIN permission'
+                             WHEN EXISTS (SELECT 1
+                                          FROM   sys.[server_role_members] AS [rm]
+                                                 INNER JOIN sys.[server_principals] AS [r]
+                                                         ON [rm].[role_principal_id] = [r].[principal_id]
+                                          WHERE  [rm].[member_principal_id] = [target].[principal_id]
+                                                 AND [r].[name] = N'securityadmin') THEN N'is a member of the securityadmin role'
+                           END AS [reason]) AS [tp]
 WHERE  [perm].[state] IN ( 'G', 'W' )
        AND [perm].[class] = 101
-       AND [perm].[type] = 'IM'
+       AND [perm].[type] IN ( 'IM', 'CL' )
        AND [pri].[type] IN ( 'R', 'S', 'U', 'G' )
-       AND
-       (( [l].[sysadmin] = 1
-            OR [l].[securityadmin] = 1 )
-          OR
-         ( [perm2].[type] IN ( 'IAL', 'CL' )
-           AND [perm2].[state] IN ( 'G', 'W' )
-          ));
+       AND [tp].[reason] IS NOT NULL;
 
 /*ALTER SETTINGS permission*/
 INSERT INTO #Results
@@ -935,6 +1185,7 @@ WHERE  [l].[is_disabled] = 0
                        FROM   #FoundPasswords
                        WHERE  [LoginName] = [l].[name]);
 
+/*the actual password is intentionally not included in the output so that the report doesn't become a credential store*/
 INSERT INTO #Results
             ([Priority],
              [Findings Group],
@@ -944,14 +1195,25 @@ INSERT INTO #Results
              [URL])
 SELECT 1                AS [Priority],
        'Weak Passwords' AS [Findings Group],
-       [PasswordSource]   AS [Finding],
-       N'Login ' + QUOTENAME([LoginName])
-       + N' has a weak password: '
-       + QUOTENAME([FoundPassword], N'"') + N'.',
-       N'Change the password to a strong, unique one that is not based on common words or patterns.',
+       [fp].[PasswordSource] AS [Finding],
+       N'Login ' + QUOTENAME([fp].[LoginName])
+       + CASE [fp].[PasswordSource]
+           WHEN 'Blank password' THEN N' has a blank password.'
+           WHEN 'Password same as login name' THEN N' has a password that is identical to its login name.'
+           ELSE N' uses a password that is on the list of most common passwords.'
+         END
+       + CASE
+           WHEN [l].[sid] = 0x01 THEN @crlf + N'This is the sa login, so anyone guessing this password gets full sysadmin access to the instance.'
+           WHEN IS_SRVROLEMEMBER(N'sysadmin', [fp].[LoginName]) = 1 THEN @crlf + N'This login is a member of the sysadmin role, so anyone guessing this password gets full sysadmin access to the instance.'
+           ELSE N''
+         END,
+       N'Change the password to a strong, unique one that is not based on common words or patterns, and enable CHECK_POLICY for the login.',
        NULL
-FROM   #FoundPasswords;
+FROM   #FoundPasswords AS [fp]
+       INNER JOIN sys.[sql_logins] AS [l]
+               ON [l].[name] = [fp].[LoginName];
 
+/*logins not subject to the password policy*/
 INSERT INTO #Results
             ([Priority],
              [Findings Group],
@@ -959,13 +1221,26 @@ INSERT INTO #Results
              [Details],
              [Recommendation],
              [URL])
-SELECT 2                                       AS [Priority],
-       'Weak Passwords'                        AS [Findings Group],
-       N'Login with potentially weak password' AS [Finding],
+SELECT CASE
+         WHEN [l].[sid] = 0x01
+               OR IS_SRVROLEMEMBER(N'sysadmin', [l].[name]) = 1 THEN 1
+         ELSE 2
+       END              AS [Priority],
+       'Weak Passwords' AS [Findings Group],
+       CASE
+         WHEN [l].[sid] = 0x01
+               OR IS_SRVROLEMEMBER(N'sysadmin', [l].[name]) = 1 THEN N'sysadmin login with CHECK_POLICY off'
+         ELSE N'Login with CHECK_POLICY off'
+       END              AS [Finding],
        N'Login ' + QUOTENAME([l].[name])
-       + N' has a weak password that was not identified, but was set with CHECK_POLICY = OFF.'
+       + N' was created or altered with CHECK_POLICY = OFF, so its password was never validated against the Windows password policy'
        + @crlf
-       + N'While the password itself could be strong, the fact that it''s not being checked against the password policy means it could be weak and you wouldn''t know it.',
+       + N'and could be short, trivial or identical to the login name without anyone noticing.'
+       + CASE
+           WHEN [l].[sid] = 0x01 THEN @crlf + N'This is the sa login, so a weak password here hands out full sysadmin access.'
+           WHEN IS_SRVROLEMEMBER(N'sysadmin', [l].[name]) = 1 THEN @crlf + N'This login is a member of the sysadmin role, so a weak password here hands out full sysadmin access.'
+           ELSE N''
+         END,
        N'Update the login with a strong password and CHECK_POLICY = ON to ensure that the password is compliant with the password policy.',
        NULL
 FROM   sys.[sql_logins] AS [l]
@@ -977,16 +1252,25 @@ WHERE  [l].[is_disabled] = 0
        AND [l].[is_policy_checked] = 0;
 
 /*No audit for failed logins*/
-DECLARE @audit_level INT = NULL;
+DECLARE @audit_level      INT = NULL,
+        @audit_level_read BIT = 0;
 
-EXEC master.dbo.xp_instance_regread
-  @rootkey    = 'HKEY_LOCAL_MACHINE',
-  @key        = 'SOFTWARE\Microsoft\MSSQLServer\MSSQLServer',
-  @value_name = 'AuditLevel',
-  @value      = @audit_level OUTPUT,
-  @no_output  = 'no_output';
+BEGIN TRY
+    EXEC master.dbo.xp_instance_regread
+      @rootkey    = 'HKEY_LOCAL_MACHINE',
+      @key        = 'SOFTWARE\Microsoft\MSSQLServer\MSSQLServer',
+      @value_name = 'AuditLevel',
+      @value      = @audit_level OUTPUT,
+      @no_output  = 'no_output';
 
-IF ISNULL(@audit_level, 0) < 2
+    SET @audit_level_read = 1;
+END TRY
+BEGIN CATCH
+    SET @audit_level_read = 0;
+END CATCH;
+
+IF ( @audit_level_read = 1
+     AND ISNULL(@audit_level, 0) < 2 )
   BEGIN
       INSERT INTO #Results
                   ([Priority],
@@ -1000,8 +1284,21 @@ IF ISNULL(@audit_level, 0) < 2
                                                                                  + N'This means that if an attacker is trying to brute-force passwords, there will be no record of these attempts in the SQL Server logs.',N'Enable auditing of failed login attempts to ensure that you have visibility into potential unauthorized access attempts.',NULL);
   END;
 
+IF ( @audit_level_read = 0
+     AND @is_sysadmin = 1 )
+  BEGIN
+      INSERT INTO #Results
+                  ([Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Details],
+                   [Recommendation],
+                   [URL])
+      VALUES      (3,'Check Failed','Could not read login auditing configuration',N'Reading the AuditLevel value via xp_instance_regread failed, so it could not be determined if failed logins are being audited.',N'Check the "Login auditing" setting in the instance properties (Security page) manually.',NULL);
+  END;
+
 /*Failed logins in the current and previous log*/
-IF @audit_level >= 2
+IF ( @audit_level >= 2 )
   BEGIN
       IF OBJECT_ID('tempdb..#FailedLogins') IS NOT NULL
         BEGIN
@@ -1012,22 +1309,44 @@ IF @audit_level >= 2
         (
            [LogDate]     DATETIME,
            [ProcessInfo] NVARCHAR(50),
-           [Text]      NVARCHAR(800)
+           [Text]        NVARCHAR(4000)
         );
 
-      /*previous log*/
-      INSERT #FailedLogins
-      EXEC sp_readerrorlog
-        1,
-        1,
-        N'Login failed';
+      /*previous log - might not exist on a freshly installed instance*/
+      BEGIN TRY
+          INSERT #FailedLogins
+          EXEC sp_readerrorlog
+            1,
+            1,
+            N'Login failed';
+      END TRY
+      BEGIN CATCH
+          SET @error_message = ERROR_MESSAGE();
+      END CATCH;
 
       /*current log*/
-      INSERT #FailedLogins
-      EXEC sp_readerrorlog
-        0,
-        1,
-        N'Login failed';
+      BEGIN TRY
+          INSERT #FailedLogins
+          EXEC sp_readerrorlog
+            0,
+            1,
+            N'Login failed';
+      END TRY
+      BEGIN CATCH
+          SET @error_message = ERROR_MESSAGE();
+
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Details],
+                       [Recommendation])
+          VALUES      (50,
+                       'Check Failed',
+                       N'Failed login attempts - failed',
+                       @error_message,
+                       N'Review the error message for details on what went wrong.');
+      END CATCH;
 
       DECLARE @failed_login_counts BIGINT,
               @min_date            DATETIME,
@@ -1057,25 +1376,102 @@ IF @audit_level >= 2
                    + N' failed login attempts were detected in the SQL Server error logs between '
                    + CONVERT(VARCHAR(25), @min_date, 120)
                    + N' and '
-                   + CONVERT(VARCHAR(25), @max_date, 120) + N'.',
+                   + CONVERT(VARCHAR(25), @max_date, 120) + N'.'
+                   + @crlf
+                   + N'Repeated attempts from the same login and client address are listed as separate findings.',
                    N'Review the failed login attempts to identify any potential unauthorized access attempts.'
                    + @crlf
                    + N'If you see a high number of failed logins, consider implementing additional security measures such as account lockout.',
                    NULL;
+
+            /*group by login name and client address so that brute-force attempts and attempts against sa stand out*/
+            INSERT INTO #Results
+                        ([Priority],
+                         [Findings Group],
+                         [Finding],
+                         [Details],
+                         [Recommendation],
+                         [URL])
+            SELECT TOP (20) CASE
+                              WHEN [g].[LoginName] = N'sa'
+                                    OR [g].[Attempts] >= 100 THEN 1
+                              ELSE 2
+                            END                       AS [Priority],
+                            'Failed Login Attempts'   AS [Findings Group],
+                            CASE
+                              WHEN [g].[LoginName] = N'sa' THEN N'Failed login attempts targeting sa'
+                              ELSE N'Repeated failed login attempts'
+                            END                       AS [Finding],
+                            CAST([g].[Attempts] AS NVARCHAR(20))
+                            + N' failed login attempts for login '
+                            + QUOTENAME([g].[LoginName])
+                            + N' from client address '
+                            + [g].[ClientAddress]
+                            + N' between '
+                            + CONVERT(VARCHAR(25), [g].[FirstAttempt], 120)
+                            + N' and '
+                            + CONVERT(VARCHAR(25), [g].[LastAttempt], 120)
+                            + N'.'
+                            + CASE
+                                WHEN [g].[LoginName] = N'sa' THEN @crlf
+                                                                  + N'The sa login is the most common brute-force target since it''s guaranteed to exist and to be a sysadmin.'
+                                ELSE N''
+                              END                     AS [Details],
+                            N'Determine if the source is a misconfigured application or an actual attack and act accordingly'
+                            + @crlf
+                            + N'(firewall rules, disabling the targeted login, changing its password, enabling account lockout policies).' AS [Recommendation],
+                            NULL                      AS [URL]
+            FROM   (SELECT [p].[LoginName],
+                           [p].[ClientAddress],
+                           COUNT(1)     AS [Attempts],
+                           MIN([LogDate]) AS [FirstAttempt],
+                           MAX([LogDate]) AS [LastAttempt]
+                    FROM   #FailedLogins AS [fl]
+                           CROSS APPLY (SELECT CHARINDEX(N'[CLIENT: ', [fl].[Text]) AS [ClientStart]) AS [cs]
+                           CROSS APPLY (SELECT CASE
+                                                 WHEN [cs].[ClientStart] > 0 THEN CHARINDEX(N']', [fl].[Text], [cs].[ClientStart])
+                                                 ELSE 0
+                                               END AS [ClientEnd]) AS [ce]
+                           CROSS APPLY (SELECT CASE
+                                                 WHEN [fl].[Text] LIKE N'Login failed for user ''%''%' THEN SUBSTRING([fl].[Text], 24, CHARINDEX(N'''', [fl].[Text], 24) - 24)
+                                                 ELSE N'<unknown>'
+                                               END AS [LoginName],
+                                               CASE
+                                                 WHEN [cs].[ClientStart] > 0
+                                                      AND [ce].[ClientEnd] > [cs].[ClientStart] + 9 THEN SUBSTRING([fl].[Text], [cs].[ClientStart] + 9, [ce].[ClientEnd] - [cs].[ClientStart] - 9)
+                                                 ELSE N'<unknown>'
+                                               END AS [ClientAddress]) AS [p]
+                    GROUP  BY [p].[LoginName],
+                              [p].[ClientAddress]) AS [g]
+            WHERE  [g].[LoginName] = N'sa'
+                    OR [g].[Attempts] >= 10
+            ORDER  BY [g].[Attempts] DESC;
         END;
+
+      DROP TABLE #FailedLogins;
   END;
 
 /*error logs count*/
-DECLARE @error_log_count INT;
+DECLARE @error_log_count    INT,
+        @error_log_count_ok BIT = 0;
 
-EXEC master.dbo.xp_instance_regread
-  @rootkey    = N'HKEY_LOCAL_MACHINE',
-  @key        = N'Software\Microsoft\MSSQLServer\MSSQLServer',
-  @value_name = N'NumErrorLogs',
-  @value      = @error_log_count OUTPUT,
-  @no_output  = 'no_output';
+BEGIN TRY
+    EXEC master.dbo.xp_instance_regread
+      @rootkey    = N'HKEY_LOCAL_MACHINE',
+      @key        = N'Software\Microsoft\MSSQLServer\MSSQLServer',
+      @value_name = N'NumErrorLogs',
+      @value      = @error_log_count OUTPUT,
+      @no_output  = 'no_output';
 
-IF (SELECT ISNULL(@error_log_count, 6)) < 20
+    SET @error_log_count_ok = 1;
+END TRY
+BEGIN CATCH
+    SET @error_log_count_ok = 0;
+END CATCH;
+
+/*the registry value is absent when the default of 6 is in use*/
+IF ( @error_log_count_ok = 1
+     AND ISNULL(@error_log_count, 6) < 20 )
   BEGIN
       INSERT INTO #Results
                   ([Priority],
@@ -1090,7 +1486,7 @@ IF (SELECT ISNULL(@error_log_count, 6)) < 20
              + CAST(ISNULL(@error_log_count, 6) AS NVARCHAR(10))
              + N' error logs.' + @crlf
              + N'This limits your ability to review historical failed login attempts and other important events that may be relevant for security investigations.',
-             N'Configure the instance to retain a minimum of 20 of error logs to allow for effective security monitoring and investigations.';
+             N'Configure the instance to retain a minimum of 20 error logs to allow for effective security monitoring and investigations.';
   END;
 
 /*linked server connections*/
@@ -1107,12 +1503,12 @@ SELECT 1                                                                        
        N'Linked server with [sa] as catch-all'                                                                                                          AS [Finding],
        N'Linked server ' + QUOTENAME([s].[name])
        + N' allows connections to "'
-       + [s].[data_source]
+       + ISNULL([s].[data_source], [s].[name])
        + N'" using [sa] as a catch-all.' + @crlf
        + N'This means that everyone on this instance ('
        + @@SERVERNAME + N') interacts with "'
-       + [s].[data_source]
-       + N'" using sysadmin privileges via the'
+       + ISNULL([s].[data_source], [s].[name])
+       + N'" using sysadmin privileges via the '
        + QUOTENAME([s].[name])
        + N' linked server connection.'                                                                                                                  AS [Details],
        N'Change the linked server security configuration to not use sa as a catch-all for logins that don''t have an explicit mapping.'
@@ -1133,18 +1529,18 @@ SELECT 2,
        N'Linked server with catch-all',
        N'Linked server ' + QUOTENAME([s].[name])
        + N' allows connections to "'
-       + [s].[data_source] + N'" using '
+       + ISNULL([s].[data_source], [s].[name]) + N'" using '
        + QUOTENAME([l].[remote_name])
        + N' as a catch-all.' + @crlf
        + N'This means that everyone on this instance ('
        + @@SERVERNAME + N') interacts with "'
-       + [s].[data_source]
+       + ISNULL([s].[data_source], [s].[name])
        + N'" using the same privileges as '
        + QUOTENAME([l].[remote_name]) + N' via the '
        + QUOTENAME([s].[name])
        + N' linked server connection.',
        N'Change the linked server security configuration to not use '
-       + QUOTENAME([s].[name])
+       + QUOTENAME([l].[remote_name])
        + N' as a catch-all for logins that don''t have an explicit mapping.'
        + @crlf
        + N'Ideally, create explicit mappings for each login that needs access and use a low-privilege account on the remote server for these mappings.',
@@ -1163,11 +1559,11 @@ SELECT 2,
        N'Linked server using self-mapping',
        N'Linked server ' + QUOTENAME([s].[name])
        + N' allows connections to "'
-       + [s].[data_source] + N'" using self-mapping.'
+       + ISNULL([s].[data_source], [s].[name]) + N'" using self-mapping.'
        + @crlf
        + N'This means that logins on this instance ('
        + @@SERVERNAME + N') can interact with "'
-       + [s].[data_source]
+       + ISNULL([s].[data_source], [s].[name])
        + N'" if they have a matching login on the remote instance.',
        N'Review if the self-mapping configuration for '
        + QUOTENAME([s].[name])
@@ -1191,8 +1587,8 @@ SELECT 3,
        N'Linked server without a security context',
        N'Linked server ' + QUOTENAME([s].[name])
        + N' allows connections to "'
-       + [s].[data_source]
-       + N' without a security context.' + @crlf
+       + ISNULL([s].[data_source], [s].[name])
+       + N'" without a security context.' + @crlf
        + N'This means that logins on this instance ('
        + @@SERVERNAME
        + N') can''t do anything on the remote instance if they''re not explicitly mapped to a remote login.',
@@ -1212,12 +1608,12 @@ SELECT 3,
        N'Linked server with explicit mapping to remote login',
        N'Linked server ' + QUOTENAME([s].[name])
        + N' allows connections to "'
-       + [s].[data_source] + N'" for '
+       + ISNULL([s].[data_source], [s].[name]) + N'" for '
        + QUOTENAME([p].name)
        + N' using explicit mapping to remote login '
        + QUOTENAME([l].[remote_name]) + N'.' + @crlf
        + N'This means that ' + QUOTENAME([p].name)
-       + N' can interact with "' + [s].[data_source]
+       + N' can interact with "' + ISNULL([s].[data_source], [s].[name])
        + N'" using the privileges of '
        + QUOTENAME([l].[remote_name]) + N' via the '
        + QUOTENAME([s].[name])
@@ -1244,11 +1640,11 @@ SELECT 3,
        N'Linked server using impersonation',
        N'Linked server ' + QUOTENAME([s].[name])
        + N' allows connections to "'
-       + [s].[data_source] + N'" for '
+       + ISNULL([s].[data_source], [s].[name]) + N'" for '
        + QUOTENAME([p].name)
        + N' using impersonation.' + @crlf
        + N'This means that ' + QUOTENAME([p].name)
-       + N' can interact with "' + [s].[data_source]
+       + N' can interact with "' + ISNULL([s].[data_source], [s].[name])
        + N'" using their own privileges on the remote server via the '
        + QUOTENAME([s].[name])
        + N' linked server connection.',
@@ -1319,6 +1715,35 @@ WHERE  [name] = N'clr enabled'
                        FROM   sys.[databases]
                        WHERE  [name] = 'SSISDB');
 
+/*clr strict security - 2017+ only, the option exists but is meaningless on older versions*/
+SELECT @clr_enabled = MAX(CASE WHEN [name] = N'clr enabled' THEN CAST([value_in_use] AS INT) ELSE 0 END),
+       @clr_strict_security = MAX(CASE WHEN [name] = N'clr strict security' THEN CAST([value_in_use] AS INT) ELSE 0 END)
+FROM   sys.[configurations]
+WHERE  [name] IN ( N'clr enabled', N'clr strict security' );
+
+IF ( @version >= 14
+     AND @clr_enabled = 1
+     AND @clr_strict_security = 0 )
+  BEGIN
+      INSERT INTO #Results
+                  ([Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Details],
+                   [Recommendation],
+                   [URL])
+      VALUES      (1,
+                   'Remote Code Execution',
+                   N'CLR enabled without CLR strict security',
+                   N'CLR integration is enabled but the clr strict security option has been turned off.'
+                   + @crlf
+                   + N'Without it, SAFE and EXTERNAL_ACCESS assemblies are not required to be signed, and the SAFE permission set is no longer considered a security boundary by Microsoft.'
+                   + @crlf
+                   + N'This means anyone able to create an assembly in a TRUSTWORTHY database (or with the right permissions) can run arbitrary .NET code with the privileges of the SQL Server service account.',
+                   N'Re-enable clr strict security and sign any assemblies that still need to be loaded (or whitelist them via sys.sp_add_trusted_assembly as a last resort).',
+                   N'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/clr-strict-security');
+  END;
+
 /*OLE automation procedures*/
 INSERT INTO #Results
             ([Priority],
@@ -1383,6 +1808,34 @@ FROM   sys.[configurations]
 WHERE  [name] = 'cross db ownership chaining'
        AND [value_in_use] = 1;
 
+/*database level ownership chaining (master, msdb and tempdb have it on by design)*/
+INSERT INTO #Results
+            ([Priority],
+             [Findings Group],
+             [Finding],
+             [Database],
+             [Details],
+             [Recommendation],
+             [URL])
+SELECT 2,
+       'Privilege Escalation Path',
+       N'Database with cross-database ownership chaining enabled',
+       [name],
+       N'Database ' + QUOTENAME([name])
+       + N' has the DB_CHAINING option enabled.'
+       + @crlf
+       + N'This allows objects in this database to take part in ownership chains that span databases, so a user with access to a view or procedure in another database'
+       + @crlf
+       + N'owned by the same login can read or modify data in ' + QUOTENAME([name]) + N' without having been granted any permissions on it.',
+       N'Review if cross-database ownership chaining is really needed for ' + QUOTENAME([name]) + N'.'
+       + @crlf
+       + N'If not, disable it with ALTER DATABASE ' + QUOTENAME([name]) + N' SET DB_CHAINING OFF;',
+       N'https://learn.microsoft.com/en-us/sql/relational-databases/security/cross-db-ownership-chaining-server-configuration-option'
+FROM   sys.[databases]
+WHERE  [database_id] > 4
+       AND [is_db_chaining_on] = 1
+       AND [state] = 0;
+
 /*startup stored procedures */
 INSERT INTO #Results
             ([Priority],
@@ -1395,8 +1848,8 @@ SELECT 2,
        'Attack Surface',
        N'Startup stored procedure',
        N'Stored procedure [master].'
-       + QUOTENAME(SCHEMA_NAME([schema_id])) + N'.'
-       + QUOTENAME([name])
+       + QUOTENAME([s].[name]) + N'.'
+       + QUOTENAME([p].[name])
        + N' is configured to run automatically at SQL Server startup.'
        + @crlf
        + N'Startup stored procedures run with sysadmin privileges.'
@@ -1404,38 +1857,59 @@ SELECT 2,
        + N'If an attacker can modify the code of a startup stored procedure, they can execute arbitrary code with those privileges every time SQL Server starts.'
        + @crlf
        + N'This makes startup stored procedures a high-value target for attackers looking to maintain persistence on an instance.',
-       +N'Review the code of any stored procedures configured to run at startup and ensure they are secure and necessary.',
+       N'Review the code of any stored procedures configured to run at startup and ensure they are secure and necessary.',
        N'https://vladdba.com/StartupProcs'
-FROM   sys.[procedures]
-WHERE  [is_auto_executed] = 1;
+FROM   master.sys.[procedures] AS [p]
+       INNER JOIN master.sys.[schemas] AS [s]
+               ON [p].[schema_id] = [s].[schema_id]
+WHERE  [p].[is_auto_executed] = 1;
 
 /*agent jobs running on startup*/
-INSERT INTO #Results
-            ([Priority],
-             [Findings Group],
-             [Finding],
-             [Details],
-             [Recommendation],
-             [URL])
-SELECT 2                            AS [Priority],
-       'Attack Surface'     AS [Findings Group],
-       N'Agent job runs at startup' AS [Finding],
-       N'Agent job "' + [j].[name]
-       + N'" is configured to run automatically at SQL Server Agent startup.'
-       + @crlf
-       + N'If a malicious job step is introduced, it runs with the Agent service account''s privileges'
-       + @crlf
-       + N'without requiring any explicit invocation, making it a viable persistence mechanism.',
-       N'Review any agent jobs configured to run at startup and ensure they are secure and necessary.',
-       NULL
-FROM   msdb.dbo.[sysschedules] [s]
-       JOIN msdb.dbo.[sysjobschedules] [js]
-         ON [s].[schedule_id] = [js].[schedule_id]
-       JOIN msdb.dbo.[sysjobs] [j]
-         ON [js].[job_id] = [j].[job_id]
-WHERE  [s].[freq_type] = 64
-       AND [s].[enabled] = 1
-       AND [j].[enabled] = 1;
+BEGIN TRY
+    INSERT INTO #Results
+                ([Priority],
+                 [Findings Group],
+                 [Finding],
+                 [Details],
+                 [Recommendation],
+                 [URL])
+    SELECT 2                            AS [Priority],
+           'Attack Surface'             AS [Findings Group],
+           N'Agent job runs at startup' AS [Finding],
+           N'Agent job "' + [j].[name]
+           + N'" is configured to run automatically at SQL Server Agent startup.'
+           + @crlf
+           + N'If a malicious job step is introduced, it runs with the Agent service account''s privileges'
+           + @crlf
+           + N'without requiring any explicit invocation, making it a viable persistence mechanism.',
+           N'Review any agent jobs configured to run at startup and ensure they are secure and necessary.',
+           NULL
+    FROM   msdb.dbo.[sysschedules] [s]
+           JOIN msdb.dbo.[sysjobschedules] [js]
+             ON [s].[schedule_id] = [js].[schedule_id]
+           JOIN msdb.dbo.[sysjobs] [j]
+             ON [js].[job_id] = [j].[job_id]
+    WHERE  [s].[freq_type] = 64
+           AND [s].[enabled] = 1
+           AND [j].[enabled] = 1;
+END TRY
+BEGIN CATCH
+    SET @error_message = ERROR_MESSAGE();
+
+    INSERT INTO #Results
+                ([Priority],
+                 [Findings Group],
+                 [Finding],
+                 [Database],
+                 [Details],
+                 [Recommendation])
+    VALUES      (50,
+                 'Check Failed',
+                 N'Agent job runs at startup - failed',
+                 N'msdb',
+                 @error_message,
+                 N'Review the error message for details on what went wrong.');
+END CATCH;
 
 /*remote access enabled*/
 INSERT INTO #Results
@@ -1488,7 +1962,7 @@ IF (@version >= 17)
       WHERE @ext_rest_endpoint_enabled = 1;
 
   END;
-/*trustworthy database with sysadmin owner*/
+/*trustworthy databases and databases owned by privileged logins*/
 INSERT INTO #Results
             ([Priority],
              [Findings Group],
@@ -1497,80 +1971,94 @@ INSERT INTO #Results
              [Details],
              [Recommendation],
              [URL])
-SELECT 1,
+SELECT CASE
+         WHEN [o].[is_trustworthy_on] = 1
+              AND [o].[owner_privilege] IS NOT NULL THEN 1
+         ELSE 2
+       END,
        'Privilege Escalation Path',
-       N'Trustworthy database with sysadmin owner',
-       [d].[name],
-       N'Database ' + QUOTENAME([d].[name])
-       + N' has the TRUSTWORTHY property enabled and is owned by '
-       + QUOTENAME([l].[name])
-       + ' who is a member of the sysadmin role.'
-       + @crlf
-       + N'If an attacker can create or modify objects in this database, they can leverage the TRUSTWORTHY setting to escalate their privileges to sysadmin.',
-       N'Review if the TRUSTWORTHY property needs to be enabled for '
-       + QUOTENAME([d].[name]) + N'.' + @crlf
-       + N'Consider changing the database owner to a non-sysadmin, ideally disabled, login, and ensure that only trusted principals have access to modify objects in the database.',
+       CASE
+         WHEN [o].[is_trustworthy_on] = 1
+              AND [o].[owner_privilege] IS NOT NULL THEN N'Trustworthy database with privileged owner'
+         WHEN [o].[is_trustworthy_on] = 1 THEN N'Trustworthy database with non-privileged owner'
+         ELSE N'Database owned by privileged login'
+       END,
+       [o].[name],
+       N'Database ' + QUOTENAME([o].[name])
+       + CASE
+           WHEN [o].[is_trustworthy_on] = 1 THEN N' has the TRUSTWORTHY property enabled'
+           ELSE N''
+         END
+       + CASE
+           WHEN [o].[is_trustworthy_on] = 1 THEN N' and is owned by '
+           ELSE N' is owned by '
+         END
+       + CASE
+           WHEN [o].[owner_name] IS NULL THEN N'a login that no longer exists on this instance (SID ' + CONVERT(NVARCHAR(100), [o].[owner_sid], 1) + N')'
+           ELSE QUOTENAME([o].[owner_name])
+                + CASE
+                    WHEN [o].[owner_privilege] IS NOT NULL THEN N' who ' + [o].[owner_privilege]
+                    ELSE N''
+                  END
+         END
+       + N'.' + @crlf
+       + CASE
+           WHEN [o].[is_trustworthy_on] = 1
+                AND [o].[owner_privilege] IS NOT NULL THEN N'Any db_owner member (or anyone who can create or modify objects that run as the database owner) in this database can leverage the TRUSTWORTHY setting to escalate their privileges to the owner''s server level privileges.'
+           WHEN [o].[is_trustworthy_on] = 1 THEN N'Even when the database owner is not privileged, TRUSTWORTHY ON allows code running in the database to be trusted in a broader server context.'
+                                                 + @crlf
+                                                 + N'This loosens the default security boundary between the database and the instance, and becomes a sysadmin escalation path the moment the owner is changed to a privileged login.'
+           ELSE N'When a database is owned by a privileged login, db_owner members can impersonate the database owner within the database,'
+                + @crlf
+                + N'and if TRUSTWORTHY ever gets enabled, this extends to the owner''s server-level privileges.'
+         END,
+       CASE
+         WHEN [o].[is_trustworthy_on] = 1 THEN N'Review if the TRUSTWORTHY property needs to be enabled for ' + QUOTENAME([o].[name]) + N'.' + @crlf
+         ELSE N''
+       END
+       + N'Consider changing the database owner to a non-privileged, ideally disabled, login, and ensure that only trusted principals have access to modify objects in the database.',
        N'https://vladdba.com/TrustworthySysadmin'
-FROM   sys.[databases] [d]
-       INNER JOIN sys.[syslogins] [l]
-               ON [d].[owner_sid] = [l].[sid]
-WHERE  [d].[database_id] > 4
-       AND [d].[is_trustworthy_on] = 1
-       AND [l].[sysadmin] = 1;
-
-/*trustworthy database*/
-INSERT INTO #Results
-            ([Priority],
-             [Findings Group],
-             [Finding],
-             [Database],
-             [Details],
-             [Recommendation],
-             [URL])
-SELECT 2,
-       'Privilege Escalation Path',
-       N'Trustworthy database with non-sysadmin owner',
-       [d].[name],
-       N'Database ' + QUOTENAME([d].[name])
-       + N' has the TRUSTWORTHY property enabled.'
-       + @crlf
-       + N'Even when the database owner is not a sysadmin, TRUSTWORTHY ON allows code running in the database to be trusted in a broader server context.'
-       + @crlf
-       + N'This loosens the default security boundary between the database and the instance.',
-       N'Review if the TRUSTWORTHY property needs to be enabled for '
-       + QUOTENAME([d].[name]) + N'.',
-       N'https://vladdba.com/TrustworthySysadmin'
-FROM   sys.[databases] AS [d]
-       INNER JOIN sys.[syslogins] [l]
-               ON [d].[owner_sid] = [l].[sid]
-WHERE  [d].[database_id] > 4
-       AND [d].[is_trustworthy_on] = 1
-       AND [l].[sysadmin] <> 1;
-
-/*database owner is sysadmin role member*/
-INSERT INTO #Results
-            ([Priority],
-             [Findings Group],
-             [Finding],
-             [Database],
-             [Details],
-             [Recommendation],
-             [URL])
-SELECT 2,
-       'Privilege Escalation Path',
-       N'Database owned by sysadmin',
-       [d].[name],
-       N'When a database is owned by a sysadmin login, db_owner members can impersonate the database owner within the database,'
-       + @crlf
-       + N'and depending on TRUSTWORTHY state, this can extend to server-level sysadmin privileges.',
-       N'Consider changing the database owner to a non-sysadmin, ideally disabled, login, and ensure that only trusted principals have access to modify objects in the database.',
-       N'https://vladdba.com/TrustworthySysadmin'
-FROM   sys.[databases] AS [d]
-       INNER JOIN sys.[syslogins] [l]
-               ON [d].[owner_sid] = [l].[sid]
-WHERE  [d].[database_id] > 4
-       AND [d].[is_trustworthy_on] = 0
-       AND [l].[sysadmin] = 1;
+FROM   (SELECT [d].[name],
+               [d].[is_trustworthy_on],
+               [d].[owner_sid],
+               [p].[name] AS [owner_name],
+               CASE
+                 WHEN [p].[sid] = 0x01 THEN N'is the sa login'
+                 WHEN EXISTS (SELECT 1
+                              FROM   sys.[server_role_members] AS [rm]
+                                     INNER JOIN sys.[server_principals] AS [r]
+                                             ON [rm].[role_principal_id] = [r].[principal_id]
+                              WHERE  [rm].[member_principal_id] = [p].[principal_id]
+                                     AND [r].[name] = N'sysadmin') THEN N'is a member of the sysadmin role'
+                 WHEN EXISTS (SELECT 1
+                              FROM   sys.[server_permissions] AS [sp]
+                                     WHERE  [sp].[grantee_principal_id] = [p].[principal_id]
+                                     AND [sp].[class] = 100
+                                     AND [sp].[type] = 'CL'
+                                     AND [sp].[state] IN ( 'G', 'W' )) THEN N'has the CONTROL SERVER permission'
+                 WHEN EXISTS (SELECT 1
+                              FROM   sys.[server_permissions] AS [sp]
+                              WHERE  [sp].[grantee_principal_id] = [p].[principal_id]
+                                     AND [sp].[class] = 100
+                                     AND [sp].[type] = 'IAL'
+                                     AND [sp].[state] IN ( 'G', 'W' )) THEN N'has the IMPERSONATE ANY LOGIN permission'
+                 WHEN EXISTS (SELECT 1
+                              FROM   sys.[server_role_members] AS [rm]
+                                     INNER JOIN sys.[server_principals] AS [r]
+                                             ON [rm].[role_principal_id] = [r].[principal_id]
+                              WHERE  [rm].[member_principal_id] = [p].[principal_id]
+                                     AND [r].[name] = N'securityadmin') THEN N'is a member of the securityadmin role'
+               END        AS [owner_privilege]
+        FROM   sys.[databases] AS [d]
+               LEFT JOIN sys.[server_principals] AS [p]
+                      ON [d].[owner_sid] = [p].[sid]
+        WHERE  [d].[database_id] > 4
+               AND [d].[state] = 0
+               AND [d].[source_database_id] IS NULL) AS [o]
+WHERE  [o].[is_trustworthy_on] = 1
+        OR [o].[owner_privilege] IS NOT NULL
+ORDER  BY [o].[is_trustworthy_on] DESC,
+          [o].[name];
 
 /*permissions granted to public server role*/
 INSERT INTO #Results
@@ -1584,7 +2072,13 @@ SELECT 2,
        'Excessive Privileges',
        N'Permission granted to public server role',
        N'The ' + [perm].[permission_name]
-       + N' permission is granted to the public server role.'
+       + N' permission is granted to the public server role'
+       + CASE
+           WHEN [perm].[class] = 101 THEN N' on login ' + QUOTENAME(SUSER_NAME([perm].[major_id]))
+           WHEN [perm].[class] = 105 THEN N' on endpoint ' + QUOTENAME((SELECT [e].[name] FROM sys.[endpoints] AS [e] WHERE [e].[endpoint_id] = [perm].[major_id]))
+           ELSE N''
+         END
+       + N'.'
        + @crlf
        + N'Since every login is a member of the public role, this permission is effectively granted to all logins on the instance.',
        N'Revoke the ' + [perm].[permission_name]
@@ -1598,7 +2092,8 @@ FROM   sys.[server_permissions] AS [perm]
        INNER JOIN sys.[server_principals] AS [pri]
                ON [perm].[grantee_principal_id] = [pri].[principal_id]
 WHERE  [pri].[name] = N'public'
-       AND [perm].[type] NOT IN ( 'VWDB', 'CO', 'IAL', 'CL' )
+       AND [perm].[state] IN ( 'G', 'W' )
+       AND [perm].[type] NOT IN ( 'VWDB', 'CO', 'IAL', 'CL' );
 
 /*high privilege permissions granted to public server role*/
 INSERT INTO #Results
@@ -1624,7 +2119,9 @@ FROM   sys.[server_permissions] AS [perm]
        INNER JOIN sys.[server_principals] AS [pri]
                ON [perm].[grantee_principal_id] = [pri].[principal_id]
 WHERE  [pri].[name] = N'public'
-       AND [perm].[type] IN ( 'IAL', 'CL' )
+       AND [perm].[state] IN ( 'G', 'W' )
+       AND [perm].[class] = 100
+       AND [perm].[type] IN ( 'IAL', 'CL' );
 
 /*database level checks*/
 INSERT INTO #Databases
@@ -1639,20 +2136,47 @@ WHERE  [p].[permission_name] = 'SELECT'
                                       N'rdsadmin', N'rdsadmininternal', N'ssisdb', N'tempdb')
        AND [d].[state] = 0;
 
-UPDATE #Databases
-SET    [SFPPC] = 1
-WHERE  [ID] IN (SELECT [database_id]
-              FROM   sys.[databases]
-              WHERE  [database_id] > 4
-                     AND [state] = 0
-                     AND [source_database_id] IS NULL /* exclude snapshot databases */
-                     AND [name] NOT IN (SELECT [adc].[database_name]
-                                        FROM   sys.[availability_replicas] AS [ar]
-                                               JOIN sys.[availability_databases_cluster] [adc]
-                                                 ON [adc].[group_id] = [ar].[group_id]
-                                        WHERE  [ar].[secondary_role_allow_connections] = 0
-                                               AND [ar].[replica_server_name] = @@SERVERNAME
-                                               AND sys.fn_hadr_is_primary_replica([adc].[database_name]) = 0));
+/*databases that are safe to query for permissions - excludes snapshots and non-readable AG secondaries (AG DMVs exist only on 2012+ and need VIEW SERVER STATE)*/
+BEGIN TRY
+    IF ( @version >= 11 )
+      BEGIN
+          UPDATE #Databases
+          SET    [SFPPC] = 1
+          WHERE  [ID] IN (SELECT [database_id]
+                          FROM   sys.[databases]
+                          WHERE  [database_id] > 4
+                                 AND [state] = 0
+                                 AND [source_database_id] IS NULL /* exclude snapshot databases */
+                                 AND [name] NOT IN (SELECT [adc].[database_name]
+                                                    FROM   sys.[availability_replicas] AS [ar]
+                                                           JOIN sys.[availability_databases_cluster] [adc]
+                                                             ON [adc].[group_id] = [ar].[group_id]
+                                                    WHERE  [ar].[secondary_role_allow_connections] = 0
+                                                           AND [ar].[replica_server_name] = @@SERVERNAME
+                                                           AND sys.fn_hadr_is_primary_replica([adc].[database_name]) = 0));
+      END;
+    ELSE
+      BEGIN
+          UPDATE #Databases
+          SET    [SFPPC] = 1
+          WHERE  [ID] IN (SELECT [database_id]
+                          FROM   sys.[databases]
+                          WHERE  [database_id] > 4
+                                 AND [state] = 0
+                                 AND [source_database_id] IS NULL);
+      END;
+END TRY
+BEGIN CATCH
+    /*without VIEW SERVER STATE we cannot tell AG secondaries apart, so only databases that are definitely readable get checked*/
+    UPDATE #Databases
+    SET    [SFPPC] = 1
+    WHERE  [ID] IN (SELECT [database_id]
+                    FROM   sys.[databases]
+                    WHERE  [database_id] > 4
+                           AND [state] = 0
+                           AND [source_database_id] IS NULL
+                           AND DATABASEPROPERTYEX([name], 'Updateability') = 'READ_WRITE');
+END CATCH;
 
 
 /*All database level checks are handled in this cursor*/
@@ -1665,14 +2189,18 @@ OPEN db_cursor;
 
 FETCH NEXT FROM db_cursor INTO @safe_for_ppc, @db_name;
 
+/*
+Database names are never concatenated into string literals inside the dynamic SQL - QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT is evaluated 
+in the target database instead - so a maliciously named database cannot inject code that would run with the caller's privileges.
+*/
 WHILE @@FETCH_STATUS = 0
   BEGIN
-         SET @quoted_db_name = QUOTENAME(@db_name);
+      SET @quoted_db_name = QUOTENAME(@db_name);
+
       /*db_owner role membership*/
       SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
                     + N'SELECT 2, ''Excessive Privileges'', N''db_owner role membership'','
-                    + @crlf + N'DB_NAME(), N''In ' + @quoted_db_name
-                    + N', the user ''+QUOTENAME(u.[name]) +N'' is a member of the db_owner role.'
+                    + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'', the user ''+QUOTENAME(u.[name]) +N'' is a member of the db_owner role.'
                     + @crlf
                     + N'The db_owner role grants complete control over the database, including the ability to change permissions for other users,'
                     + @crlf
@@ -1686,39 +2214,40 @@ WHILE @@FETCH_STATUS = 0
                     + N'INNER JOIN sys.database_principals r ON m.role_principal_id = r.principal_id'
                     + @crlf
                     + N'WHERE u.name NOT IN (N''dbo'',N''RSExecRole'') AND u.[type] <> ''R'' AND r.name = ''db_owner'' OPTION (RECOMPILE);';
+
       BEGIN TRY
-      INSERT INTO #Results
-                  ([Priority],
-                   [Findings Group],
-                   [Finding],
-                   [Database],
-                   [Details],
-                   [Recommendation])
-      EXEC sp_executesql
-        @sql;
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation])
+          EXEC sp_executesql
+            @sql;
       END TRY
-        BEGIN CATCH
-            SET @error_message = ERROR_MESSAGE();
-            INSERT INTO #Results
-                        ([Priority],
-                         [Findings Group],
-                         [Finding],
-                         [Database],
-                         [Details],
-                         [Recommendation])
-            VALUES (50,
-                    'Check Failed',
-                    N'db_owner role membership - failed',
-                    @db_name,
-                    @error_message,
-                    N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
-        END CATCH;
+      BEGIN CATCH
+          SET @error_message = ERROR_MESSAGE();
+
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation])
+          VALUES      (50,
+                       'Check Failed',
+                       N'db_owner role membership - failed',
+                       @db_name,
+                       @error_message,
+                       N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+      END CATCH;
 
       /*db_accessadmin ,db_securityadmin ,db_ddladmin role membership*/
       SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
                     + N'SELECT 2, ''Excessive Privileges'', N''Powerful database role membership'','
-                    + @crlf + N'DB_NAME(), N''In ' + @quoted_db_name
-                    + N', the user ''+QUOTENAME(u.[name]) +N'' is a member of the ''+QUOTENAME(r.[name]) +N'' role.'
+                    + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'', the user ''+QUOTENAME(u.[name]) +N'' is a member of the ''+QUOTENAME(r.[name]) +N'' role.'
                     + @crlf
                     + N'db_accessadmin, db_securityadmin, and db_ddladmin roles grant elevated abilities including managing user access, modifying permissions, and altering schema.'
                     + @crlf
@@ -1732,39 +2261,40 @@ WHILE @@FETCH_STATUS = 0
                     + N'INNER JOIN sys.database_principals r ON m.role_principal_id = r.principal_id'
                     + @crlf
                     + N'WHERE u.name NOT IN (N''dbo'',N''RSExecRole'') AND u.[type] <> ''R'' AND r.name IN (N''db_accessadmin'' , N''db_securityadmin'' , N''db_ddladmin'') OPTION (RECOMPILE);';
-         BEGIN TRY
-      INSERT INTO #Results
-                  ([Priority],
-                   [Findings Group],
-                   [Finding],
-                   [Database],
-                   [Details],
-                   [Recommendation])
-      EXEC sp_executesql
-        @sql;
-        END TRY
-        BEGIN CATCH
-            SET @error_message = ERROR_MESSAGE();
-            INSERT INTO #Results
-                        ([Priority],
-                         [Findings Group],
-                         [Finding],
-                         [Database],
-                         [Details],
-                         [Recommendation])
-            VALUES (50,
-                    'Check Failed',
-                    N'Powerful database role membership - failed',
-                    @db_name,
-                    @error_message,
-                    N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
-        END CATCH;
+
+      BEGIN TRY
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation])
+          EXEC sp_executesql
+            @sql;
+      END TRY
+      BEGIN CATCH
+          SET @error_message = ERROR_MESSAGE();
+
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation])
+          VALUES      (50,
+                       'Check Failed',
+                       N'Powerful database role membership - failed',
+                       @db_name,
+                       @error_message,
+                       N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+      END CATCH;
 
       /*nested roles*/
       SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
                     + N'SELECT 3, ''Excessive Privileges'', N''Nested roles'','
-                    + @crlf + N'DB_NAME(), N''In ' + @quoted_db_name
-                    + N', the role ''+QUOTENAME(u.[name]) +N'' is a member of the ''+QUOTENAME(r.[name]) +N'' role.'
+                    + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'', the role ''+QUOTENAME(u.[name]) +N'' is a member of the ''+QUOTENAME(r.[name]) +N'' role.'
                     + @crlf
                     + N'Nested role memberships can lead to unintended privilege escalation if not properly managed, as permissions granted to a role are inherited by all its members.'','
                     + @crlf
@@ -1778,33 +2308,132 @@ WHILE @@FETCH_STATUS = 0
                     + N'WHERE u.name NOT IN (''dbo'',''RSExecRole'') AND u.[type] = ''R'''
                     + @crlf
                     + N'AND (r.principal_id >= 16384 AND r.principal_id <= 16393) OPTION (RECOMPILE);';
+
       BEGIN TRY
-      INSERT INTO #Results
-                  ([Priority],
-                   [Findings Group],
-                   [Finding],
-                   [Database],
-                   [Details],
-                   [Recommendation])
-      EXEC sp_executesql
-        @sql;
-        END TRY
-        BEGIN CATCH
-            SET @error_message = ERROR_MESSAGE();
-            INSERT INTO #Results
-                        ([Priority],
-                         [Findings Group],
-                         [Finding],
-                         [Database],
-                         [Details],
-                         [Recommendation])
-            VALUES (50,
-                    'Check Failed',
-                    N'Nested roles - failed',
-                    @db_name,
-                    @error_message,
-                    N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
-        END CATCH;
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation])
+          EXEC sp_executesql
+            @sql;
+      END TRY
+      BEGIN CATCH
+          SET @error_message = ERROR_MESSAGE();
+
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation])
+          VALUES      (50,
+                       'Check Failed',
+                       N'Nested roles - failed',
+                       @db_name,
+                       @error_message,
+                       N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+      END CATCH;
+
+      /*guest user with CONNECT - enabled by design in master, msdb and tempdb*/
+      IF ( @db_name NOT IN ( N'master', N'msdb' ) )
+        BEGIN
+            SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
+                          + N'SELECT 2, ''Excessive Privileges'', N''guest user enabled'','
+                          + @crlf + N'DB_NAME(), N''The guest user has CONNECT permission in '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N''.'
+                          + @crlf
+                          + N'Any login on the instance, even those without a user mapped in this database, can connect to it as guest and use whatever permissions'
+                          + @crlf
+                          + N'have been granted to guest or to the public role, including objects that are accessible via ownership chaining.'','
+                          + @crlf
+                          + N'N''Unless the application explicitly depends on it, disable it with REVOKE CONNECT FROM guest; while in the context of '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N''.'''
+                          + @crlf + N'FROM sys.database_permissions AS p'
+                          + @crlf
+                          + N'WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N''guest'') AND p.class = 0 AND p.[type] = ''CO'' AND p.[state] = ''G'' OPTION (RECOMPILE);';
+
+            BEGIN TRY
+                INSERT INTO #Results
+                            ([Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Database],
+                             [Details],
+                             [Recommendation])
+                EXEC sp_executesql
+                  @sql;
+            END TRY
+            BEGIN CATCH
+                SET @error_message = ERROR_MESSAGE();
+
+                INSERT INTO #Results
+                            ([Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Database],
+                             [Details],
+                             [Recommendation])
+                VALUES      (50,
+                             'Check Failed',
+                             N'guest user enabled - failed',
+                             @db_name,
+                             @error_message,
+                             N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+            END CATCH;
+        END;
+
+      /*UNSAFE and EXTERNAL_ACCESS CLR assemblies*/
+      SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
+                    + N'SELECT CASE WHEN ' + CAST(@clr_enabled AS NCHAR(1)) + N' = 0 THEN 3 WHEN a.permission_set = 3 THEN 1 ELSE 2 END, ''Remote Code Execution'','
+                    + @crlf + N'CASE a.permission_set WHEN 3 THEN N''UNSAFE'' ELSE N''EXTERNAL_ACCESS'' END + N'' CLR assembly'','
+                    + @crlf + N'DB_NAME(), N''Assembly '' + QUOTENAME(a.name) + N'' in '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'' is registered with the '' + a.permission_set_desc COLLATE DATABASE_DEFAULT + N'' permission set.'
+                    + @crlf
+                    + N''' + CASE WHEN a.permission_set = 3 THEN N''UNSAFE assemblies can call unmanaged code and interact with the OS with the privileges of the SQL Server service account, just like xp_cmdshell.'''
+                    + @crlf
+                    + N'ELSE N''EXTERNAL_ACCESS assemblies can access the file system, network, registry and environment variables with the privileges of the SQL Server service account.'' END'
+                    + CASE
+                        WHEN @clr_enabled = 0 THEN N' + N''' + @crlf + N'CLR integration is currently disabled, so the assembly cannot execute until someone enables it.'''
+                        ELSE N''
+                      END + N','
+                    + @crlf
+                    + N'N''Review the code of the assembly, confirm it is signed by a trusted certificate or asymmetric key, and make sure only trusted principals can alter it or create new assemblies in '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N''.'','
+                    + @crlf
+                    + N'N''https://learn.microsoft.com/en-us/sql/relational-databases/clr-integration/security/clr-integration-code-access-security'''
+                    + @crlf + N'FROM sys.assemblies AS a'
+                    + @crlf
+                    + N'WHERE a.is_user_defined = 1 AND a.permission_set IN (2, 3) OPTION (RECOMPILE);';
+
+      BEGIN TRY
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation],
+                       [URL])
+          EXEC sp_executesql
+            @sql;
+      END TRY
+      BEGIN CATCH
+          SET @error_message = ERROR_MESSAGE();
+
+          INSERT INTO #Results
+                      ([Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Database],
+                       [Details],
+                       [Recommendation])
+          VALUES      (50,
+                       'Check Failed',
+                       N'CLR assembly - failed',
+                       @db_name,
+                       @error_message,
+                       N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+      END CATCH;
 
       /*explicit permissions granted to public*/
       IF ( @safe_for_ppc = 1
@@ -1814,9 +2443,9 @@ WHILE @@FETCH_STATUS = 0
                           + N'SELECT 2, ''Excessive Privileges'','
                           + @crlf
                           + N'N''Permission granted to public database role'','
-                          + @crlf + N'DB_NAME(), N''In ' + @quoted_db_name
-                          + N' the [public] role has been granted the "'' + per.permission_name + N''" permission on the object ['''
-                          + N'+ CASE per.class' + @crlf
+                          + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT'
+                          + N' + N'' the [public] role has been granted the "'' + per.permission_name + N''" permission on the object ['''
+                          + N'+ ISNULL(CASE per.class' + @crlf
                           + N'WHEN 0 THEN db_name()' + @crlf
                           + N'WHEN 3 THEN schema_name(major_id)'
                           + @crlf + N'WHEN 4 THEN printarget.NAME' + @crlf
@@ -1836,7 +2465,8 @@ WHILE @@FETCH_STATUS = 0
                           + N'WHEN 24 THEN sym.NAME' + @crlf
                           + N'WHEN 25 THEN crt.NAME' + @crlf
                           + N'WHEN 26 THEN asym.NAME' + @crlf
-                          + N'END + '']' + @crlf
+                          + N'ELSE N''class '' + CAST(per.class AS NVARCHAR(10)) + N'' / id '' + CAST(per.major_id AS NVARCHAR(10))' + @crlf
+                          + N'END, N''<unknown>'') + '']' + @crlf
                           + N'Permissions granted to the public fixed database role apply to all users of the database, including any potential attackers who gain access'','
                           + @crlf
                           + N'N''Revoke the "'' + per.permission_name + ''" permission from the public database role and grant it only to specific users, groups, or roles that require it.'''
@@ -1871,7 +2501,7 @@ WHILE @@FETCH_STATUS = 0
                           + @crlf
                           + N'WHERE per.grantee_principal_id = DATABASE_PRINCIPAL_ID(''public'')'
                           + @crlf
-                          + N'AND class <> 1 /* Object or Columns (class = 1) are handled by VA1054 and have different remediation syntax */'
+                          + N'AND class <> 1 /* object and column level permissions (class = 1) are intentionally left out to keep the noise down */'
                           + @crlf + N'AND [state] IN (''G'',''W'')'
                           + @crlf + N'AND NOT (' + @crlf + N'  per.class = 0'
                           + @crlf + N'AND prin.NAME = ''public''' + @crlf
@@ -1880,19 +2510,8 @@ WHILE @@FETCH_STATUS = 0
                           + N'AND permission_name IN (N''VIEW ANY COLUMN ENCRYPTION KEY DEFINITION'''
                           + @crlf
                           + N',N''VIEW ANY COLUMN MASTER KEY DEFINITION'')) OPTION (RECOMPILE);';
+
             BEGIN TRY
-            INSERT INTO #Results
-                        ([Priority],
-                         [Findings Group],
-                         [Finding],
-                         [Database],
-                         [Details],
-                         [Recommendation])
-            EXEC sp_executesql
-              @sql;
-            END TRY
-            BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
                 INSERT INTO #Results
                             ([Priority],
                              [Findings Group],
@@ -1900,26 +2519,38 @@ WHILE @@FETCH_STATUS = 0
                              [Database],
                              [Details],
                              [Recommendation])
-                VALUES (50,
-                        'Check Failed',
-                        N'Permission granted to public database role - failed',
-                        @db_name,
-                        @error_message,
-                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+                EXEC sp_executesql
+                  @sql;
+            END TRY
+            BEGIN CATCH
+                SET @error_message = ERROR_MESSAGE();
+
+                INSERT INTO #Results
+                            ([Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Database],
+                             [Details],
+                             [Recommendation])
+                VALUES      (50,
+                             'Check Failed',
+                             N'Permission granted to public database role - failed',
+                             @db_name,
+                             @error_message,
+                             N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
             END CATCH;
         END;
 
       /* EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role */
-      IF (@safe_for_ppc = 1 
-           AND @version >= 17 
-           AND @ext_rest_endpoint_enabled = 1)
-         BEGIN
-             SELECT @sql = CAST(N'USE ' + @quoted_db_name + N';' AS NVARCHAR(MAX)) + @crlf
+      IF ( @safe_for_ppc = 1
+           AND @version >= 17
+           AND @ext_rest_endpoint_enabled = 1 )
+        BEGIN
+            SELECT @sql = CAST(N'USE ' + @quoted_db_name + N';' AS NVARCHAR(MAX)) + @crlf
                           + N'SELECT 2, ''Excessive Privileges'','
                           + @crlf
                           + N'N''EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role'','
-                          + @crlf + N'DB_NAME(), N''In ' + @quoted_db_name
-                          + N' the QUOTENAME([dp].[name]) principal has been granted the "EXECUTE ANY EXTERNAL ENDPOINT" permission'' + CASE WHEN [perm].[state] = ''W'' THEN N'' (WITH GRANT OPTION)'' ELSE '''' END + N''.'
+                          + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'' the '' + QUOTENAME([dp].[name]) + N'' principal has been granted the "EXECUTE ANY EXTERNAL ENDPOINT" permission'' + CASE WHEN [perm].[state] = ''W'' THEN N'' (WITH GRANT OPTION)'' ELSE '''' END + N''.'
                           + @crlf + N'This permission allows the principal to execute sp_invoke_external_rest_endpoint, which can be leveraged to exfiltrate data or perform command and control operations.'','
                           + @crlf + N'N''Review if the EXECUTE ANY EXTERNAL ENDPOINT permission is required for '' + QUOTENAME([dp].[name]) + N''. If not, revoke it.'
                           + @crlf + N'If it is required, ensure that the principal is trusted and that its usage of sp_invoke_external_rest_endpoint is monitored and restricted to known safe endpoints.'','
@@ -1927,8 +2558,9 @@ WHILE @@FETCH_STATUS = 0
                           + @crlf + N'FROM [sys].[database_permissions] [perm]'
                           + @crlf + N'INNER JOIN [sys].[database_principals] [dp]'
                           + @crlf + N'ON [perm].[grantee_principal_id] = [dp].[principal_id]'
-                          + @crlf + N'WHERE [perm].[type] = ''EAEE'' AND [perm].[state] IN (''G'',''W'') OPTION (RECOMPILE);'
-                BEGIN TRY
+                          + @crlf + N'WHERE [perm].[type] = ''EAEE'' AND [perm].[state] IN (''G'',''W'') OPTION (RECOMPILE);';
+
+            BEGIN TRY
                 INSERT INTO #Results
                             ([Priority],
                              [Findings Group],
@@ -1939,24 +2571,26 @@ WHILE @@FETCH_STATUS = 0
                              [URL])
                 EXEC sp_executesql
                   @sql;
-                END TRY
-                BEGIN CATCH
-                    SET @error_message = ERROR_MESSAGE();
-                    INSERT INTO #Results
-                                ([Priority],
-                                 [Findings Group],
-                                 [Finding],
-                                 [Database],
-                                 [Details],
-                                 [Recommendation])
-                    VALUES (50,
-                            'Check Failed',
-                            N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role - failed',
-                            @db_name,
-                            @error_message,
-                            N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
-                END CATCH;
-         END;
+            END TRY
+            BEGIN CATCH
+                SET @error_message = ERROR_MESSAGE();
+
+                INSERT INTO #Results
+                            ([Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Database],
+                             [Details],
+                             [Recommendation])
+                VALUES      (50,
+                             'Check Failed',
+                             N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role - failed',
+                             @db_name,
+                             @error_message,
+                             N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+            END CATCH;
+        END;
+
       FETCH NEXT FROM db_cursor INTO @safe_for_ppc, @db_name;
   END;
 
@@ -1965,12 +2599,11 @@ CLOSE db_cursor;
 DEALLOCATE db_cursor;
 
 /*update for master and msdb*/
-      UPDATE #Results
-      SET    [Priority] = 1,
-             [Finding] = [Finding] + N' in system database'
-      WHERE  [Database] IN ( N'master', N'msdb' )
-             AND [Finding] IN ( N'db_owner role membership', N'Powerful database role membership', N'Nested roles' );
-
+UPDATE #Results
+SET    [Priority] = 1,
+       [Finding] = [Finding] + N' in system database'
+WHERE  [Database] IN ( N'master', N'msdb' )
+       AND [Finding] IN ( N'db_owner role membership', N'Powerful database role membership', N'Nested roles' );
 
 /*return result*/
 SELECT [Priority],

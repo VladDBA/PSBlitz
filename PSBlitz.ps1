@@ -345,8 +345,8 @@ param(
 
 ###Internal params
 #Version
-$Vers = "6.2.0"
-$VersDate = "2026-10-08"
+$Vers = "6.3.0"
+$VersDate = "2026-12-14"
 $TwoMonthsFromRelease = [datetime]::ParseExact("$VersDate", 'yyyy-MM-dd', $null).AddMonths(2)
 $NowDate = Get-Date
 #Get script path
@@ -372,12 +372,12 @@ $ResourceList = @("PSBlitzOutput.xlsx", "spBlitz_NonSPLatest.sql", "spBlitzCache
 
 ## we use these to make sure someone didn't modify the scripts in the Resources folder
 $storedHashes = @{
-	"spBlitz_NonSPLatest.sql"            = "D30A7E2FD925818F05BA8A679BBA66BAD970B05AFCC964CDCAA53CDB8052F993"
-	"spBlitzCache_NonSPLatest.sql"       = "9106020B4522DEEED8F880644EDC54F802F62FEDA065B70D88DE5809AB6B8053"
-	"spBlitzFirst_NonSPLatest.sql"       = "AADCA23451E7541F6166BEC36DBE5BF70D50CBCA7E6FEF336D689395AD19B8BA"
-	"spBlitzIndex_NonSPLatest.sql"       = "90B0E2ACCD0F85FB9F01349E9363BA21269FBAFB6C318D6B0F9767677AD0F69F"
-	"spBlitzLock_NonSPLatest.sql"        = "8CAE24E093AB963DED3BBE71109A6E885A989F9F83C3C3EF13AA9E646D72E456"
-	"spBlitzWho_NonSPLatest.sql"         = "0EDA9B5656B31E233DE92AFB773543E693B404AA160B4387A97374CED97A07E7"
+	"spBlitz_NonSPLatest.sql"            = "EFECB523FEBA170236786BBD9DFDD2BA617CF3D2D7524FD8A35AD8E47C512890"
+	"spBlitzCache_NonSPLatest.sql"       = "F01F17D2178404291EF2F14572B9E2E01FF417448E14AA12DC2E8A1FAF254FF0"
+	"spBlitzFirst_NonSPLatest.sql"       = "39454B9B05528E77CF28DEFAA314154DEBE68510F2C18DDE5FFD1F86C48E4BB1"
+	"spBlitzIndex_NonSPLatest.sql"       = "DC794D3DAD310C343DA8BB4093B8D91D83C2DF89690C445FAAF0E54C714E13A4"
+	"spBlitzLock_NonSPLatest.sql"        = "09A53FC0F9CD0C900D058DA24231FB84B9FA92C5585EE9EF7DE55C9E1A7AD2E0"
+	"spBlitzWho_NonSPLatest.sql"         = "E0D1511825742D97D2B2ED3F056DCD181F11B157BBC792A33B168B7B9AA299DF"
 	"GetBlitzWhoData.sql"                = "76C6BD414726E9DB911F83E9AB6442CF72DA18F0ADAD1A941AA816FFC4C3C0BD"
 	"GetInstanceInfo.sql"                = "F64BCB168585648CEB47AE6F05CF7C9D27CAE6DCF6300B0AEB8942E30566047C"
 	"GetTempDBUsageInfo.sql"             = "F65305AD51321D885458C5898D69657E90EB8A1EEC97922AABC406C494D0BE8B"
@@ -387,10 +387,10 @@ $storedHashes = @{
 	"GetDbInfo.sql"                      = "EE4BAD7941FDC25819294D8653148AB66CFD07FD3EE66E73D7D68D09EFA8BE37"
 	"GetAzureSQLDBInfo.sql"              = "8A18348F7B87C2F5DA047B103E3BF4FEBB455E7498F0C93644DC2CD7E7255506"
 	"GetObjectsWithDangerousOptions.sql" = "AFE74F2FE6D6077AEBF169CC16DE036B08980846E6795DC342372AB8C2A132A9"
-	"spQuickieStore_NonSPLatest.sql"     = "3084C1C5E42AC3FBCBD4100403C9475F4518572A71516EA06D2871D480A04280"
+	"spQuickieStore_NonSPLatest.sql"     = "BEA8E6978D1747346377416BA696CE61E6C48D1D502552FBDE74A8CC48A280C9"
 	"GetQSStatus.sql"                    = "A0D6E7B1C6BC5B0ED5FDF6FD14C5927729F883CB491342F81DCD9BD48A4ACCFE"
-	"spBlitzBackups_NonSPLatest.sql"     = "6B2C4BE1C32F223BDA06518EA6214F17B3DAF4090655910EA7D95B57605357F6"
-	"GetSecurityChecks.sql"              = "6A37636E802264AA9E64F8374A8C3795B8FDD114A76D660324AC1AB79CA25CE0"
+	"spBlitzBackups_NonSPLatest.sql"     = "2CD0B692B3A901922632801D19B3F1350A8DE107FF5A766689B3EA9B64C7B91E"
+	"GetSecurityChecks.sql"              = "CAD8B73C14D6BDD28C4033B9C7FFCBEBFDB93C8C79BB7A583075FAF8C4216BD0"
 }
 
 #Set path+name of the input Excel file
@@ -913,10 +913,6 @@ function Convert-TableToHtml {
 			} elseif ($CSSClass -like "*sortable") {
 				$htmlTableOut = $htmlTableOut -replace "<th>", "<th class=`"sortable`">"
 			} elseif ($CSSClass -eq "CacheTabx") {
-				$htmlTableOut = $htmlTableOut -replace "<td>&lt;\?ClickMe ", "<td>"
-				$htmlTableOut = $htmlTableOut -replace "\?&gt;</td>", "</td>"
-				$htmlTableOut = $htmlTableOut -replace "<td>&lt;MissingIndexes&gt;", "<td>"
-				$htmlTableOut = $htmlTableOut -replace "&lt;/MissingIndexes&gt;</td>", "</td>"
 				## add tooltips for columns that fold long text
 				$htmlTableOut = $htmlTableOut -replace "<th>exphovertooltipxyz_", "<th class=`"tooltip`" title=`"$ExpHoverToolTip`">"
 			} elseif ($CSSClass -eq "Top10ClientConnTbl") {

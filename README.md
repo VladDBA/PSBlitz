@@ -442,7 +442,7 @@ Otherwise you can navigate in PowerShell to the directory where the script is an
 
     ```PowerShell
     .\PSBlitz.ps1 yourserver.database.windows.net -AADAuth -InDepth
-    ```    
+    ```
 
 Note that `-ServerName` is a positional parameter, so you don't necessarily have to specify the parameter's name as long as the first thing after the script's name is the instance
 
