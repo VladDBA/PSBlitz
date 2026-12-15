@@ -123,7 +123,12 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  The name of the SQL login used to run the script. If not provided, the script will use integrated security.
 
 .PARAMETER SQLPass
- The password for the SQL login provided via the -SQLLogin parameter, omit if -SQLLogin was not used.
+ The password for the SQL login provided via the -SQLLogin parameter. Omit it to be prompted securely.
+ Avoid passing passwords on the command line because they may be recorded in shell history or process arguments.
+
+.PARAMETER Encrypt
+ Encrypt SQL Server connections using TLS. Microsoft Entra authentication always encrypts connections.
+ When enabled, the server must present a certificate trusted by the client.
 
 .PARAMETER AADAuth
  Switch used to authenticate with Microsoft Entra ID (Azure AD) instead of a SQL login or integrated security.
@@ -258,20 +263,20 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Run it with in-depth checks, limit sp_BlitzIndex, sp_BlitzCache, and sp_BlitzLock to YourDatabase only, via integrated security
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 Server01\SQL01 -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 Server01\SQL01 -SQLLogin DBA1
  Run it against the whole instance, with default checks via SQL login and password
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1
  Run it against the YourDatabase database hosted in Azure SQL DB at myserver.database.windows.net port 1433 via SQL login and password
 
 .EXAMPLE
-  PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -SQLPass SuperSecurePassword -InDepth -CheckDB YourDatabase
+  PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -InDepth -CheckDB YourDatabase
   Run it against a default instance residing on Server02, with in-depth checks via SQL login and password, 
  while limmiting sp_BlitzIndex, sp_BlitzCache, and sp_BlitzLock to YourDatabase only
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -SQLPass SuperSecurePassword -InDepth -CheckDB YourDatabase -MaxTimeout 1200 -BlitzWhoDelay 20 -DebugInfo -OutputDir C:\Temp
+ PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -InDepth -CheckDB YourDatabase -MaxTimeout 1200 -BlitzWhoDelay 20 -DebugInfo -OutputDir C:\Temp
  Run the same command as above, but increase execution timeout for sp_BlitzIndex, stats and index info retrieval, 
  while also increasing delay between sp_BlitzWHo executions as well as getting more verbose console output 
  and saving the output directory to C:\temp
@@ -281,15 +286,15 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Run PSBlitz but output the report as HTML instead of XLSX while also creating a zip archive of the output files.
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1
  Run it against the YourDatabase database hosted in Azure SQL DB at yourserver.database.windows.net port 1433 via SQL login and password
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1
  Run it against the Azure SQL Managed Instance yourserver.database.windows.net
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1 -SQLPass SuperSecurePassword -InDepth -CheckDB YourDatabase
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1 -InDepth -CheckDB YourDatabase
  Run it against the Azure SQL Managed Instance yourserver.database.windows.net with an in-depth check while limiting index, stats, plan cache, and database info to YourDatabase
 
 .EXAMPLE
@@ -311,6 +316,7 @@ param(
 	[string]$SQLLogin,
 	[string]$SQLPass,
 	[switch]$AADAuth,
+	[switch]$Encrypt,
 	[string]$AADLogin,
 	[string]$TenantId,
 	[switch]$InDepth,
@@ -430,7 +436,9 @@ function Get-PSBlitzHelp {
 -SQLLogin		- the name of the SQL login used to run the script; if not provided,
 		the script will use integrated security
 -SQLPass		- the password for the SQL login provided via the -SQLLogin parameter,
-		omit if -SQLLogin was not used
+		omit to be prompted securely; avoid passing passwords on the command line
+-Encrypt		- encrypt SQL Server connections using TLS; the server must present a certificate trusted by the client.
+		Entra authentication always encrypts connections.
 -AADAuth		- switch to authenticate via Azure Active Directory (Entra ID) instead of SQL login
 		or integrated security; supports MFA. Requires the Az PowerShell module
 		(Install-Module Az -Scope CurrentUser)
@@ -744,9 +752,7 @@ function Invoke-PSBlitzQuery {
 	while ($AttemptCount -le $MaxRetries -and -not $RetrySuccess) {
 		$script:PSBlitzSet = New-Object System.Data.DataSet
 		$AttemptCount++
-		$IBQConnection = New-Object System.Data.SqlClient.SqlConnection
-		$IBQConnection.ConnectionString = $ConnStringIn
-		if (-not [string]::IsNullOrEmpty($script:SqlAccessToken)) { $IBQConnection.AccessToken = $script:SqlAccessToken }
+		$IBQConnection = New-PSBlitzSqlConnection -ConnectionString $ConnStringIn
 		$IBQCommand = $IBQConnection.CreateCommand()
 		$IBQCommand.CommandText = $QueryIn
 		$IBQCommand.CommandTimeout = $CmdTimeoutIn
@@ -1353,6 +1359,57 @@ function Write-PSBlitzDebug {
 	}
 }
 
+function Get-PSBlitzConnectionString {
+	param (
+		[Parameter(Mandatory)]
+		[string]$DatabaseName,
+		[Parameter(Mandatory)]
+		[bool]$EncryptConnection
+	)
+	if ([string]::IsNullOrWhiteSpace($ServerName)) {
+		throw "A SQL Server name is required to build the connection string."
+	}
+	if ([string]::IsNullOrWhiteSpace($DatabaseName)) {
+		throw "A database name is required to build the connection string."
+	}
+	if ($ConnTimeout -le 0) {
+		throw "Connection timeout must be greater than zero."
+	}
+	$splatCsb = @{
+		TypeName = "System.Data.SqlClient.SqlConnectionStringBuilder"
+	}
+	$csb = New-Object @splatCsb
+	$csb["Data Source"] = $ServerName
+	$csb["Initial Catalog"] = $DatabaseName
+	$csb["Connect Timeout"] = $ConnTimeout
+	$csb["Application Name"] = "PSBlitz " + $Vers
+	$csb["Encrypt"] = $EncryptConnection
+	$csb["TrustServerCertificate"] = $false
+	if ($AADAuth) {
+		$csb["Integrated Security"] = $false
+	} elseif (-not [string]::IsNullOrEmpty($SQLLogin)) {
+		$csb["Integrated Security"] = $false
+	} else {
+		$csb["Integrated Security"] = $true
+	}
+	return $csb.ConnectionString
+}
+
+function New-PSBlitzSqlConnection {
+	param (
+		[Parameter(Mandatory)]
+		[string]$ConnectionString
+	)
+	$connection = New-Object System.Data.SqlClient.SqlConnection
+	$connection.ConnectionString = $ConnectionString
+	if (-not [string]::IsNullOrEmpty($script:SqlAccessToken)) {
+		$connection.AccessToken = $script:SqlAccessToken
+	} elseif ($null -ne $script:SqlCredential) {
+		$connection.Credential = $script:SqlCredential
+	}
+	return $connection
+}
+
 #helper function to get the correct worksheet object based on whether we're using ImportExcel or Excel COM object 
 function Get-PSBlitzWorksheet {
 	param(
@@ -1451,10 +1508,15 @@ $InitScriptBlock = {
 }
 
 $MainScriptblock = {
-	param([string]$ConnStringIn , [string]$BlitzWhoIn, [string]$FlagTblCheckNameIn, [int]$BlitzWhoDelayIn, [string]$AccessTokenIn = "")
+	param([string]$ConnStringIn, [string]$BlitzWhoIn, [string]$FlagTblCheckNameIn, [int]$BlitzWhoDelayIn, [string]$AccessTokenIn = "", [string]$SQLLoginIn = "", [securestring]$SQLPasswordIn)
 	$SqlConnection = New-Object System.Data.SqlClient.SqlConnection
 	$SqlConnection.ConnectionString = $ConnStringIn
-	if (-not [string]::IsNullOrEmpty($AccessTokenIn)) { $SqlConnection.AccessToken = $AccessTokenIn }
+	if (-not [string]::IsNullOrEmpty($AccessTokenIn)) {
+		$SqlConnection.AccessToken = $AccessTokenIn
+	} elseif (-not [string]::IsNullOrEmpty($SQLLoginIn)) {
+		$SQLPasswordIn.MakeReadOnly()
+		$SqlConnection.Credential = New-Object System.Data.SqlClient.SqlCredential -ArgumentList $SQLLoginIn, $SQLPasswordIn
+	}
 	[int]$SuccessCount = 0
 	[int]$FailedCount = 0
 	[int]$FlagCheckRetry = 0    
@@ -1802,18 +1864,24 @@ if (![string]::IsNullOrEmpty($QueryStoreIntervalStart)) {
 	}
 }
 
-if (($InteractiveMode -eq 0) -and (!([string]::IsNullOrEmpty($SQLLogin))) -and ([string]::IsNullOrEmpty($SQLPass))) {
+if (($InteractiveMode -eq 0) -and (-not $AADAuth) -and (!([string]::IsNullOrEmpty($SQLLogin))) -and ([string]::IsNullOrEmpty($SQLPass))) {
 	Write-Host " You've provided a SQL login, but no password." -Fore Yellow
 	$SecSQLPass = Read-Host -Prompt "Password" -AsSecureString
-	#Convert the secure password to plain text for SqlConnection
-	$BSTR = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecSQLPass)
-	$SQLPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($BSTR)
 }
 
-#Convert the secure password to plain text for SqlConnection
-if (($InteractiveMode -eq 1) -and (!([string]::IsNullOrEmpty($SQLLogin))) ) {
-	$BSTR = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecSQLPass)
-	$SQLPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($BSTR)
+if ((-not $AADAuth) -and (-not [string]::IsNullOrEmpty($SQLLogin))) {
+	if (-not [string]::IsNullOrEmpty($SQLPass)) {
+		$SecSQLPass = ConvertTo-SecureString -String $SQLPass -AsPlainText -Force
+		$SQLPass = $null
+	}
+	if ($null -eq $SecSQLPass -or $SecSQLPass.Length -eq 0) {
+		throw "A non-empty SQL password is required when SQLLogin is specified."
+	}
+	$SecSQLPass.MakeReadOnly()
+	$script:SqlCredential = New-Object System.Data.SqlClient.SqlCredential -ArgumentList $SQLLogin, $SecSQLPass
+} else {
+	$script:SqlCredential = $null
+	$SQLPass = $null
 }
 
 if ($AADAuth) {
@@ -1829,17 +1897,8 @@ if ($NowDate -ge $TwoMonthsFromRelease) {
 ### If Azure and database name was not provided, do a preliminary test for the type of env
 #Turning this into a fallback check in case the server name doesn't match the standard Azure SQL format
 if (($IsAzure -eq $false) -and ([string]::IsNullOrEmpty($ASDBName)) -and ($IsAzureSQLDB -eq $false)) {
-	$SqlConnection = New-Object System.Data.SqlClient.SqlConnection
-	$AppName = "PSBlitz " + $Vers
-	if ($AADAuth) {
-		$ConnString = "Server=$ServerName;Database=master;Encrypt=True;TrustServerCertificate=False;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} elseif (!([string]::IsNullOrEmpty($SQLLogin))) {
-		$ConnString = "Server=$ServerName;Database=master;User Id=$SQLLogin;Password=$SQLPass;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;trusted_connection=true;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
-	$SqlConnection.ConnectionString = $ConnString
-	if ($AADAuth) { $SqlConnection.AccessToken = $script:SqlAccessToken }
+	$ConnString = Get-PSBlitzConnectionString -DatabaseName "master" -EncryptConnection:($Encrypt -or $AADAuth)
+	$SqlConnection = New-PSBlitzSqlConnection -ConnectionString $ConnString
 
 	[int]$CmdTimeout = 100
 	Write-Host "Detecting environment type... " -NoNewline
@@ -1932,32 +1991,16 @@ if (!([string]::IsNullOrEmpty($CheckDB))) {
 }
 
 ###Define connection
-$AppName = "PSBlitz " + $Vers
-$SqlConnection = New-Object System.Data.SqlClient.SqlConnection
+$DatabaseName = if ($IsAzureSQLDB) { $ASDBName } else { "master" }
+$ConnString = Get-PSBlitzConnectionString -DatabaseName $DatabaseName -EncryptConnection:($Encrypt -or $AADAuth)
 if ($AADAuth) {
-	if ($IsAzureSQLDB) {
-		$ConnString = "Server=$ServerName;Database=$ASDBName;Encrypt=True;TrustServerCertificate=False;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;Encrypt=True;TrustServerCertificate=False;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
 	$Auth = "AAD"
 } elseif (!([string]::IsNullOrEmpty($SQLLogin))) {
-	if ($IsAzureSQLDB) {
-		$ConnString = "Server=$ServerName;Database=$ASDBName;User Id=$SQLLogin;Password=$SQLPass;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;User Id=$SQLLogin;Password=$SQLPass;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
 	$Auth = "SQL"
 } else {
-	if ($IsAzureSQLDB) {
-		$ConnString = "Server=$ServerName;Database=$ASDBName;trusted_connection=true;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;trusted_connection=true;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
 	$Auth = "Trusted"
 }
-$SqlConnection.ConnectionString = $ConnString
-if ($AADAuth) { $SqlConnection.AccessToken = $script:SqlAccessToken }
+$SqlConnection = New-PSBlitzSqlConnection -ConnectionString $ConnString
 
 ###Test connection to instance
 [int]$CmdTimeout = 100
@@ -2437,7 +2480,9 @@ try {
 	$JobName = "BlitzWho"
 	Write-Host " Starting session activity collection process... " -NoNewline
 	
-	$Job = Start-Job -Name $JobName -InitializationScript $InitScriptBlock -ScriptBlock $MainScriptblock -ArgumentList $ConnString, $BlitzWhoRepl, $BlitzWhoFlagTblName, $BlitzWhoDelay, ([string]($script:SqlAccessToken))
+	$JobSQLLogin = if ($Auth -eq "SQL") { $SQLLogin } else { "" }
+	$JobSQLPassword = if ($Auth -eq "SQL") { $SecSQLPass } else { $null }
+	$Job = Start-Job -Name $JobName -InitializationScript $InitScriptBlock -ScriptBlock $MainScriptblock -ArgumentList $ConnString, $BlitzWhoRepl, $BlitzWhoFlagTblName, $BlitzWhoDelay, ([string]($script:SqlAccessToken)), $JobSQLLogin, $JobSQLPassword
 	$JobStatus = $Job | Select-Object -ExpandProperty State
 	if ($JobStatus -ne "Running") {
 		Write-Host @RedX
@@ -4944,10 +4989,7 @@ finally {
 	$SqlConnection.Close()
 	$SqlConnection.Dispose()
 	Remove-Variable -Name SqlConnection
-	if ((!([string]::IsNullOrEmpty($SQLLogin))) -and (!([string]::IsNullOrEmpty($BSTR))) ) {
-		#remove plain text password from memory
-		[System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($BSTR)
-	}
+	if ($null -ne $SecSQLPass) { $SecSQLPass.Dispose() }
 }
 Remove-Variable * -ErrorAction SilentlyContinue
 $error.Clear();

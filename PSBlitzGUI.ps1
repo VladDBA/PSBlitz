@@ -167,6 +167,10 @@ $tPass = New-Txt 155 $y 340 "" $true
 $tabConn.Controls.AddRange(@((New-Lbl "Password" 10 $y), $tPass))
 
 $y += 35
+$cEncrypt = New-Chk "Encrypt SQL connection (requires trusted certificate)" 10 $y 490
+$tabConn.Controls.Add($cEncrypt)
+
+$y += 35
 $cAADAuth = New-Chk "Use Azure AD (MFA) authentication" 10 $y 490
 $tabConn.Controls.Add($cAADAuth)
 $noteAAD = New-Lbl "Requires the Az PowerShell module (Install-Module Az)" 30 ($y + 22) 460 16
@@ -195,6 +199,7 @@ $tabConn.Controls.AddRange(@($lblTenantId, $tTenantId, $noteTenantId))
 $cAADAuth.Add_CheckedChanged({
     $tLogin.Enabled = -not $cAADAuth.Checked
     $tPass.Enabled = -not $cAADAuth.Checked
+    $cEncrypt.Enabled = -not $cAADAuth.Checked
     $tAADLogin.Enabled = $cAADAuth.Checked
     $tTenantId.Enabled = $cAADAuth.Checked
     if ($cAADAuth.Checked) {
@@ -378,6 +383,8 @@ CONNECTION TAB
                 HostName, or an Azure endpoint.
   - SQL Login     Leave blank for Windows integrated security.
   - Password      Required only when SQL Login is specified.
+  - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server certificate.
+                Microsoft Entra authentication always encrypts connections.
   - Database      Leave blank to run against the whole instance.
                 Specify a name to focus index, cache, and lock
                 checks on one database.
@@ -487,6 +494,9 @@ $btnRun.Add_Click({
                 [void]$cmd.Append(" -SQLLogin '$(EscSQ $loginVal)'")
                 [void]$cmd.Append(" -SQLPass '$(EscSQ $passVal)'")
             }
+        }
+        if ($cEncrypt.Checked -and -not $cAADAuth.Checked) {
+            [void]$cmd.Append(" -Encrypt")
         }
 
         $dbVal = $tDB.Text.Trim()
