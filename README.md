@@ -177,7 +177,8 @@ Open PSBlitzOutput.xlsx (found in PSBlitz's Resources folder) click on the first
 |-----------|------------|
 |`-ServerName`|The name of your SQL Server instance or Azure SQL DB connection info. <br><br> Accepted input format: <br> `HostName\InstanceID` for named instances. <br> `HostName,Port` when using a port number instead of an instance ID. <br> `HostName` for default instances. <br><br>For Azure SQL DB the format is: <br> `YourServer.database.windows.net,PortNumber:YourDatabase` if you want to specify the port number. <br> `YourServer.database.windows.net:YourDatabase` if you don't want to specify the port number. <br> If your Azure SQL DB instance doesn't use the `database.windows.net` portion (e.g.: it's configured to use an IP instead) then you should provide the database name via the `-CheckDB` parameter.<br><br>Other options:<br> If you provide `?` or `Help` as a value for `-ServerName`, the script will return a brief help menu. <br> If no value is provided, the script will go into interactive mode and prompt for the appropriate input|
 |`-SQLLogin`|The name of the SQL login used to run the script. If not provided, the script will use integrated security.|
-|`-SQLPass`|The password for the SQL login provided via the -SQLLogin parameter, omit if `-SQLLogin` was not used.|
+|`-SQLPass`|The password for the SQL login provided via the `-SQLLogin` parameter. <br>If `-SQLLogin` is provided without `-SQLPass`, you'll be prompted for the password securely. <br>The password is passed to SQL Server via a `SqlCredential` and is never embedded in the connection string.<br>Use single quotes if the password contains `$` or backticks. Avoid passing passwords on the command line when possible, as they may end up in the shell history or process arguments.|
+|`-Encrypt`|Switch used to encrypt the connection to SQL Server using TLS when using SQL login or integrated security. The server must present a certificate trusted by the client machine (`TrustServerCertificate` is not enabled). <br>Connections made with `-AADAuth` are always encrypted.|
 |`-AADAuth`|Switch used to authenticate with Microsoft Entra ID (Azure AD) instead of SQL login or integrated security. Supports MFA. Requires the Az PowerShell module.<br>If `-SQLLogin` is also provided, `-AADAuth` takes precedence.|
 |`-AADLogin`|The UPN of the Entra ID account to use (e.g.: `user@domain.com`). <br>If omitted, the current Az module context is used, or you'll be prompted to sign in. Only used with `-AADAuth`.|
 |`-TenantId`|The Entra ID tenant ID (GUID) or domain (e.g.: `contoso.com`) to authenticate against.<br> Use it when the account has access to multiple tenants or the default context is the wrong one.<br> If not provided, you'll be prompted to select a tenant from a list of available tenants.<br> Only used with `-AADAuth`.|
@@ -320,6 +321,8 @@ Note that parameters like `-DebugMode` and `-MaxTimeout` are only available in c
 
 As of version 6.0.0 you can also run PSBlitzUI.ps1 by simply right-clicking on the script and then clicking on "Run With PowerShell". This will open a GUI form to provide input parameters instead of running it from the command line.
 
+In `PSBlitzGUI.ps1`, the Options tab includes a **Remember settings for next time** checkbox, which is off by default. When enabled, GUI settings are saved to `%APPDATA%\PSBlitz\gui.json` after a successful launch and restored the next time the GUI opens. Passwords and Query Store interval dates are not saved. Unchecking the option deletes the saved settings.
+
 Otherwise you can navigate in PowerShell to the directory where the script is and execute it by providing parameters and appropriate values.
 
 - Examples:
@@ -442,7 +445,7 @@ Otherwise you can navigate in PowerShell to the directory where the script is an
 
     ```PowerShell
     .\PSBlitz.ps1 yourserver.database.windows.net -AADAuth -InDepth
-    ```    
+    ```
 
 Note that `-ServerName` is a positional parameter, so you don't necessarily have to specify the parameter's name as long as the first thing after the script's name is the instance
 

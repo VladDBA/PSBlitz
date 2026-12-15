@@ -20,6 +20,7 @@
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
 
 if (-not ([System.Management.Automation.PSTypeName]'User32Msg').Type) {
     Add-Type -Namespace '' -Name 'User32Msg' -MemberDefinition @'
@@ -49,6 +50,10 @@ Select-Object -First 1
 if ($versionLine -and $versionLine.Matches[0].Groups[1].Success) {
     $PSBlitzVersion = $versionLine.Matches[0].Groups[1].Value
 }
+
+###Saved GUI settings location
+$SettingsDir = Join-Path -Path ([Environment]::GetFolderPath("ApplicationData")) -ChildPath "PSBlitz"
+$SettingsFile = Join-Path -Path $SettingsDir -ChildPath "gui.json"
 
 ###Use the same PowerShell executable that launched this GUI
 $PSExe = if ($PSVersionTable.PSVersion.Major -ge 7) { "pwsh" } else { "powershell" }
@@ -87,7 +92,7 @@ function New-Txt {
             [User32Msg]::SendMessage($this.Handle, 0x00D3, [IntPtr]1, [IntPtr]4) | Out-Null
         })
     $t.Text = $Default
-    if ($Pw) {  $t.PasswordChar = [char]0x25CF }
+    if ($Pw) { $t.PasswordChar = [char]0x25CF }
     return $t
 }
 
@@ -112,14 +117,30 @@ function New-Num {
     return $n
 }
 
+function New-Dtp {
+    param([int]$X, [int]$Y, [int]$W = 180, [datetime]$Val = (Get-Date))
+    $d = New-Object System.Windows.Forms.DateTimePicker
+    $d.Location = [System.Drawing.Point]::new($X, $Y)
+    $d.Size = [System.Drawing.Size]::new($W, 24)
+    $d.Format = [System.Windows.Forms.DateTimePickerFormat]::Custom
+    $d.CustomFormat = "yyyy-MM-dd HH:mm"
+    $d.ShowUpDown = $true
+    $d.Value = $Val
+    $d.Enabled = $false
+    return $d
+}
+
 ###Main form
 $form = New-Object System.Windows.Forms.Form
+$form.SuspendLayout()
 $form.Text = "PSBlitz $PSBlitzVersion"
 $form.Size = [System.Drawing.Size]::new(560, 675)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
 $form.MaximizeBox = $false
 $form.Font = $MainFont
+$form.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
 
 ###Tab control
 $tabs = New-Object System.Windows.Forms.TabControl
@@ -154,6 +175,10 @@ $tPass = New-Txt 155 $y 340 "" $true
 $tabConn.Controls.AddRange(@((New-Lbl "Password" 10 $y), $tPass))
 
 $y += 35
+$cEncrypt = New-Chk "Encrypt SQL connection (requires trusted certificate)" 10 $y 490
+$tabConn.Controls.Add($cEncrypt)
+
+$y += 35
 $cAADAuth = New-Chk "Use Azure AD (MFA) authentication" 10 $y 490
 $tabConn.Controls.Add($cAADAuth)
 $noteAAD = New-Lbl "Requires the Az PowerShell module (Install-Module Az)" 30 ($y + 22) 460 16
@@ -180,18 +205,19 @@ $noteTenantId.ForeColor = $GrayColor
 $tabConn.Controls.AddRange(@($lblTenantId, $tTenantId, $noteTenantId))
 
 $cAADAuth.Add_CheckedChanged({
-    $tLogin.Enabled = -not $cAADAuth.Checked
-    $tPass.Enabled = -not $cAADAuth.Checked
-    $tAADLogin.Enabled = $cAADAuth.Checked
-    $tTenantId.Enabled = $cAADAuth.Checked
-    if ($cAADAuth.Checked) {
-        $tLogin.Text = ""
-        $tPass.Text = ""
-    } else {
-        $tAADLogin.Text = ""
-        $tTenantId.Text = ""
-    }
-})
+        $tLogin.Enabled = -not $cAADAuth.Checked
+        $tPass.Enabled = -not $cAADAuth.Checked
+        $cEncrypt.Enabled = -not $cAADAuth.Checked
+        $tAADLogin.Enabled = $cAADAuth.Checked
+        $tTenantId.Enabled = $cAADAuth.Checked
+        if ($cAADAuth.Checked) {
+            $tLogin.Text = ""
+            $tPass.Text = ""
+        } else {
+            $tAADLogin.Text = ""
+            $tTenantId.Text = ""
+        }
+    })
 
 $y += 52
 $tDB = New-Txt 155 $y 340
@@ -249,7 +275,7 @@ $cKeepOpen.Checked = $true
 $tabOpts.Controls.Add($cKeepOpen)
 
 $y += 35
-$nDelay = New-Num 180 $y 80 1 300 10
+$nDelay = New-Num 180 $y 80 1 120 10
 $tabOpts.Controls.AddRange(@((New-Lbl "Session capture interval (sec)" 10 $y 165), $nDelay))
 
 $y += 35
@@ -285,60 +311,65 @@ $cSkipSec = New-Chk "Security" 240 82 215
 $grpSkip.Controls.AddRange(@($cSkipFrag, $cSkipStats, $cSkipDead, $cSkipCache, $cSkipQS, $cSkipSec))
 $tabOpts.Controls.Add($grpSkip)
 
+$y += 155
+$cRemember = New-Chk "Remember settings for next time" 10 $y 490
+$tabOpts.Controls.Add($cRemember)
+$noteRemember = New-Lbl "Saved to %APPDATA%\PSBlitz\gui.json on launch. Passwords are never saved." 30 ($y + 22) 470 16
+$noteRemember.Font = $SmallFont
+$noteRemember.ForeColor = $GrayColor
+$tabOpts.Controls.Add($noteRemember)
+
 # ---------------------------------------------------------------------------
 # Tab: Advanced
 # ---------------------------------------------------------------------------
 $y = 15
-$nCacheTop = New-Num 200 $y 90 0 9999 10
+$nCacheTop = New-Num 200 $y 90 0 100 10
 $hCacheTop = New-Lbl "(0 = skip plan cache)" 295 $y 200 22
 $hCacheTop.Font = $SmallFont
 $hCacheTop.ForeColor = $GrayColor
 $tabAdv.Controls.AddRange(@((New-Lbl "Cache top N queries" 10 $y 185), $nCacheTop, $hCacheTop))
 
 $y += 35
-$nCacheMins = New-Num 200 $y 90 0 99999 0
+$nCacheMins = New-Num 200 $y 90 0 2880 0
 $hCacheMins = New-Lbl "(0 = entire plan cache)" 295 $y 200 22
 $hCacheMins.Font = $SmallFont
 $hCacheMins.ForeColor = $GrayColor
 $tabAdv.Controls.AddRange(@((New-Lbl "Cache minutes back" 10 $y 185), $nCacheMins, $hCacheMins))
 
 $y += 35
-$nQSTop = New-Num 200 $y 90 0 9999 20
+$nQSTop = New-Num 200 $y 90 0 100 20
 $hQSTop = New-Lbl "(0 = skip Query Store)" 295 $y 200 22
 $hQSTop.Font = $SmallFont
 $hQSTop.ForeColor = $GrayColor
 $tabAdv.Controls.AddRange(@((New-Lbl "Query Store top N" 10 $y 185), $nQSTop, $hQSTop))
 
 $y += 35
-$tQSStart = New-Txt 200 $y 285
-$tabAdv.Controls.AddRange(@((New-Lbl "QS interval start" 10 $y 185), $tQSStart))
+$cQSInterval = New-Chk "Use Query Store interval (default: last 7 days)" 10 $y 490
+$tabAdv.Controls.Add($cQSInterval)
 
-$y += 24
-$hQSStart = New-Lbl "Format: yyyy-MM-dd HH:mm:ss  (empty = 7 days ago)" 200 $y 285 16
-$hQSStart.Font = $SmallFont
-$hQSStart.ForeColor = $GrayColor
-$tabAdv.Controls.Add($hQSStart)
+$y += 28
+$dtQSStart = New-Dtp 200 $y 180 (Get-Date).AddDays(-7)
+$tabAdv.Controls.AddRange(@((New-Lbl "QS interval start" 10 $y 185), $dtQSStart))
 
-$y += 22
-$tQSEnd = New-Txt 200 $y 285
-$tabAdv.Controls.AddRange(@((New-Lbl "QS interval end" 10 $y 185), $tQSEnd))
+$y += 35
+$dtQSEnd = New-Dtp 200 $y 180
+$tabAdv.Controls.AddRange(@((New-Lbl "QS interval end" 10 $y 185), $dtQSEnd))
 
-$y += 24
-$hQSEnd = New-Lbl "Format: yyyy-MM-dd HH:mm:ss  (empty = now)" 200 $y 285 16
-$hQSEnd.Font = $SmallFont
-$hQSEnd.ForeColor = $GrayColor
-$tabAdv.Controls.Add($hQSEnd)
+$cQSInterval.Add_CheckedChanged({
+        $dtQSStart.Enabled = $cQSInterval.Checked
+        $dtQSEnd.Enabled = $cQSInterval.Checked
+    })
 
-$y += 27
-$nMaxTO = New-Num 200 $y 90 0 99999 1000
+$y += 34
+$nMaxTO = New-Num 200 $y 90 10 3600 1000
 $tabAdv.Controls.AddRange(@((New-Lbl "Max timeout (sec)" 10 $y 185), $nMaxTO))
 
 $y += 35
-$nConnTO = New-Num 200 $y 90 0 9999 45
+$nConnTO = New-Num 200 $y 90 10 100 45
 $tabAdv.Controls.AddRange(@((New-Lbl "Conn timeout (sec)" 10 $y 185), $nConnTO))
 
 $y += 35
-$nMaxDBs = New-Num 200 $y 90 1 9999 50
+$nMaxDBs = New-Num 200 $y 90 50 300 50
 $hMaxDBs = New-Lbl "(HTML output only - raise for large instances)" 295 $y 210 22
 $hMaxDBs.Font = $SmallFont
 $hMaxDBs.ForeColor = $GrayColor
@@ -351,6 +382,99 @@ $tabAdv.Controls.Add($cForceExcel)
 $y += 28
 $cRetryTimeout = New-Chk "Retry on timeout (up to 3 retries with 5s delay)" 10 $y 490
 $tabAdv.Controls.Add($cRetryTimeout)
+
+$y += 28
+$cDebugInfo = New-Chk "Include additional debug information" 10 $y 490
+$tabAdv.Controls.Add($cDebugInfo)
+
+# ---------------------------------------------------------------------------
+# Remembered settings
+# ---------------------------------------------------------------------------
+###AADAuth must come before the login fields because its CheckedChanged handler clears them.
+###Password, Query Store dates, and DebugInfo are intentionally not persisted.
+$PersistedControls = [ordered]@{
+    AADAuth          = $cAADAuth
+    Server           = $tServer
+    SQLLogin         = $tLogin
+    Encrypt          = $cEncrypt
+    AADLogin         = $tAADLogin
+    TenantId         = $tTenantId
+    Database         = $tDB
+    InDepth          = $cInDepth
+    ToHTML           = $cToHTML
+    ZipOutput        = $cZip
+    KeepPSOpen       = $cKeepOpen
+    BlitzWhoDelay    = $nDelay
+    OutputDir        = $tOutDir
+    SkipIndexFrag    = $cSkipFrag
+    SkipStatsInfo    = $cSkipStats
+    SkipDeadlock     = $cSkipDead
+    SkipPlanCache    = $cSkipCache
+    SkipQueryStore   = $cSkipQS
+    SkipSecurity     = $cSkipSec
+    CacheTop         = $nCacheTop
+    CacheMinutesBack = $nCacheMins
+    QueryStoreTop    = $nQSTop
+    UseQSInterval    = $cQSInterval
+    MaxTimeout       = $nMaxTO
+    ConnTimeout      = $nConnTO
+    MaxUsrDBs        = $nMaxDBs
+    ForceExcelApp    = $cForceExcel
+    RetryOnTimeout   = $cRetryTimeout
+}
+
+function Save-GuiSettings {
+    $settings = [ordered]@{ SchemaVersion = 1 }
+    foreach ($entry in $PersistedControls.GetEnumerator()) {
+        $ctl = $entry.Value
+        if ($ctl -is [System.Windows.Forms.CheckBox]) {
+            $settings[$entry.Key] = $ctl.Checked
+        } elseif ($ctl -is [System.Windows.Forms.NumericUpDown]) {
+            $settings[$entry.Key] = [int]$ctl.Value
+        } else {
+            $settings[$entry.Key] = $ctl.Text.Trim()
+        }
+    }
+    if (-not (Test-Path -Path $SettingsDir)) {
+        New-Item -ItemType Directory -Path $SettingsDir -Force -ErrorAction Stop | Out-Null
+    }
+    $splatSaveSettings = @{
+        Path        = $SettingsFile
+        Value       = ($settings | ConvertTo-Json)
+        Encoding    = "UTF8"
+        ErrorAction = "Stop"
+    }
+    Set-Content @splatSaveSettings
+}
+
+function Import-GuiSettings {
+    if (-not (Test-Path -Path $SettingsFile)) { return $false }
+    try {
+        $saved = Get-Content -Path $SettingsFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if ($null -eq $saved) { return $false }
+    foreach ($entry in $PersistedControls.GetEnumerator()) {
+        $prop = $saved.PSObject.Properties[$entry.Key]
+        if ($null -eq $prop -or $null -eq $prop.Value) { continue }
+        $ctl = $entry.Value
+        $val = $prop.Value
+        try {
+            if ($ctl -is [System.Windows.Forms.CheckBox]) {
+                if ($val -is [bool]) { $ctl.Checked = $val }
+            } elseif ($ctl -is [System.Windows.Forms.NumericUpDown]) {
+                $num = [decimal]$val
+                $ctl.Value = [Math]::Min([Math]::Max($num, $ctl.Minimum), $ctl.Maximum)
+            } elseif ($val -is [string]) {
+                $ctl.Text = $val
+            }
+        } catch {
+            continue
+        }
+    }
+    return $true
+}
 
 # ---------------------------------------------------------------------------
 # Bottom bar: Help | [status] | Run PSBlitz | Close
@@ -368,6 +492,8 @@ CONNECTION TAB
                 HostName, or an Azure endpoint.
   - SQL Login     Leave blank for Windows integrated security.
   - Password      Required only when SQL Login is specified.
+  - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server certificate.
+                Microsoft Entra authentication always encrypts connections.
   - Database      Leave blank to run against the whole instance.
                 Specify a name to focus index, cache, and lock
                 checks on one database.
@@ -379,17 +505,20 @@ OPTIONS TAB
   - Session capture interval    Seconds between session activity snapshots (default 10).
   - Output directory     Where to save the output folder (default: PSBlitz dir).
   - Skip Checks          Exclude specific diagnostic steps from the run.
+  - Remember settings    Save the current settings (except the password) after a successful launch.
+                         Unticking it deletes the saved settings.
 
 ADVANCED TAB
   - Cache top N          Queries returned from plan cache (default 10).
   - Cache minutes back   Look-back window for plan cache (default: all cache).
   - QS top N             Queries returned from Query Store (default 20).
-  - QS interval          Date/time range for Query Store queries.
+  - QS interval          Tick "Use Query Store interval" to pick a start/end date and time.
   - Max timeout          Timeout in seconds for long steps (default 1000).
   - Conn timeout         SQL connection timeout in seconds (default 45).
   - Max user databases   Index database limit threshold (default 50, HTML only).
   - Force Excel app      Use Excel app for output even if ImportExcel module is installed.
   - Retry on timeout     Retry timed-out checks up to 3 times with a 5-second delay.
+  - Debug information    Include additional information for troubleshooting.
 "@,
             "PSBlitz GUI - Help",
             [System.Windows.Forms.MessageBoxButtons]::OK,
@@ -420,8 +549,8 @@ $lblCredit.Size = [System.Drawing.Size]::new(120, 16)
 $lblCredit.Font = $SmallFont
 $lblCredit.LinkColor = $BlueColor
 $lblCredit.Add_LinkClicked({
-    Start-Process "https://vladdba.com/"
-})
+        Start-Process "https://vladdba.com/"
+    })
 $form.Controls.Add($lblCredit)
 
 $btnRun = New-Object System.Windows.Forms.Button
@@ -478,6 +607,9 @@ $btnRun.Add_Click({
                 [void]$cmd.Append(" -SQLPass '$(EscSQ $passVal)'")
             }
         }
+        if ($cEncrypt.Checked -and -not $cAADAuth.Checked) {
+            [void]$cmd.Append(" -Encrypt")
+        }
 
         $dbVal = $tDB.Text.Trim()
         if (-not [string]::IsNullOrWhiteSpace($dbVal)) {
@@ -522,13 +654,20 @@ $btnRun.Add_Click({
             [void]$cmd.Append(" -QueryStoreTop $([int]$nQSTop.Value)")
         }
 
-        $qsStartVal = $tQSStart.Text.Trim()
-        if (-not [string]::IsNullOrWhiteSpace($qsStartVal)) {
-            [void]$cmd.Append(" -QueryStoreIntervalStart '$(EscSQ $qsStartVal)'")
-        }
-        $qsEndVal = $tQSEnd.Text.Trim()
-        if (-not [string]::IsNullOrWhiteSpace($qsEndVal)) {
-            [void]$cmd.Append(" -QueryStoreIntervalEnd '$(EscSQ $qsEndVal)'")
+        if ($cQSInterval.Checked) {
+            if ($dtQSEnd.Value -le $dtQSStart.Value) {
+                [System.Windows.Forms.MessageBox]::Show(
+                    "Query Store interval end must be later than the start.",
+                    "PSBlitz GUI",
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning
+                ) | Out-Null
+                $tabs.SelectedTab = $tabAdv
+                $dtQSEnd.Focus()
+                return
+            }
+            [void]$cmd.Append(" -QueryStoreIntervalStart '$($dtQSStart.Value.ToString('yyyy-MM-dd HH:mm'))'")
+            [void]$cmd.Append(" -QueryStoreIntervalEnd '$($dtQSEnd.Value.ToString('yyyy-MM-dd HH:mm'))'")
         }
 
         if ($nMaxTO.Value -ne 1000) {
@@ -542,19 +681,59 @@ $btnRun.Add_Click({
         }
         if ($cForceExcel.Checked) { [void]$cmd.Append(" -ForceExcelApp") }
         if ($cRetryTimeout.Checked) { [void]$cmd.Append(" -RetryOnTimeout") }
+        if ($cDebugInfo.Checked) { [void]$cmd.Append(" -DebugInfo") }
 
         ###Encode and launch in a new console window
         $encoded = [Convert]::ToBase64String(
             [System.Text.Encoding]::Unicode.GetBytes($cmd.ToString())
         )
 
-        Start-Process -FilePath $PSExe -ArgumentList @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-EncodedCommand", $encoded
-        )
+        $splatLaunch = @{
+            FilePath     = $PSExe
+            ArgumentList = @(
+                "-NoProfile",
+                "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", $encoded
+            )
+            ErrorAction  = "Stop"
+        }
+        try {
+            Start-Process @splatLaunch
+        } catch {
+            $lblStatus.Text = "Failed to launch PSBlitz."
+            $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(192, 0, 0)
+            [System.Windows.Forms.MessageBox]::Show(
+                "PSBlitz could not be launched:`n$($_.Exception.Message)",
+                "PSBlitz GUI - Launch Error",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+            return
+        }
 
+        $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(0, 128, 0)
         $lblStatus.Text = "PSBlitz launched - check the new console window."
+
+        if ($cRemember.Checked) {
+            try {
+                Save-GuiSettings
+            } catch {
+                $lblStatus.Text = "PSBlitz launched - settings could not be saved."
+            }
+        }
     })
 
+###Restore remembered settings; the file only exists if "Remember settings" was ticked
+if (Import-GuiSettings) {
+    $cRemember.Checked = $true
+}
+
+###Unticking "Remember settings" forgets the saved file immediately
+$cRemember.Add_CheckedChanged({
+        if (-not $cRemember.Checked -and (Test-Path -Path $SettingsFile)) {
+            Remove-Item -Path $SettingsFile -Force -ErrorAction SilentlyContinue
+        }
+    })
+
+$form.ResumeLayout($true)
 [void]$form.ShowDialog()

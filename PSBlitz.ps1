@@ -123,7 +123,12 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  The name of the SQL login used to run the script. If not provided, the script will use integrated security.
 
 .PARAMETER SQLPass
- The password for the SQL login provided via the -SQLLogin parameter, omit if -SQLLogin was not used.
+ The password for the SQL login provided via the -SQLLogin parameter. Omit it to be prompted securely.
+ Avoid passing passwords on the command line because they may be recorded in shell history or process arguments.
+
+.PARAMETER Encrypt
+ Encrypt SQL Server connections using TLS. Microsoft Entra authentication always encrypts connections.
+ When enabled, the server must present a certificate trusted by the client.
 
 .PARAMETER AADAuth
  Switch used to authenticate with Microsoft Entra ID (Azure AD) instead of a SQL login or integrated security.
@@ -169,12 +174,12 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Setting this parameter to 0 will skip the Query Store analysis step altogether.
 
 .PARAMETER QueryStoreIntervalStart
- Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm:ss'.
+ Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm'.
  If not specified, the script will get the top 20 queries from the past 7 days.
  If provided, the script will validate the format and use it as the lower bound for queries retrieved from Query Store.
 
 .PARAMETER QueryStoreIntervalEnd
- Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm:ss'.
+ Used to specify the start of the Query Store interval in the format 'yyyy-MM-dd HH:mm'.
  If -QueryStoreIntervalStart is provided and -QueryStoreIntervalEnd is not provided,
  it defaults to the current date and time.
  If provided, the script will validate the format and use it as the upper bound for queries retrieved from Query Store.
@@ -258,20 +263,20 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Run it with in-depth checks, limit sp_BlitzIndex, sp_BlitzCache, and sp_BlitzLock to YourDatabase only, via integrated security
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 Server01\SQL01 -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 Server01\SQL01 -SQLLogin DBA1
  Run it against the whole instance, with default checks via SQL login and password
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1
  Run it against the YourDatabase database hosted in Azure SQL DB at myserver.database.windows.net port 1433 via SQL login and password
 
 .EXAMPLE
-  PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -SQLPass SuperSecurePassword -InDepth -CheckDB YourDatabase
+  PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -InDepth -CheckDB YourDatabase
   Run it against a default instance residing on Server02, with in-depth checks via SQL login and password, 
  while limmiting sp_BlitzIndex, sp_BlitzCache, and sp_BlitzLock to YourDatabase only
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -SQLPass SuperSecurePassword -InDepth -CheckDB YourDatabase -MaxTimeout 1200 -BlitzWhoDelay 20 -DebugInfo -OutputDir C:\Temp
+ PS>.\PSBlitz.ps1 Server02 -SQLLogin DBA1 -InDepth -CheckDB YourDatabase -MaxTimeout 1200 -BlitzWhoDelay 20 -DebugInfo -OutputDir C:\Temp
  Run the same command as above, but increase execution timeout for sp_BlitzIndex, stats and index info retrieval, 
  while also increasing delay between sp_BlitzWHo executions as well as getting more verbose console output 
  and saving the output directory to C:\temp
@@ -281,15 +286,15 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Run PSBlitz but output the report as HTML instead of XLSX while also creating a zip archive of the output files.
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net,1433:YourDatabase -SQLLogin DBA1
  Run it against the YourDatabase database hosted in Azure SQL DB at yourserver.database.windows.net port 1433 via SQL login and password
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1 -SQLPass SuperSecurePassword
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1
  Run it against the Azure SQL Managed Instance yourserver.database.windows.net
 
 .EXAMPLE
- PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1 -SQLPass SuperSecurePassword -InDepth -CheckDB YourDatabase
+ PS>.\PSBlitz.ps1 yourserver.database.windows.net -SQLLogin DBA1 -InDepth -CheckDB YourDatabase
  Run it against the Azure SQL Managed Instance yourserver.database.windows.net with an in-depth check while limiting index, stats, plan cache, and database info to YourDatabase
 
 .EXAMPLE
@@ -311,6 +316,7 @@ param(
 	[string]$SQLLogin,
 	[string]$SQLPass,
 	[switch]$AADAuth,
+	[switch]$Encrypt,
 	[string]$AADLogin,
 	[string]$TenantId,
 	[switch]$InDepth,
@@ -345,8 +351,8 @@ param(
 
 ###Internal params
 #Version
-$Vers = "6.2.0"
-$VersDate = "2026-10-08"
+$Vers = "6.3.0"
+$VersDate = "2026-12-16"
 $TwoMonthsFromRelease = [datetime]::ParseExact("$VersDate", 'yyyy-MM-dd', $null).AddMonths(2)
 $NowDate = Get-Date
 #Get script path
@@ -368,16 +374,16 @@ $ResourceList = @("PSBlitzOutput.xlsx", "spBlitz_NonSPLatest.sql", "spBlitzCache
 	"spBlitzWho_NonSPLatest.sql", "GetBlitzWhoData.sql", "GetInstanceInfo.sql", "GetTempDBUsageInfo.sql", 
 	"GetOpenTransactions.sql", "GetStatsInfoForWholeDB.sql", "GetIndexInfoForWholeDB.sql", "GetDbInfo.sql", 
 	"GetAzureSQLDBInfo.sql", "GetObjectsWithDangerousOptions.sql", "searchtable.js", "sorttable.js", "styles.css", 
-	"copy.js", "spQuickieStore_NonSPLatest.sql", "spBlitzBackups_NonSPLatest.sql", "GetQSStatus.sql", "dark-mode.js")
+	"copy.js", "spQuickieStore_NonSPLatest.sql", "spBlitzBackups_NonSPLatest.sql", "GetSecurityChecks.sql","GetQSStatus.sql", "dark-mode.js")
 
 ## we use these to make sure someone didn't modify the scripts in the Resources folder
 $storedHashes = @{
-	"spBlitz_NonSPLatest.sql"            = "D30A7E2FD925818F05BA8A679BBA66BAD970B05AFCC964CDCAA53CDB8052F993"
-	"spBlitzCache_NonSPLatest.sql"       = "9106020B4522DEEED8F880644EDC54F802F62FEDA065B70D88DE5809AB6B8053"
-	"spBlitzFirst_NonSPLatest.sql"       = "AADCA23451E7541F6166BEC36DBE5BF70D50CBCA7E6FEF336D689395AD19B8BA"
-	"spBlitzIndex_NonSPLatest.sql"       = "90B0E2ACCD0F85FB9F01349E9363BA21269FBAFB6C318D6B0F9767677AD0F69F"
-	"spBlitzLock_NonSPLatest.sql"        = "8CAE24E093AB963DED3BBE71109A6E885A989F9F83C3C3EF13AA9E646D72E456"
-	"spBlitzWho_NonSPLatest.sql"         = "0EDA9B5656B31E233DE92AFB773543E693B404AA160B4387A97374CED97A07E7"
+	"spBlitz_NonSPLatest.sql"            = "EFECB523FEBA170236786BBD9DFDD2BA617CF3D2D7524FD8A35AD8E47C512890"
+	"spBlitzCache_NonSPLatest.sql"       = "F01F17D2178404291EF2F14572B9E2E01FF417448E14AA12DC2E8A1FAF254FF0"
+	"spBlitzFirst_NonSPLatest.sql"       = "39454B9B05528E77CF28DEFAA314154DEBE68510F2C18DDE5FFD1F86C48E4BB1"
+	"spBlitzIndex_NonSPLatest.sql"       = "DC794D3DAD310C343DA8BB4093B8D91D83C2DF89690C445FAAF0E54C714E13A4"
+	"spBlitzLock_NonSPLatest.sql"        = "09A53FC0F9CD0C900D058DA24231FB84B9FA92C5585EE9EF7DE55C9E1A7AD2E0"
+	"spBlitzWho_NonSPLatest.sql"         = "E0D1511825742D97D2B2ED3F056DCD181F11B157BBC792A33B168B7B9AA299DF"
 	"GetBlitzWhoData.sql"                = "76C6BD414726E9DB911F83E9AB6442CF72DA18F0ADAD1A941AA816FFC4C3C0BD"
 	"GetInstanceInfo.sql"                = "F64BCB168585648CEB47AE6F05CF7C9D27CAE6DCF6300B0AEB8942E30566047C"
 	"GetTempDBUsageInfo.sql"             = "F65305AD51321D885458C5898D69657E90EB8A1EEC97922AABC406C494D0BE8B"
@@ -387,10 +393,10 @@ $storedHashes = @{
 	"GetDbInfo.sql"                      = "EE4BAD7941FDC25819294D8653148AB66CFD07FD3EE66E73D7D68D09EFA8BE37"
 	"GetAzureSQLDBInfo.sql"              = "8A18348F7B87C2F5DA047B103E3BF4FEBB455E7498F0C93644DC2CD7E7255506"
 	"GetObjectsWithDangerousOptions.sql" = "AFE74F2FE6D6077AEBF169CC16DE036B08980846E6795DC342372AB8C2A132A9"
-	"spQuickieStore_NonSPLatest.sql"     = "3084C1C5E42AC3FBCBD4100403C9475F4518572A71516EA06D2871D480A04280"
+	"spQuickieStore_NonSPLatest.sql"     = "BEA8E6978D1747346377416BA696CE61E6C48D1D502552FBDE74A8CC48A280C9"
 	"GetQSStatus.sql"                    = "A0D6E7B1C6BC5B0ED5FDF6FD14C5927729F883CB491342F81DCD9BD48A4ACCFE"
-	"spBlitzBackups_NonSPLatest.sql"     = "6B2C4BE1C32F223BDA06518EA6214F17B3DAF4090655910EA7D95B57605357F6"
-	"GetSecurityChecks.sql"              = "6A37636E802264AA9E64F8374A8C3795B8FDD114A76D660324AC1AB79CA25CE0"
+	"spBlitzBackups_NonSPLatest.sql"     = "2CD0B692B3A901922632801D19B3F1350A8DE107FF5A766689B3EA9B64C7B91E"
+	"GetSecurityChecks.sql"              = "CAD8B73C14D6BDD28C4033B9C7FFCBEBFDB93C8C79BB7A583075FAF8C4216BD0"
 }
 
 #Set path+name of the input Excel file
@@ -430,7 +436,9 @@ function Get-PSBlitzHelp {
 -SQLLogin		- the name of the SQL login used to run the script; if not provided,
 		the script will use integrated security
 -SQLPass		- the password for the SQL login provided via the -SQLLogin parameter,
-		omit if -SQLLogin was not used
+		omit to be prompted securely; avoid passing passwords on the command line
+-Encrypt		- encrypt SQL Server connections using TLS; the server must present a certificate trusted by the client.
+		Entra authentication always encrypts connections.
 -AADAuth		- switch to authenticate via Azure Active Directory (Entra ID) instead of SQL login
 		or integrated security; supports MFA. Requires the Az PowerShell module
 		(Install-Module Az -Scope CurrentUser)
@@ -578,7 +586,8 @@ function Format-XML {
 
 #Function to format exception messages
 function Format-ExceptionMsg {
-	$ErrorMessage = $error[0] 
+	param ([System.Management.Automation.ErrorRecord]$ErrorRecord = $error[0])
+	$ErrorMessage = $ErrorRecord
 	
 	[string]$ErrorMessageString = $ErrorMessage | Select-Object -ExpandProperty Exception | Select-Object -ExpandProperty Message
 	try {
@@ -614,19 +623,26 @@ function Format-ExceptionMsg {
 }
 #Function to return error messages in the catch block
 function Invoke-ErrMsg {
+	param ([System.Management.Automation.ErrorRecord]$ErrorRecord = $error[0])
 	$StepRunTime = (New-TimeSpan -Start $StepStart -End $StepEnd).TotalSeconds
 	$RunTime = [Math]::Round($StepRunTime, 2)
-	if ($RunTime -ge $CmdTimeout) {
+	$IsTimeout = $false
+	$Ex = $ErrorRecord.Exception
+	while ($Ex) {
+		if (($Ex -is [System.Data.SqlClient.SqlException]) -and ($Ex.Number -eq -2)) {
+			$IsTimeout = $true
+			break
+		}
+		$Ex = $Ex.InnerException
+	}
+	if ($IsTimeout) {
 		Write-Host @RedXTimeout
-		Write-PSBlitzDebug " - $RunTime seconds" 
-		$OutErr = Format-ExceptionMsg
-		Write-Host "  $OutErr" -fore Red	
 	} else {
 		Write-Host @RedX
-		Write-PSBlitzDebug " - $RunTime seconds" 
-		$OutErr = Format-ExceptionMsg
-		Write-Host "  $OutErr" -fore Red		
 	}
+	Write-PSBlitzDebug " - $RunTime seconds"
+	$OutErr = Format-ExceptionMsg $ErrorRecord
+	Write-Host "  $OutErr" -fore Red
 }
 function Get-FileIntegrity {
 	param (
@@ -673,10 +689,11 @@ function Add-LogRow {
 		[Parameter(Position = 1, Mandatory = $true)]
 		[string]$StepStatus,
 		[Parameter(Position = 2, Mandatory = $false)]
-		[string]$MoreInfo = ""
+		[string]$MoreInfo = "",
+		[System.Management.Automation.ErrorRecord]$ErrorRecord = $error[0]
 	)
 	$ExecTime = Get-ExecTime
-	$ErrMsg = Format-ExceptionMsg
+	$ErrMsg = Format-ExceptionMsg $ErrorRecord
 	$LogRow = $LogTbl.NewRow()
 	$LogRow.Step = $StepName
 	$LogRow.StartDate = $StepStart.ToString("yyyy-MM-dd HH:mm:ss")
@@ -728,15 +745,14 @@ function Invoke-PSBlitzQuery {
 		$TransientErrors += -2 
 	}
 
-	$script:PSBlitzSet = New-Object System.Data.DataSet
+
 	$AttemptCount = 0
 	$RetrySuccess = $false
 
 	while ($AttemptCount -le $MaxRetries -and -not $RetrySuccess) {
+		$script:PSBlitzSet = New-Object System.Data.DataSet
 		$AttemptCount++
-		$IBQConnection = New-Object System.Data.SqlClient.SqlConnection
-		$IBQConnection.ConnectionString = $ConnStringIn
-		if (-not [string]::IsNullOrEmpty($script:SqlAccessToken)) { $IBQConnection.AccessToken = $script:SqlAccessToken }
+		$IBQConnection = New-PSBlitzSqlConnection -ConnectionString $ConnStringIn
 		$IBQCommand = $IBQConnection.CreateCommand()
 		$IBQCommand.CommandText = $QueryIn
 		$IBQCommand.CommandTimeout = $CmdTimeoutIn
@@ -791,14 +807,14 @@ function Invoke-PSBlitzQuery {
 
 			if ($IsTransient -and $AttemptCount -le $MaxRetries) {
 				Write-Host @RedX
-				Write-Host "  ->Transient error on attempt $AttemptCount/$MaxRetries. Retrying in $RetryDelaySeconds seconds..." -ForegroundColor Yellow -NoNewline
+				Write-Host "  ->Transient error. Retry $AttemptCount/$MaxRetries in $RetryDelaySeconds seconds..." -ForegroundColor Yellow -NoNewline
 				Write-PSBlitzDebug " - Attempt $AttemptCount failed (transient), retrying..."
-				Add-LogRow $StepNameIn "Transient error, retrying" "Attempt $AttemptCount of $MaxRetries"
+				Add-LogRow $StepNameIn "Transient error, retrying" "Retry $AttemptCount of $MaxRetries"
 				Start-Sleep -Seconds $RetryDelaySeconds
 			} else {
-				Invoke-ErrMsg
+				Invoke-ErrMsg $_
 				$script:StepOutcome = "Failure"
-				Add-LogRow $StepNameIn $script:StepOutcome
+				Add-LogRow $StepNameIn $script:StepOutcome -ErrorRecord $_
 				break
 			}
 		} finally {
@@ -913,10 +929,6 @@ function Convert-TableToHtml {
 			} elseif ($CSSClass -like "*sortable") {
 				$htmlTableOut = $htmlTableOut -replace "<th>", "<th class=`"sortable`">"
 			} elseif ($CSSClass -eq "CacheTabx") {
-				$htmlTableOut = $htmlTableOut -replace "<td>&lt;\?ClickMe ", "<td>"
-				$htmlTableOut = $htmlTableOut -replace "\?&gt;</td>", "</td>"
-				$htmlTableOut = $htmlTableOut -replace "<td>&lt;MissingIndexes&gt;", "<td>"
-				$htmlTableOut = $htmlTableOut -replace "&lt;/MissingIndexes&gt;</td>", "</td>"
 				## add tooltips for columns that fold long text
 				$htmlTableOut = $htmlTableOut -replace "<th>exphovertooltipxyz_", "<th class=`"tooltip`" title=`"$ExpHoverToolTip`">"
 			} elseif ($CSSClass -eq "Top10ClientConnTbl") {
@@ -965,9 +977,9 @@ function Convert-TableToHtml {
         
 		return $htmlTableOut
 	} catch {
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		if ($DebugInfo) {
-			Add-LogRow "->Convert data to HTML" "Failure"
+			Add-LogRow "->Convert data to HTML" "Failure" -ErrorRecord $_
 		}
 	}
 }
@@ -1044,9 +1056,9 @@ function Convert-QueryTableToHtml {
 		return $htmlTableOut
 	} catch {
 		#Write-Host " Error converting query table to HTML: $_" -ForegroundColor Red
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		if ($DebugInfo) {
-			Add-LogRow "->Convert query data to HTML" "Failure"
+			Add-LogRow "->Convert query data to HTML" "Failure" -ErrorRecord $_
 		}
 	}
 
@@ -1095,9 +1107,9 @@ function Export-PlansAndDeadlocks {
 				} catch {
 					#still exporting the file, but no longer formatting the XML and also loggin the error
 					Write-Host "  ->Error formatting XML for $FileName" -ForegroundColor Red
-					Invoke-ErrMsg
+					Invoke-ErrMsg $_
 					$DataTable.Rows[$RowNum][$XMLColName] | Set-Content -Path "$XMLFilePath" -Force
-					Add-LogRow "->Potentially malformed XML - $FileName" "Failure"
+					Add-LogRow "->Potentially malformed XML - $FileName" "Failure" -ErrorRecord $_
 				}
 			}
 			if ($FileNameFromColumn -eq $false) {
@@ -1114,7 +1126,7 @@ function Export-PlansAndDeadlocks {
 			Write-Host " - $RunTime seconds" -Fore Yellow
 		}
 	} catch {
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		#Write-Host " Error exporting deadlock and plan data: $_" -ForegroundColor Red
 	}
 }
@@ -1265,12 +1277,12 @@ function Convert-TableToExcel {
 		}
 		
 	} catch {
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		#Write-Host " Error converting table to Excel: $_" -ForegroundColor Red
 		Write-Host "  Debug Column: $script:DebugCol"
 		Write-Host "  Debug Value: $script:DebugValue"
 		if ($DebugInfo) {
-			Add-LogRow "->Write data to Excel worksheet" "Failure"
+			Add-LogRow "->Write data to Excel worksheet" "Failure" -ErrorRecord $_
 		}
 	}
 }
@@ -1345,6 +1357,57 @@ function Write-PSBlitzDebug {
 			Write-Host $Message -ForegroundColor $Color
 		}
 	}
+}
+
+function Get-PSBlitzConnectionString {
+	param (
+		[Parameter(Mandatory)]
+		[string]$DatabaseName,
+		[Parameter(Mandatory)]
+		[bool]$EncryptConnection
+	)
+	if ([string]::IsNullOrWhiteSpace($ServerName)) {
+		throw "A SQL Server name is required to build the connection string."
+	}
+	if ([string]::IsNullOrWhiteSpace($DatabaseName)) {
+		throw "A database name is required to build the connection string."
+	}
+	if ($ConnTimeout -le 0) {
+		throw "Connection timeout must be greater than zero."
+	}
+	$splatCsb = @{
+		TypeName = "System.Data.SqlClient.SqlConnectionStringBuilder"
+	}
+	$csb = New-Object @splatCsb
+	$csb["Data Source"] = $ServerName
+	$csb["Initial Catalog"] = $DatabaseName
+	$csb["Connect Timeout"] = $ConnTimeout
+	$csb["Application Name"] = "PSBlitz " + $Vers
+	$csb["Encrypt"] = $EncryptConnection
+	$csb["TrustServerCertificate"] = $false
+	if ($AADAuth) {
+		$csb["Integrated Security"] = $false
+	} elseif (-not [string]::IsNullOrEmpty($SQLLogin)) {
+		$csb["Integrated Security"] = $false
+	} else {
+		$csb["Integrated Security"] = $true
+	}
+	return $csb.ConnectionString
+}
+
+function New-PSBlitzSqlConnection {
+	param (
+		[Parameter(Mandatory)]
+		[string]$ConnectionString
+	)
+	$connection = New-Object System.Data.SqlClient.SqlConnection
+	$connection.ConnectionString = $ConnectionString
+	if (-not [string]::IsNullOrEmpty($script:SqlAccessToken)) {
+		$connection.AccessToken = $script:SqlAccessToken
+	} elseif ($null -ne $script:SqlCredential) {
+		$connection.Credential = $script:SqlCredential
+	}
+	return $connection
 }
 
 #helper function to get the correct worksheet object based on whether we're using ImportExcel or Excel COM object 
@@ -1445,10 +1508,15 @@ $InitScriptBlock = {
 }
 
 $MainScriptblock = {
-	param([string]$ConnStringIn , [string]$BlitzWhoIn, [string]$FlagTblCheckNameIn, [int]$BlitzWhoDelayIn, [string]$AccessTokenIn = "")
+	param([string]$ConnStringIn, [string]$BlitzWhoIn, [string]$FlagTblCheckNameIn, [int]$BlitzWhoDelayIn, [string]$AccessTokenIn = "", [string]$SQLLoginIn = "", [securestring]$SQLPasswordIn)
 	$SqlConnection = New-Object System.Data.SqlClient.SqlConnection
 	$SqlConnection.ConnectionString = $ConnStringIn
-	if (-not [string]::IsNullOrEmpty($AccessTokenIn)) { $SqlConnection.AccessToken = $AccessTokenIn }
+	if (-not [string]::IsNullOrEmpty($AccessTokenIn)) {
+		$SqlConnection.AccessToken = $AccessTokenIn
+	} elseif (-not [string]::IsNullOrEmpty($SQLLoginIn)) {
+		$SQLPasswordIn.MakeReadOnly()
+		$SqlConnection.Credential = New-Object System.Data.SqlClient.SqlCredential -ArgumentList $SQLLoginIn, $SQLPasswordIn
+	}
 	[int]$SuccessCount = 0
 	[int]$FailedCount = 0
 	[int]$FlagCheckRetry = 0    
@@ -1623,13 +1691,6 @@ if (([string]::IsNullOrEmpty($ServerName)) -and (-not $GUI)) {
 		$pos = $ServerName.IndexOf(",")
 		$HostName = $ServerName.Substring(0, $pos)
 		$InstName = $ServerName -replace ",", "-"
-		if ($HostName -like "tcp:*") {
-			$HostName = $HostName -replace "tcp:", ""
-		}
-		if ($HostName -like ".") {
-			$pos = $HostName.IndexOf(".")
-			$HostName = $HostName.Substring(0, $pos)
-		}
 	} else	{
 		$InstName = $ServerName
 		$HostName = $ServerName
@@ -1637,9 +1698,8 @@ if (([string]::IsNullOrEmpty($ServerName)) -and (-not $GUI)) {
 	if ($HostName -like "tcp:*") {
 		$HostName = $HostName -replace "tcp:", ""
 	}
-	if ($HostName -like ".") {
-		$pos = $HostName.IndexOf(".")
-		$HostName = $HostName.Substring(0, $pos)
+	if ((-not $IsAzure) -and ($HostName -like "*.*") -and ($HostName -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) {
+		$HostName = $HostName.Split('.')[0]
 	}
 	#Return help menu if $ServerName is ? or Help
 	if ("?", "Help" -contains $ServerName) {
@@ -1772,6 +1832,12 @@ if (([string]::IsNullOrEmpty($ServerName)) -and (-not $GUI)) {
 		$InstName = $ServerName
 		$HostName = $ServerName
 	}
+	if ($HostName -like "tcp:*") {
+		$HostName = $HostName -replace "tcp:", ""
+	}
+	if ((-not $IsAzure) -and ($HostName -like "*.*") -and ($HostName -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) {
+		$HostName = $HostName.Split('.')[0]
+	}
 }
 
 ## did we get valid date time here?
@@ -1798,18 +1864,24 @@ if (![string]::IsNullOrEmpty($QueryStoreIntervalStart)) {
 	}
 }
 
-if (($InteractiveMode -eq 0) -and (!([string]::IsNullOrEmpty($SQLLogin))) -and ([string]::IsNullOrEmpty($SQLPass))) {
+if (($InteractiveMode -eq 0) -and (-not $AADAuth) -and (!([string]::IsNullOrEmpty($SQLLogin))) -and ([string]::IsNullOrEmpty($SQLPass))) {
 	Write-Host " You've provided a SQL login, but no password." -Fore Yellow
 	$SecSQLPass = Read-Host -Prompt "Password" -AsSecureString
-	#Convert the secure password to plain text for SqlConnection
-	$BSTR = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecSQLPass)
-	$SQLPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($BSTR)
 }
 
-#Convert the secure password to plain text for SqlConnection
-if (($InteractiveMode -eq 1) -and (!([string]::IsNullOrEmpty($SQLLogin))) ) {
-	$BSTR = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecSQLPass)
-	$SQLPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($BSTR)
+if ((-not $AADAuth) -and (-not [string]::IsNullOrEmpty($SQLLogin))) {
+	if (-not [string]::IsNullOrEmpty($SQLPass)) {
+		$SecSQLPass = ConvertTo-SecureString -String $SQLPass -AsPlainText -Force
+		$SQLPass = $null
+	}
+	if ($null -eq $SecSQLPass -or $SecSQLPass.Length -eq 0) {
+		throw "A non-empty SQL password is required when SQLLogin is specified."
+	}
+	$SecSQLPass.MakeReadOnly()
+	$script:SqlCredential = New-Object System.Data.SqlClient.SqlCredential -ArgumentList $SQLLogin, $SecSQLPass
+} else {
+	$script:SqlCredential = $null
+	$SQLPass = $null
 }
 
 if ($AADAuth) {
@@ -1825,17 +1897,8 @@ if ($NowDate -ge $TwoMonthsFromRelease) {
 ### If Azure and database name was not provided, do a preliminary test for the type of env
 #Turning this into a fallback check in case the server name doesn't match the standard Azure SQL format
 if (($IsAzure -eq $false) -and ([string]::IsNullOrEmpty($ASDBName)) -and ($IsAzureSQLDB -eq $false)) {
-	$SqlConnection = New-Object System.Data.SqlClient.SqlConnection
-	$AppName = "PSBlitz " + $Vers
-	if ($AADAuth) {
-		$ConnString = "Server=$ServerName;Database=master;Encrypt=True;TrustServerCertificate=False;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} elseif (!([string]::IsNullOrEmpty($SQLLogin))) {
-		$ConnString = "Server=$ServerName;Database=master;User Id=$SQLLogin;Password=$SQLPass;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;trusted_connection=true;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
-	$SqlConnection.ConnectionString = $ConnString
-	if ($AADAuth) { $SqlConnection.AccessToken = $script:SqlAccessToken }
+	$ConnString = Get-PSBlitzConnectionString -DatabaseName "master" -EncryptConnection:($Encrypt -or $AADAuth)
+	$SqlConnection = New-PSBlitzSqlConnection -ConnectionString $ConnString
 
 	[int]$CmdTimeout = 100
 	Write-Host "Detecting environment type... " -NoNewline
@@ -1862,7 +1925,7 @@ if (($IsAzure -eq $false) -and ([string]::IsNullOrEmpty($ASDBName)) -and ($IsAzu
 		$StepEnd = Get-Date
 	} catch {
 		$StepEnd = Get-Date
-		Invoke-ErrMsg
+		Invoke-ErrMsg $_
 		$Help = Read-Host -Prompt "Need help?[Y/N]"
 		if ($Help -eq "Y") {
 			Get-PSBlitzHelp
@@ -1928,32 +1991,16 @@ if (!([string]::IsNullOrEmpty($CheckDB))) {
 }
 
 ###Define connection
-$AppName = "PSBlitz " + $Vers
-$SqlConnection = New-Object System.Data.SqlClient.SqlConnection
+$DatabaseName = if ($IsAzureSQLDB) { $ASDBName } else { "master" }
+$ConnString = Get-PSBlitzConnectionString -DatabaseName $DatabaseName -EncryptConnection:($Encrypt -or $AADAuth)
 if ($AADAuth) {
-	if ($IsAzureSQLDB) {
-		$ConnString = "Server=$ServerName;Database=$ASDBName;Encrypt=True;TrustServerCertificate=False;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;Encrypt=True;TrustServerCertificate=False;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
 	$Auth = "AAD"
 } elseif (!([string]::IsNullOrEmpty($SQLLogin))) {
-	if ($IsAzureSQLDB) {
-		$ConnString = "Server=$ServerName;Database=$ASDBName;User Id=$SQLLogin;Password=$SQLPass;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;User Id=$SQLLogin;Password=$SQLPass;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
 	$Auth = "SQL"
 } else {
-	if ($IsAzureSQLDB) {
-		$ConnString = "Server=$ServerName;Database=$ASDBName;trusted_connection=true;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	} else {
-		$ConnString = "Server=$ServerName;Database=master;trusted_connection=true;Connection Timeout=$ConnTimeout;Application Name=$AppName"
-	}
 	$Auth = "Trusted"
 }
-$SqlConnection.ConnectionString = $ConnString
-if ($AADAuth) { $SqlConnection.AccessToken = $script:SqlAccessToken }
+$SqlConnection = New-PSBlitzSqlConnection -ConnectionString $ConnString
 
 ###Test connection to instance
 [int]$CmdTimeout = 100
@@ -1974,7 +2021,7 @@ try {
 	$StepEnd = Get-Date
 } catch {
 	$StepEnd = Get-Date
-	Invoke-ErrMsg
+	Invoke-ErrMsg $_
 	$Help = Read-Host -Prompt "Need help?[Y/N]"
 	if ($Help -eq "Y") {
 		Get-PSBlitzHelp
@@ -2244,9 +2291,9 @@ if ($ToHTML) {
 } else {
 	###Set output Excel name and destination
 	if (!([string]::IsNullOrEmpty($CheckDB))) {
-		$OutExcelFName = "Active_$InstName_$CheckDB.xlsx"
+		$OutExcelFName = "PSBlitzOutput_${InstName}_${CheckDB}.xlsx"
 	} else {
-		$OutExcelFName = "Active_$InstName.xlsx"
+		$OutExcelFName = "PSBlitzOutput_${InstName}.xlsx"
 	}
 	$OutExcelF = Join-Path -Path $OutDir -ChildPath $OutExcelFName
 	###Copy Excel template to output directory
@@ -2433,7 +2480,9 @@ try {
 	$JobName = "BlitzWho"
 	Write-Host " Starting session activity collection process... " -NoNewline
 	
-	$Job = Start-Job -Name $JobName -InitializationScript $InitScriptBlock -ScriptBlock $MainScriptblock -ArgumentList $ConnString, $BlitzWhoRepl, $BlitzWhoFlagTblName, $BlitzWhoDelay, ([string]($script:SqlAccessToken))
+	$JobSQLLogin = if ($Auth -eq "SQL") { $SQLLogin } else { "" }
+	$JobSQLPassword = if ($Auth -eq "SQL") { $SecSQLPass } else { $null }
+	$Job = Start-Job -Name $JobName -InitializationScript $InitScriptBlock -ScriptBlock $MainScriptblock -ArgumentList $ConnString, $BlitzWhoRepl, $BlitzWhoFlagTblName, $BlitzWhoDelay, ([string]($script:SqlAccessToken)), $JobSQLLogin, $JobSQLPassword
 	$JobStatus = $Job | Select-Object -ExpandProperty State
 	if ($JobStatus -ne "Running") {
 		Write-Host @RedX
@@ -3516,8 +3565,8 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 						try {
 							Save-HtmlFile $html3 $HtmlFileName $HTMLOutDir $DebugInfo "Complete "
 						} catch {
-							Invoke-ErrMsg
-							Add-LogRow "->Write Complete HTML file" "Failure"
+							Invoke-ErrMsg $_
+							Add-LogRow "->Write Complete HTML file" "Failure" -ErrorRecord $_
 						}
 				
 					}
@@ -3531,8 +3580,8 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 						try {
 							Save-HtmlFile $html3 $HtmlFileName $HTMLOutDir $DebugInfo "Partial "
 						} catch {
-							Invoke-ErrMsg
-							Add-LogRow "->Write Partial HTML file" "Failure"
+							Invoke-ErrMsg $_
+							Add-LogRow "->Write Partial HTML file" "Failure" -ErrorRecord $_
 						}
 					}
 
@@ -4780,7 +4829,7 @@ finally {
 				} elseif ($File.Name -like "BlitzFirst_Storage*") {
 					$PageName = "Storage Stats"
 					$Description = "Database file usage and throughput since the last instance restart."
-					$Description += "<br><span class=`"$(if($Top3Waits -ge 10){"warnings-desc"}else{"additional-desc"})`">Highest average storage stall: $TopAvgStall milliseconds</span>"
+					$Description += "<br><span class=`"$(if($TopAvgStall -ge 10){"warnings-desc"}else{"additional-desc"})`">Highest average storage stall: $TopAvgStall milliseconds</span>"
 				} elseif ($File.Name -like "BlitzFirst_Waits*") {
 					$PageName = "Wait Stats"
 					$Description = "Instance-wide wait stats since last instance restart."
@@ -4853,7 +4902,7 @@ finally {
 					$Description += "all databases on the instance."
 				}
 				if ($HighestVLF -ge 300) {
-					$Description += "<br><span class=`"warning-desc`">High VLF count detected: $HighestVLF</span>"
+					$Description += "<br><span class=`"warnings-desc`">High VLF count detected: $HighestVLF</span>"
 				}
 			
 				$AdditionalInfo = ""
@@ -4940,10 +4989,7 @@ finally {
 	$SqlConnection.Close()
 	$SqlConnection.Dispose()
 	Remove-Variable -Name SqlConnection
-	if ((!([string]::IsNullOrEmpty($SQLLogin))) -and (!([string]::IsNullOrEmpty($BSTR))) ) {
-		#remove plain text password from memory
-		[System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($BSTR)
-	}
+	if ($null -ne $SecSQLPass) { $SecSQLPass.Dispose() }
 }
 Remove-Variable * -ErrorAction SilentlyContinue
 $error.Clear();

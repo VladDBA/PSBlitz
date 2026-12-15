@@ -1,5 +1,5 @@
 /*
-sp_BlitzCache non-stored procedure
+sp_QuickieStore non-stored procedure
 Part of https://github.com/VladDBA/PSBlitz
 */
 
@@ -16,14 +16,14 @@ SET STATISTICS TIME, IO OFF;
 
 DECLARE
     @database_name sysname = NULL, /*the name of the database you want to look at query store in*/
-    @sort_order varchar(20) = 'cpu', /*the runtime metric you want to prioritize results by*/
+    @sort_order varchar(50) = 'cpu', /*the runtime metric you want to prioritize results by; varchar(50) so the documented 'average '/'avg ' prefix forms (e.g. 'average buffer latches waits') aren't truncated before normalization and silently fall back to cpu*/
     @top bigint = 20, /*the number of queries you want to pull back*/
-    @start_date datetimeoffset(7) = NULL, /*the begin date of your search, will be converted to UTC internally*/
-    @end_date datetimeoffset(7) = NULL, /*the end date of your search, will be converted to UTC internally*/
+    @start_date datetimeoffset(7) = NULL, /*the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally*/
+    @end_date datetimeoffset(7) = NULL, /*the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally*/
     @timezone sysname = NULL, /*user specified time zone to override dates displayed in results*/
     @execution_count bigint = NULL, /*the minimum number of executions a query must have*/
-    @duration_ms bigint = NULL, /*the minimum duration a query must have to show up in results*/
-    @execution_type_desc nvarchar(60) = NULL, /*the type of execution you want to filter by (regular, aborted, exception)*/
+    @duration_ms bigint = NULL, /*a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period*/
+    @execution_type_desc nvarchar(60) = NULL, /*the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception*/
     @procedure_schema sysname = NULL, /*the schema of the procedure you're searching for*/
     @procedure_name sysname = NULL, /*the name of the programmable object you're searching for*/
     @include_plan_ids nvarchar(4000) = NULL, /*a list of plan ids to search for*/
@@ -36,9 +36,9 @@ DECLARE
     @ignore_query_hashes nvarchar(4000) = NULL, /*a list of query hashes to ignore*/
     @ignore_plan_hashes nvarchar(4000) = NULL, /*a list of query plan hashes to ignore*/
     @ignore_sql_handles nvarchar(4000) = NULL, /*a list of sql handles to ignore*/
-    @query_text_search nvarchar(4000) = NULL, /*query text to search for*/
-    @query_text_search_not nvarchar(4000) = N'PSBlitz', /*query text to exclude*/
-    @escape_brackets bit = 0, /*Set this bit to 1 to search for query text containing square brackets (common in .NET Entity Framework and other ORM queries)*/
+    @query_text_search nvarchar(4000) = NULL, /*query text to search for; matched with LIKE, so _ % [ ] are wildcards unless @escape_brackets = 1*/
+    @query_text_search_not nvarchar(4000) = N'PSBlitz', /*query text to exclude; matched with LIKE, so _ % [ ] are wildcards unless @escape_brackets = 1*/
+    @escape_brackets bit = 0, /*Set this bit to 1 to treat [, ], and _ as literals (not LIKE wildcards) in the query text search; helpful for .NET Entity Framework and other ORM queries. Percent (%) stays a wildcard.*/
     @escape_character nchar(1) = N'\', /*Sets the ESCAPE character for special character searches, defaults to the SQL standard backslash (\) character*/
     @only_queries_with_hints bit = 0, /*Set this bit to 1 to retrieve only queries with query hints*/
     @only_queries_with_feedback bit = 0, /*Set this bit to 1 to retrieve only queries with query feedback*/
@@ -49,24 +49,33 @@ DECLARE
     @query_type varchar(11) = NULL, /*filter for only ad hoc queries or only from queries from modules*/
     @expert_mode bit = 0, /*returns additional columns and results*/
     @hide_help_table bit = 0, /*hides the "bottom table" that shows help and support information*/
-    @format_output bit = 0, /*returns numbers formatted with commas*/
-    @get_all_databases bit = 0, /*looks for query store enabled user databases and returns combined results from all of them*/
+    @format_output bit = 0, /*returns numbers formatted with commas and most decimals rounded away*/
+    @get_all_databases bit = 0, /*looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped*/
     @include_databases nvarchar(max) = NULL, /*comma-separated list of databases to include (only when @get_all_databases = 1)*/
     @exclude_databases nvarchar(max) = NULL, /*comma-separated list of databases to exclude (only when @get_all_databases = 1)*/
     @workdays bit = 0, /*Use this to filter out weekends and after-hours queries*/
     @work_start time(0) = '9am', /*Use this to set a specific start of your work days*/
     @work_end time(0) = '5pm', /*Use this to set a specific end of your work days*/
-    @regression_baseline_start_date datetimeoffset(7) = NULL, /*the begin date of the baseline that you are checking for regressions against (if any), will be converted to UTC internally*/
-    @regression_baseline_end_date datetimeoffset(7) = NULL, /*the end date of the baseline that you are checking for regressions against (if any), will be converted to UTC internally*/
+    @regression_baseline_start_date datetimeoffset(7) = NULL, /*the begin date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally*/
+    @regression_baseline_end_date datetimeoffset(7) = NULL, /*the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally*/
     @regression_comparator varchar(20) = NULL, /*what difference to use ('relative' or 'absolute') when comparing @sort_order's metric for the normal time period with the regression time period.*/
-    @regression_direction varchar(20) = NULL, /*when comparing against the regression baseline, want do you want the results sorted by ('magnitude', 'improved', or 'regressed')?*/
-    @include_query_hash_totals bit = 0, /*will add an additional column to final output with total resource usage by query hash, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides*/
-	@include_maintenance bit = 0, /*Set this bit to 1 to add maintenance operations such as index creation to the result set*/
+    @regression_direction varchar(20) = NULL, /*when comparing against the regression baseline, what do you want the results sorted by ('magnitude', 'improved', or 'regressed')?*/
+    @include_query_hash_totals bit = 0, /*will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides*/
+    @include_maintenance bit = 0, /*Set this bit to 1 to add maintenance operations such as index creation to the result set*/
+    @find_high_impact bit = 0, /*finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions*/
+    @primary_window nvarchar(20) = NULL, /*with @find_high_impact, restricts results to queries whose majority activity is in this window: business, off-hours, or weekend*/
+    @find_parameter_sensitive bit = 0, /*finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity*/
+    @plan_parsing bit = 0, /*shreds each plan once and returns an extra result set of plan findings (eager index spools, missing indexes, non-SARGable predicates, etc.)*/
     @help bit = 0, /*return available parameter details, etc.*/
     @debug bit = 0, /*prints dynamic sql, statement length, parameter and variable values, and raw temp table contents*/
     @troubleshoot_performance bit = 0, /*set statistics xml on for queries against views*/
+    @log_to_table bit = 0, /*enable logging to permanent tables instead of returning results*/
+    @log_database_name sysname = NULL, /*database to store logging tables*/
+    @log_schema_name sysname = NULL, /*schema to store logging tables*/
+    @log_table_name_prefix sysname = N'QuickieStore', /*prefix for all logging table names*/
+    @log_retention_days integer = 30, /*days of data to retain, 0 = keep indefinitely*/
     @version varchar(30) = NULL , /*OUTPUT; for support*/
-    @version_date datetime = NULL;  /*OUTPUT; for support*/
+    @version_date datetime = NULL;   /*OUTPUT; for support*/
 
 /*PSBlitz specific parameters/options*/
 ;SET @database_name = NULL;
@@ -184,6 +193,116 @@ IF OBJECT_ID('tempdb.dbo.#only_queries_with_variants','U') IS NOT NULL
     DROP TABLE #only_queries_with_variants;
 IF OBJECT_ID('tempdb.dbo.#plan_ids_having_enough_executions','U') IS NOT NULL
     DROP TABLE #plan_ids_having_enough_executions;
+IF OBJECT_ID('tempdb.dbo.#all_plan_ids','U') IS NOT NULL
+    DROP TABLE #all_plan_ids;
+IF OBJECT_ID('tempdb.dbo.#database_automatic_tuning_configurations','U') IS NOT NULL
+    DROP TABLE #database_automatic_tuning_configurations;
+IF OBJECT_ID('tempdb.dbo.#hi_eligible','U') IS NOT NULL
+    DROP TABLE #hi_eligible;
+IF OBJECT_ID('tempdb.dbo.#hi_id_staging_objects','U') IS NOT NULL
+    DROP TABLE #hi_id_staging_objects;
+IF OBJECT_ID('tempdb.dbo.#hi_id_staging_plans','U') IS NOT NULL
+    DROP TABLE #hi_id_staging_plans;
+IF OBJECT_ID('tempdb.dbo.#hi_id_staging_queries','U') IS NOT NULL
+    DROP TABLE #hi_id_staging_queries;
+IF OBJECT_ID('tempdb.dbo.#hi_interesting','U') IS NOT NULL
+    DROP TABLE #hi_interesting;
+IF OBJECT_ID('tempdb.dbo.#hi_intervals','U') IS NOT NULL
+    DROP TABLE #hi_intervals;
+IF OBJECT_ID('tempdb.dbo.#hi_output','U') IS NOT NULL
+    DROP TABLE #hi_output;
+IF OBJECT_ID('tempdb.dbo.#hi_plans','U') IS NOT NULL
+    DROP TABLE #hi_plans;
+IF OBJECT_ID('tempdb.dbo.#hi_plan_stats','U') IS NOT NULL
+    DROP TABLE #hi_plan_stats;
+IF OBJECT_ID('tempdb.dbo.#hi_primary_window','U') IS NOT NULL
+    DROP TABLE #hi_primary_window;
+IF OBJECT_ID('tempdb.dbo.#hi_query_identifiers','U') IS NOT NULL
+    DROP TABLE #hi_query_identifiers;
+IF OBJECT_ID('tempdb.dbo.#hi_query_stats','U') IS NOT NULL
+    DROP TABLE #hi_query_stats;
+IF OBJECT_ID('tempdb.dbo.#hi_query_waits','U') IS NOT NULL
+    DROP TABLE #hi_query_waits;
+IF OBJECT_ID('tempdb.dbo.#hi_representative_text','U') IS NOT NULL
+    DROP TABLE #hi_representative_text;
+IF OBJECT_ID('tempdb.dbo.#hi_scored','U') IS NOT NULL
+    DROP TABLE #hi_scored;
+IF OBJECT_ID('tempdb.dbo.#hi_time_buckets','U') IS NOT NULL
+    DROP TABLE #hi_time_buckets;
+IF OBJECT_ID('tempdb.dbo.#hi_wait_staging','U') IS NOT NULL
+    DROP TABLE #hi_wait_staging;
+IF OBJECT_ID('tempdb.dbo.#plan_anti_cols','U') IS NOT NULL
+    DROP TABLE #plan_anti_cols;
+IF OBJECT_ID('tempdb.dbo.#plan_columns','U') IS NOT NULL
+    DROP TABLE #plan_columns;
+IF OBJECT_ID('tempdb.dbo.#plan_database_maxdop','U') IS NOT NULL
+    DROP TABLE #plan_database_maxdop;
+IF OBJECT_ID('tempdb.dbo.#plan_dml_indexes','U') IS NOT NULL
+    DROP TABLE #plan_dml_indexes;
+IF OBJECT_ID('tempdb.dbo.#plan_edges','U') IS NOT NULL
+    DROP TABLE #plan_edges;
+IF OBJECT_ID('tempdb.dbo.#plan_expr_class','U') IS NOT NULL
+    DROP TABLE #plan_expr_class;
+IF OBJECT_ID('tempdb.dbo.#plan_expr_defs','U') IS NOT NULL
+    DROP TABLE #plan_expr_defs;
+IF OBJECT_ID('tempdb.dbo.#plan_expr_refs','U') IS NOT NULL
+    DROP TABLE #plan_expr_refs;
+IF OBJECT_ID('tempdb.dbo.#plan_facts','U') IS NOT NULL
+    DROP TABLE #plan_facts;
+IF OBJECT_ID('tempdb.dbo.#plan_filter_parts','U') IS NOT NULL
+    DROP TABLE #plan_filter_parts;
+IF OBJECT_ID('tempdb.dbo.#plan_filter_part_exprs','U') IS NOT NULL
+    DROP TABLE #plan_filter_part_exprs;
+IF OBJECT_ID('tempdb.dbo.#plan_findings','U') IS NOT NULL
+    DROP TABLE #plan_findings;
+IF OBJECT_ID('tempdb.dbo.#plan_ids_having_enough_duration','U') IS NOT NULL
+    DROP TABLE #plan_ids_having_enough_duration;
+IF OBJECT_ID('tempdb.dbo.#plan_missing_indexes','U') IS NOT NULL
+    DROP TABLE #plan_missing_indexes;
+IF OBJECT_ID('tempdb.dbo.#plan_objects','U') IS NOT NULL
+    DROP TABLE #plan_objects;
+IF OBJECT_ID('tempdb.dbo.#plan_operators','U') IS NOT NULL
+    DROP TABLE #plan_operators;
+IF OBJECT_ID('tempdb.dbo.#plan_parsing_xml','U') IS NOT NULL
+    DROP TABLE #plan_parsing_xml;
+IF OBJECT_ID('tempdb.dbo.#plan_predicates','U') IS NOT NULL
+    DROP TABLE #plan_predicates;
+IF OBJECT_ID('tempdb.dbo.#plan_relations','U') IS NOT NULL
+    DROP TABLE #plan_relations;
+IF OBJECT_ID('tempdb.dbo.#plan_specials','U') IS NOT NULL
+    DROP TABLE #plan_specials;
+IF OBJECT_ID('tempdb.dbo.#plan_statements','U') IS NOT NULL
+    DROP TABLE #plan_statements;
+IF OBJECT_ID('tempdb.dbo.#plan_warnings','U') IS NOT NULL
+    DROP TABLE #plan_warnings;
+IF OBJECT_ID('tempdb.dbo.#ps_identifiers','U') IS NOT NULL
+    DROP TABLE #ps_identifiers;
+IF OBJECT_ID('tempdb.dbo.#ps_id_staging','U') IS NOT NULL
+    DROP TABLE #ps_id_staging;
+IF OBJECT_ID('tempdb.dbo.#ps_interesting','U') IS NOT NULL
+    DROP TABLE #ps_interesting;
+IF OBJECT_ID('tempdb.dbo.#ps_intervals','U') IS NOT NULL
+    DROP TABLE #ps_intervals;
+IF OBJECT_ID('tempdb.dbo.#ps_object_staging','U') IS NOT NULL
+    DROP TABLE #ps_object_staging;
+IF OBJECT_ID('tempdb.dbo.#ps_output','U') IS NOT NULL
+    DROP TABLE #ps_output;
+IF OBJECT_ID('tempdb.dbo.#ps_plans','U') IS NOT NULL
+    DROP TABLE #ps_plans;
+IF OBJECT_ID('tempdb.dbo.#ps_query_rollup','U') IS NOT NULL
+    DROP TABLE #ps_query_rollup;
+IF OBJECT_ID('tempdb.dbo.#ps_representative_text','U') IS NOT NULL
+    DROP TABLE #ps_representative_text;
+IF OBJECT_ID('tempdb.dbo.#ps_shape_stats','U') IS NOT NULL
+    DROP TABLE #ps_shape_stats;
+IF OBJECT_ID('tempdb.dbo.#ps_shape_waits','U') IS NOT NULL
+    DROP TABLE #ps_shape_waits;
+IF OBJECT_ID('tempdb.dbo.#ps_variant_flags','U') IS NOT NULL
+    DROP TABLE #ps_variant_flags;
+IF OBJECT_ID('tempdb.dbo.#ps_wait_staging','U') IS NOT NULL
+    DROP TABLE #ps_wait_staging;
+IF OBJECT_ID('tempdb.dbo.#tuning_recommendations','U') IS NOT NULL
+    DROP TABLE #tuning_recommendations;
 
 /*Everything beyond this point is straight from sp_QuickieStore except for the changes in returned columns required for PSBlitz*/
 
@@ -198,8 +317,8 @@ BEGIN TRY
 These are for your outputs.
 */
 SELECT
-    @version = '6.3',
-    @version_date = '20260301';
+    @version = '6.12',
+    @version_date = '20261201';
 
 /*
 Helpful section! For help.
@@ -214,7 +333,7 @@ BEGIN
            'hi, i''m sp_QuickieStore!' UNION ALL
     SELECT 'you got me from https://code.erikdarling.com' UNION ALL
     SELECT 'i can be used to quickly grab misbehaving queries from query store' UNION ALL
-    SELECT 'the plan analysis is up to you; there will not be any XML shredding here' UNION ALL
+    SELECT 'the plan analysis is mostly up to you; XML shredding only happens when you set @plan_parsing = 1' UNION ALL
     SELECT 'so what can you do, and how do you do it? read below!' UNION ALL
     SELECT  'from your loving sql server consultant, erik darling: https://erikdarling.com';
 
@@ -231,12 +350,12 @@ BEGIN
                 WHEN N'@database_name' THEN 'the name of the database you want to look at query store in'
                 WHEN N'@sort_order' THEN 'the runtime metric you want to prioritize results by'
                 WHEN N'@top' THEN 'the number of queries you want to pull back'
-                WHEN N'@start_date' THEN 'the begin date of your search, will be converted to UTC internally'
-                WHEN N'@end_date' THEN 'the end date of your search, will be converted to UTC internally'
+                WHEN N'@start_date' THEN 'the begin date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
+                WHEN N'@end_date' THEN 'the end date of your search; no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@timezone' THEN 'user specified time zone to override dates displayed in results'
                 WHEN N'@execution_count' THEN 'the minimum number of executions a query must have'
-                WHEN N'@duration_ms' THEN 'the minimum duration a query must have to show up in results'
-                WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception)'
+                WHEN N'@duration_ms' THEN 'a plan shows up if one of its intervals averaged this many ms or more. The results count all of its intervals in the time period'
+                WHEN N'@execution_type_desc' THEN 'the type of execution you want to filter by (regular, aborted, exception, failed); failed bundles aborted and exception'
                 WHEN N'@procedure_schema' THEN 'the schema of the procedure you''re searching for'
                 WHEN N'@procedure_name' THEN 'the name of the programmable object you''re searching for'
                 WHEN N'@include_plan_ids' THEN 'a list of plan ids to search for'
@@ -249,9 +368,9 @@ BEGIN
                 WHEN N'@ignore_query_hashes' THEN 'a list of query hashes to ignore'
                 WHEN N'@ignore_plan_hashes' THEN 'a list of query plan hashes to ignore'
                 WHEN N'@ignore_sql_handles' THEN 'a list of sql handles to ignore'
-                WHEN N'@query_text_search' THEN 'query text to search for'
-                WHEN N'@query_text_search_not' THEN 'query text to exclude'
-                WHEN N'@escape_brackets' THEN 'Set this bit to 1 to search for query text containing square brackets (common in .NET Entity Framework and other ORM queries)'
+                WHEN N'@query_text_search' THEN 'query text to search for; matched with LIKE, so _ % [ ] are treated as wildcards unless you set @escape_brackets = 1'
+                WHEN N'@query_text_search_not' THEN 'query text to exclude; matched with LIKE, so _ % [ ] are treated as wildcards unless you set @escape_brackets = 1'
+                WHEN N'@escape_brackets' THEN 'Set this bit to 1 to treat [, ], and _ as literals (not LIKE wildcards) in @query_text_search / @query_text_search_not; helpful for .NET Entity Framework and other ORM query text. Percent (%) stays a wildcard.'
                 WHEN N'@escape_character' THEN 'Sets the ESCAPE character for special character searches, defaults to the SQL standard backslash (\) character'
                 WHEN N'@only_queries_with_hints' THEN 'only return queries with query hints'
                 WHEN N'@only_queries_with_feedback' THEN 'only return queries with query feedback'
@@ -263,21 +382,30 @@ BEGIN
                 WHEN N'@expert_mode' THEN 'returns additional columns and results'
                 WHEN N'@hide_help_table' THEN 'hides the "bottom table" that shows help and support information'
                 WHEN N'@format_output' THEN 'returns numbers formatted with commas and most decimals rounded away'
-                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them'
+                WHEN N'@get_all_databases' THEN 'looks for query store enabled user databases and returns combined results from all of them. Databases the login cannot access, or cannot read Query Store in, are skipped'
                 WHEN N'@include_databases' THEN 'comma-separated list of databases to include (only when @get_all_databases = 1)'
                 WHEN N'@exclude_databases' THEN 'comma-separated list of databases to exclude (only when @get_all_databases = 1)'
                 WHEN N'@workdays' THEN 'use this to filter out weekends and after-hours queries'
                 WHEN N'@work_start' THEN 'use this to set a specific start of your work days'
                 WHEN N'@work_end' THEN 'use this to set a specific end of your work days'
-                WHEN N'@regression_baseline_start_date' THEN 'the begin date of the baseline that you are checking for regressions against (if any), will be converted to UTC internally'
-                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any), will be converted to UTC internally'
+                WHEN N'@regression_baseline_start_date' THEN 'the begin date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
+                WHEN N'@regression_baseline_end_date' THEN 'the end date of the baseline that you are checking for regressions against (if any); no offset (or +00:00) means server local time, any other offset is used as given; converted to UTC internally'
                 WHEN N'@regression_comparator' THEN 'what difference to use (''relative'' or ''absolute'') when comparing @sort_order''s metric for the normal time period with any regression time period.'
                 WHEN N'@regression_direction' THEN 'when comparing against any regression baseline, what do you want the results sorted by (''magnitude'', ''improved'', or ''regressed'')?'
-                WHEN N'@include_query_hash_totals' THEN N'will add an additional column to final output with total resource usage by query hash, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
+                WHEN N'@include_query_hash_totals' THEN N'will add additional columns to final output with total resource usage by query hash within the requested date window, may be skewed by query_hash and query_plan_hash bugs with forced plans/plan guides'
                 WHEN N'@include_maintenance' THEN N'Set this bit to 1 to add maintenance operations such as index creation to the result set'
+                WHEN N'@find_high_impact' THEN N'finds the vital few queries consuming disproportionate resources across cpu, duration, reads, writes, memory, and executions'
+                WHEN N'@primary_window' THEN N'with @find_high_impact, restricts results to queries whose majority activity is in this window (business, off-hours, or weekend)'
+                WHEN N'@find_parameter_sensitive' THEN N'finds plan shapes whose runtime metrics swing wildly across executions of the same plan: classic parameter sensitivity'
+                WHEN N'@plan_parsing' THEN N'shreds each plan once and returns an extra result set of plan findings (eager index spools, missing indexes, non-SARGable predicates, etc.)'
                 WHEN N'@help' THEN 'how you got here'
                 WHEN N'@debug' THEN 'prints dynamic sql, statement length, parameter and variable values, and raw temp table contents'
                 WHEN N'@troubleshoot_performance' THEN 'set statistics xml on for queries against views'
+                WHEN N'@log_to_table' THEN 'enable logging to permanent tables instead of returning results'
+                WHEN N'@log_database_name' THEN 'database to store logging tables'
+                WHEN N'@log_schema_name' THEN 'schema to store logging tables'
+                WHEN N'@log_table_name_prefix' THEN 'prefix for all logging table names'
+                WHEN N'@log_retention_days' THEN 'days of data to retain, 0 = keep indefinitely'
                 WHEN N'@version' THEN 'OUTPUT; for support'
                 WHEN N'@version_date' THEN 'OUTPUT; for support'
             END,
@@ -285,14 +413,14 @@ BEGIN
             CASE
                 ap.name
                 WHEN N'@database_name' THEN 'a database name with query store enabled'
-                WHEN N'@sort_order' THEN 'cpu, logical reads, physical reads, writes, duration, memory, tempdb, executions, recent, plan count by hashes, cpu waits, lock waits, locks waits, latch waits, latches waits, buffer latch waits, buffer latches waits, buffer io waits, log waits, log io waits, network waits, network io waits, parallel waits, parallelism waits, memory waits, total waits, rows, total cpu, total logical reads, total physical reads, total writes, total duration, total memory, total tempdb, total rows (avg/average prefix also accepted, e.g. avg cpu, average duration)'
-                WHEN N'@top' THEN 'a positive integer between 1 and 9,223,372,036,854,775,807'
+                WHEN N'@sort_order' THEN 'cpu, logical reads, physical reads, writes, duration, memory, log, tempdb, executions, recent, plan count by hashes, cpu waits, lock waits, locks waits, latch waits, latches waits, buffer latch waits, buffer latches waits, buffer io waits, log waits, log io waits, network waits, network io waits, parallel waits, parallelism waits, memory waits, total waits, rows, total cpu, total logical reads, total physical reads, total writes, total duration, total memory, total log, total tempdb, total rows (avg/average prefix also accepted, e.g. avg cpu, average duration)'
+                WHEN N'@top' THEN '0 or a positive integer up to 9,223,372,036,854,775,807'
                 WHEN N'@start_date' THEN 'January 1, 1753, through December 31, 9999'
                 WHEN N'@end_date' THEN 'January 1, 1753, through December 31, 9999'
                 WHEN N'@timezone' THEN 'SELECT tzi.* FROM sys.time_zone_info AS tzi;'
                 WHEN N'@execution_count' THEN 'a positive integer between 1 and 9,223,372,036,854,775,807'
                 WHEN N'@duration_ms' THEN 'a positive integer between 1 and 9,223,372,036,854,775,807'
-                WHEN N'@execution_type_desc' THEN 'regular, aborted, exception'
+                WHEN N'@execution_type_desc' THEN 'regular, aborted, exception, failed'
                 WHEN N'@procedure_schema' THEN 'a valid schema in your database'
                 WHEN N'@procedure_name' THEN 'a valid programmable object in your database, can use wildcards'
                 WHEN N'@include_plan_ids' THEN 'a string; comma separated for multiple ids'
@@ -331,9 +459,18 @@ BEGIN
                 WHEN N'@regression_direction' THEN 'regressed, worse, improved, better, magnitude, absolute, whatever'
                 WHEN N'@include_query_hash_totals' THEN N'0 or 1'
                 WHEN N'@include_maintenance' THEN N'0 or 1'
+                WHEN N'@find_high_impact' THEN N'0 or 1'
+                WHEN N'@primary_window' THEN N'business, off-hours, or weekend (any unambiguous prefix works: b, biz, off, overnight, w, wknd, etc.)'
+                WHEN N'@find_parameter_sensitive' THEN N'0 or 1'
+                WHEN N'@plan_parsing' THEN N'0 or 1'
                 WHEN N'@help' THEN '0 or 1'
                 WHEN N'@debug' THEN '0 or 1'
                 WHEN N'@troubleshoot_performance' THEN '0 or 1'
+                WHEN N'@log_to_table' THEN '0 or 1'
+                WHEN N'@log_database_name' THEN 'a valid database name'
+                WHEN N'@log_schema_name' THEN 'a valid schema name'
+                WHEN N'@log_table_name_prefix' THEN 'a valid identifier'
+                WHEN N'@log_retention_days' THEN 'a positive integer, or 0'
                 WHEN N'@version' THEN 'none; OUTPUT'
                 WHEN N'@version_date' THEN 'none; OUTPUT'
             END,
@@ -343,7 +480,7 @@ BEGIN
                 WHEN N'@database_name' THEN 'NULL; current database name if NULL'
                 WHEN N'@sort_order' THEN 'cpu'
                 WHEN N'@top' THEN '10'
-                WHEN N'@start_date' THEN 'the last seven days'
+                WHEN N'@start_date' THEN 'the last seven days, or the seven days before @end_date if you set only @end_date'
                 WHEN N'@end_date' THEN 'NULL'
                 WHEN N'@timezone' THEN 'NULL'
                 WHEN N'@execution_count' THEN 'NULL'
@@ -387,9 +524,18 @@ BEGIN
                 WHEN N'@regression_direction' THEN 'NULL; regressed if @regression_baseline_start_date is specified'
                 WHEN N'@include_query_hash_totals' THEN N'0'
                 WHEN N'@include_maintenance' THEN N'0'
+                WHEN N'@find_high_impact' THEN N'0'
+                WHEN N'@primary_window' THEN N'NULL'
+                WHEN N'@find_parameter_sensitive' THEN N'0'
+                WHEN N'@plan_parsing' THEN N'0'
                 WHEN N'@help' THEN '0'
                 WHEN N'@debug' THEN '0'
                 WHEN N'@troubleshoot_performance' THEN '0'
+                WHEN N'@log_to_table' THEN '0'
+                WHEN N'@log_database_name' THEN 'NULL; current database'
+                WHEN N'@log_schema_name' THEN 'NULL; dbo'
+                WHEN N'@log_table_name_prefix' THEN 'QuickieStore'
+                WHEN N'@log_retention_days' THEN '30'
                 WHEN N'@version' THEN 'none; OUTPUT'
                 WHEN N'@version_date' THEN 'none; OUTPUT'
             END
@@ -400,6 +546,8 @@ BEGIN
       ON  ap.system_type_id = t.system_type_id
       AND ap.user_type_id = t.user_type_id
     WHERE o.name = N'sp_QuickieStore'
+    ORDER BY
+        ap.parameter_id
     OPTION(RECOMPILE);
 
     /*
@@ -450,11 +598,210 @@ BEGIN
     SELECT 'Query Store Waits By Query (2017+, expert mode only): information about query duration and logged wait stats' UNION ALL
     SELECT 'it can sometimes be useful to compare query duration to query wait times' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
-    SELECT 'Query Store Waits Total (2017+, expert mode only): total wait stats for the chosen date range only' UNION ALL
+    SELECT 'Query Store Waits Total (2017+, expert mode only): wait stats totals for the queries in the results above, in the chosen date range' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'Query Replicas (2022+, expert mode only): lists plans forced on AG replicas' UNION ALL
     SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'Plan Findings (only when @plan_parsing = 1): one row per plan and rule, returned after the result sets above. Columns:' UNION ALL
+    SELECT '    database_name, query_id, plan_id, rule_id, rule_name, finding (the details), object_name, node_ids (plan operator ids; "4, 7, 12 and 3 more")' UNION ALL
+    SELECT 'each plan is converted to XML and shredded once, then the rules run over the shredded rows. rules, by rule_id:' UNION ALL
+    SELECT '    0 plan not checked, 1 eager index spool, 2 serial plan, 3 scalar UDF, 4 lookup with predicate, 5 NOT IN on nullable column,' UNION ALL
+    SELECT '    6 implicit conversion prevents seek, 7 missing index request, 8 late filter, 9 scan with residual predicate,' UNION ALL
+    SELECT '    10 non-SARGable predicate, 11 multi-statement table-valued function, 12 TOP over scan, 13 many-to-many merge join,' UNION ALL
+    SELECT '    14 table variable, 15 remote query, 16 wide DML, 17 Standard Edition batch mode DOP 2, 18 scan on inner side of nested loops,' UNION ALL
+    SELECT '    19 long compile' UNION ALL
+    SELECT 'no row means the rule did not fire, or the plan did not have the attribute the rule reads (older builds omit some)' UNION ALL
+    SELECT 'cannot be combined with @find_high_impact, @find_parameter_sensitive, the @regression_ parameters or @log_to_table' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
     SELECT 'Query Store Options (expert mode only): details about current query store configuration';
+
+    /*
+    High Impact column guide
+    */
+    SELECT
+        high_impact_columns =
+           'when using @find_high_impact = 1, the result set contains these columns:' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'this mode honors @top, @sort_order (as a tiebreak), @work_start/@work_end, @primary_window, and the' UNION ALL
+    SELECT '    query-hash include/ignore lists (@include_query_hashes, @ignore_query_hashes), which filter before' UNION ALL
+    SELECT '    the top-N picks so filtered-out hashes do not consume slots. Shares and percentiles are still' UNION ALL
+    SELECT '    computed over the FULL workload: ignoring a query does not change what percent of the server' UNION ALL
+    SELECT '    another query consumed. Results here are query_hash-grained, so the plan-hash lists and the other' UNION ALL
+    SELECT '    filter parameters do not apply.' UNION ALL
+    SELECT '    @top is per resource dimension (top N by cpu, by duration, by reads, etc., unioned), so the result' UNION ALL
+    SELECT '    set typically contains several times @top rows.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'database_name: the database being analyzed' UNION ALL
+    SELECT 'start_date, end_date: the time window analyzed (UTC)' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'primary_window: when this query runs most. Business (during @work_start to @work_end on weekdays),' UNION ALL
+    SELECT '    Off-hours (weekday nights), Weekend, or Spread (no single window > 50%). Percentage shown.' UNION ALL
+    SELECT '    Use @primary_window = ''business'' / ''off-hours'' / ''weekend'' to filter to queries whose majority activity falls in that window.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
+    SELECT 'query_sql_text: representative query text (the most-executed variant for this query_hash)' UNION ALL
+    SELECT 'query_plan: the most recent execution plan (XML) for this query_hash' UNION ALL
+    SELECT 'top_waits: top 3 Query Store wait categories with total wait time in ms (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
+    SELECT 'query_hash: the query_hash that groups all parameterized variants of the same query' UNION ALL
+    SELECT 'query_count: how many distinct query_ids share this hash (parameterized variants)' UNION ALL
+    SELECT 'plan_count: how many distinct plans exist across all variants. >1 may indicate plan instability.' UNION ALL
+    SELECT 'query_id_list, plan_id_list: comma-separated IDs for drilling into Query Store views' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'impact_score: 0.00 to 1.00. The average PERCENT_RANK across all active resource dimensions.' UNION ALL
+    SELECT '    0.90 means this query outranks 90% of all queries in the database on the metrics where it registers.' UNION ALL
+    SELECT '    Only queries scoring >= 0.50 are shown. A dimension is "active" when the query accounts for >= 0.1% of the total.' UNION ALL
+    SELECT 'high_signals: which dimensions scored above the 80th percentile (e.g. "cpu, duration, physical reads")' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'total_executions: how many times this query_hash executed in the time window' UNION ALL
+    SELECT 'cpu_share, duration_share, physical_reads_share, writes_share, memory_share, executions_share:' UNION ALL
+    SELECT '    what percentage of the server''s total for that metric this single query_hash consumed.' UNION ALL
+    SELECT '    This is the 80/20 answer: "this one query is X% of all CPU on the server."' UNION ALL
+    SELECT 'total_cpu_ms, total_duration_ms, total_physical_reads_mb, total_writes_mb, total_memory_mb,' UNION ALL
+    SELECT '    total_tempdb_mb, total_rows, max_dop: absolute window totals, so a big share on a quiet server' UNION ALL
+    SELECT '    is not mistaken for a big number. Shares answer "how dominant"; these answer "how much".' UNION ALL
+    SELECT 'resource_metrics: clickable XML rollup of total/avg/min/max for cpu, duration, physical reads, writes, memory,' UNION ALL
+    SELECT '    tempdb, executions, rows, and max DOP. Click the column in SSMS to see the full breakdown.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'diagnostics: rule-based signals layered on top of the score:' UNION ALL
+    SELECT '    wait time (dur/cpu=Nx) - duration far exceeds CPU time, meaning the query spends most of its time waiting' UNION ALL
+    SELECT '        (blocking, resource contention, I/O). The multiplier shows how much worse duration is vs CPU.' UNION ALL
+    SELECT '    param sensitive (1 plan, cpu Nx) - single plan but wildly varying CPU times across executions.' UNION ALL
+    SELECT '        Classic parameter sniffing: one plan shape that works for some parameter values but not others.' UNION ALL
+    SELECT '    plan instability (N plans) - multiple plans with fewer than 5 executions per plan, excluding RECOMPILE hints.' UNION ALL
+    SELECT '        The optimizer keeps recompiling frequently, which usually means inconsistent performance.' UNION ALL
+    SELECT '    spills/spools (N MB/exec) - at least 1 MB/exec of writes on a SELECT-like query (no INSERT/UPDATE/DELETE/MERGE).' UNION ALL
+    SELECT '        This typically means tempdb spills from underestimated memory grants, or worktable spools.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'volatile_metrics: flags metrics with extreme variance: (max - min) / avg > 10x.' UNION ALL
+    SELECT '    Only flagged when the absolute max exceeds meaningful thresholds (1s duration, 100ms CPU, 1MB physical reads/writes/memory).' UNION ALL
+    SELECT '    High volatility means the query''s performance is unpredictable, even if the average looks acceptable.'  UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'WORKLOAD CONCENTRATION SUMMARY (separate result set, returned before the query details):' UNION ALL
+    SELECT 'total_query_hashes: how many distinct query_hashes had executions in the time window' UNION ALL
+    SELECT 'surfaced_query_hashes: how many made it into the detail result set after top-N and scoring filters' UNION ALL
+    SELECT 'top_n_cpu_pct, top_n_duration_pct, top_n_reads_pct, top_n_writes_pct, top_n_memory_pct, top_n_executions_pct:' UNION ALL
+    SELECT '    what percentage of the server''s total for each metric the surfaced queries account for.' UNION ALL
+    SELECT '    If top_n_cpu_pct = 88.2, the surfaced queries are 88.2% of all CPU in the time window.' UNION ALL
+    SELECT 'workload_profile: Concentrated (>= 50%), Moderate (25-49%), or Flat (< 25%).' UNION ALL
+    SELECT '    Based on the highest concentration across all six metrics.' UNION ALL
+    SELECT '    Concentrated: a few queries dominate. Tuning them individually will have the most impact.' UNION ALL
+    SELECT '    Moderate: some outliers, but a long tail of smaller queries also matters.' UNION ALL
+    SELECT '    Flat: no dominant queries. Individual query tuning has limited value.' UNION ALL
+    SELECT 'recommendation: actionable guidance based on the workload profile.' UNION ALL
+    SELECT '    For flat workloads: consider forced parameterization, look for missing schema prefixes,' UNION ALL
+    SELECT '    temp table patterns causing recompilation, or RECOMPILE hints generating unique plans.';
+
+    /*
+    Parameter Sensitive column guide
+    */
+    SELECT
+        parameter_sensitive_columns =
+           'when using @find_parameter_sensitive = 1, results are one row per plan shape (query_hash + query_plan_hash) with these columns:' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'a plan shape groups every plan_id that compiled to the same query_plan_hash for the same query_hash,' UNION ALL
+    SELECT '    so recompiles of the same plan are analyzed together. Wild metric swings within one shape mean' UNION ALL
+    SELECT '    the same plan is fast for some parameter values and slow for others: classic parameter sensitivity.' UNION ALL
+    SELECT '    Only regular executions feed the statistics; aborted and exception executions are counted separately.' UNION ALL
+    SELECT '    This mode honors @top, @sort_order, @execution_count, @duration_ms, and the hash-based' UNION ALL
+    SELECT '    include/ignore lists (@include_query_hashes, @ignore_query_hashes, @include_plan_hashes,' UNION ALL
+    SELECT '    @ignore_plan_hashes), which filter shapes before the top-N cut. The other filter parameters' UNION ALL
+    SELECT '    (@procedure_name, @query_text_search, the id-based lists, etc.) do not apply here.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'database_name: the database being analyzed' UNION ALL
+    SELECT 'start_date, end_date: the time window analyzed' UNION ALL
+    SELECT 'object_name: the stored procedure, function, or trigger this query belongs to, or "Adhoc" for ad hoc SQL' UNION ALL
+    SELECT 'query_sql_text: representative query text (the most-executed query_id in this shape)' UNION ALL
+    SELECT 'query_plan: the most recently executed plan (XML) for this shape' UNION ALL
+    SELECT 'top_waits: top 3 Query Store wait categories for this shape (SQL 2017+ with wait stats enabled, omitted otherwise)' UNION ALL
+    SELECT 'query_hash, query_plan_hash: the grouping keys' UNION ALL
+    SELECT 'query_count, plan_count: distinct query_ids and plan_ids that make up this shape' UNION ALL
+    SELECT 'shapes_for_query_hash: how many distinct plan shapes this query_hash has overall.' UNION ALL
+    SELECT '    1 shape with high volatility = one plan that cannot serve every parameter value.' UNION ALL
+    SELECT '    Multiple shapes = the optimizer also flips plans; check the other shapes'' averages in signals.' UNION ALL
+    SELECT 'query_id_list, plan_id_list: comma-separated IDs for drilling into Query Store views' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'ranked_on, volatility_score: results are ranked by the coefficient of variation (stdev / average) of the' UNION ALL
+    SELECT '    @sort_order metric (cpu, duration, physical reads, writes, memory, rows, tempdb; anything else = cpu),' UNION ALL
+    SELECT '    multiplied by the log of the total work the shape did in the window for that metric. Volatility alone' UNION ALL
+    SELECT '    is scale-blind (a 3ms query that sometimes hits 60ms would outrank a 2 second query that sometimes' UNION ALL
+    SELECT '    hits 40 seconds), so a shape has to be both volatile and expensive to rank highly.' UNION ALL
+    SELECT '    volatility_score is the raw coefficient of variation: the stdev is properly combined across runtime' UNION ALL
+    SELECT '    stat intervals, weighted by executions, so one weird interval does not dominate.' UNION ALL
+    SELECT '    0 = perfectly stable, 1 = the stdev equals the average, bigger = wilder.' UNION ALL
+    SELECT 'signals: rule-based reads on the swings. Nx means max is N times min for that metric' UNION ALL
+    SELECT '    (tiny mins are floored at 0.001 ms / 1 row first, so extreme ratios are lower bounds; displayed' UNION ALL
+    SELECT '    ratios cap at 9999+, and "rows flat" means the shape never returned a row):' UNION ALL
+    SELECT '    parameter sensitive (cpu Nx, rows Nx) - big cpu swings while rows barely move. The plan does wildly' UNION ALL
+    SELECT '        different amounts of work for similar-sized results: the strongest sniffing signal.' UNION ALL
+    SELECT '    row driven (cpu Nx, rows Nx) - cpu swings track row count swings. Work scales with honest data volume,' UNION ALL
+    SELECT '        so this is probably not a parameter sensitivity problem.' UNION ALL
+    SELECT '    mixed swings (cpu Nx, rows Nx) - cpu moves more than the row count swings alone explain, but not' UNION ALL
+    SELECT '        decisively; look for parameter sensitivity layered on top of honest data-volume variance.' UNION ALL
+    SELECT '    intermittent waits (duration Nx, cpu Nx) - duration swings without cpu swings: blocking, grants, or I/O,' UNION ALL
+    SELECT '        not parameter sensitivity. Check top_waits.' UNION ALL
+    SELECT '    memory grant swings (Nx) / tempdb swings (Nx) - grant or spill behavior varies between executions.' UNION ALL
+    SELECT '    timed out or cancelled N times / errored N times - aborted (client timeout/cancel) and exception executions.' UNION ALL
+    SELECT '        Timeouts on a volatile shape are often the bad-parameter executions themselves.' UNION ALL
+    SELECT '    psp variants involved (2022+) - Parameter Sensitive Plan optimization already dispatched variants here.' UNION ALL
+    SELECT '    other plan shapes exist (N, avg cpu X to Y ms) - the same query_hash compiled to other shapes whose' UNION ALL
+    SELECT '        averages diverge: the optimizer is flipping between good and bad plans.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'total_executions, aborted_executions, exception_executions: execution counts for this shape in the window' UNION ALL
+    SELECT 'min/avg/max cpu, duration (ms) and rows, each with a volatility (coefficient of variation) column' UNION ALL
+    SELECT 'last_execution_time: the most recent regular execution of this shape in the time window' UNION ALL
+    SELECT 'variance_metrics: clickable XML rollup with min/avg/max/volatility for memory, physical reads, writes,' UNION ALL
+    SELECT '    and tempdb (2017+), plus max DOP. Click the column in SSMS to see the full breakdown.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'what this mode cannot tell you: Query Store never records which parameter values produced the min or max,' UNION ALL
+    SELECT '    so this convicts the query, not the values. Compare compiled parameter values across the plan_ids in' UNION ALL
+    SELECT '    plan_id_list, or use sp_HumanEvents to catch live executions with runtime parameter values.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'SHAPE VOLATILITY SUMMARY (separate result set, returned before the query details):' UNION ALL
+    SELECT 'total_shapes: how many plan shapes had regular executions in the time window' UNION ALL
+    SELECT 'shapes_past_floors: how many cleared the noise floors (executions and minimum cpu/duration)' UNION ALL
+    SELECT 'surfaced_shapes: how many made it into the detail result set after hash filters and top-N ranking' UNION ALL
+    SELECT 'multi_shape_query_hashes: how many query_hashes compiled to more than one plan shape in the window' UNION ALL
+    SELECT 'wait_stats: whether the per-shape top_waits column is available, and why not when it is not' UNION ALL
+    SELECT 'ranked_on: which metric''s volatility ranked the results, from @sort_order (work-weighted)';
+
+    /*
+    Plan count by hashes guide
+    */
+    SELECT
+        plan_count_by_hashes_columns =
+           'when using @sort_order = ''plan count by hashes'', results are one row per query hash:' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'the top @top query hashes by how many plan hashes (plan shapes) they have in the time window.' UNION ALL
+    SELECT '    each row shows one representative plan: the plan with the most executions in the window for that' UNION ALL
+    SELECT '    query hash, then the most recently run one. The runtime columns, query text, and query_plan are for' UNION ALL
+    SELECT '    that plan.' UNION ALL
+    SELECT REPLICATE('-', 100) UNION ALL
+    SELECT 'query_hash_from_hash_counting: the query hash' UNION ALL
+    SELECT 'plan_hash_count_for_query_hash: distinct plan hashes (plan shapes). The results are ranked on this.' UNION ALL
+    SELECT 'the columns below count over every plan of the query hash that ran in the window, to show why it has' UNION ALL
+    SELECT '    so many plans:' UNION ALL
+    SELECT 'plan_count_reasons: the counts below in words, one sentence for each rule that applies, joined by | .' UNION ALL
+    SELECT '    NULL when no rule applies. The rules:' UNION ALL
+    SELECT '    more than one query text, and at least half as many texts as query_ids, not counting Parameter' UNION ALL
+    SELECT '        Sensitive Plan variants: the texts differ only in literal values' UNION ALL
+    SELECT '    more than one batch, and at least half as many batches as query_ids: the statement uses a temp' UNION ALL
+    SELECT '        table or table variable and runs in batches whose text changes' UNION ALL
+    SELECT '    more than one context setting: it compiled under different SET options, with the ones that differ' UNION ALL
+    SELECT '    more than one module: the same statement is in several modules' UNION ALL
+    SELECT '    more plan hashes than query_ids: queries compiled more than one plan shape each' UNION ALL
+    SELECT '    any Parameter Sensitive Plan variants (2022+)' UNION ALL
+    SELECT '    more than one compatibility level' UNION ALL
+    SELECT 'plan_id_count_for_query_hash: distinct plans. Many plans but few shapes means the same plan compiled again.' UNION ALL
+    SELECT 'query_id_count_for_query_hash: distinct query_ids. Query Store makes a new query_id for each different' UNION ALL
+    SELECT '    combination of query text, context settings, parent object, and, for some queries, batch.' UNION ALL
+    SELECT 'query_text_id_count_for_query_hash: distinct query texts' UNION ALL
+    SELECT 'batch_sql_handle_count_for_query_hash: distinct batches. Query Store fills batch_sql_handle only for' UNION ALL
+    SELECT '    queries that use a temp table or table variable, and gives the same statement in each batch its own query_id.' UNION ALL
+    SELECT 'object_id_count_for_query_hash: distinct modules (ad hoc statements are not counted)' UNION ALL
+    SELECT 'compatibility_level_count_for_query_hash: distinct compatibility levels the plans compiled under' UNION ALL
+    SELECT 'context_settings_count_for_query_hash: distinct context settings (SET options, language, date format, and so on)' UNION ALL
+    SELECT 'context_settings_that_differ_for_query_hash: the settings that differ across those context settings' UNION ALL
+    SELECT 'variant_query_count_for_query_hash (2022+): query_ids that are Parameter Sensitive Plan variants';
 
     /*
     Limitations
@@ -502,6 +849,20 @@ END; /*End @help section*/
 
 
 /*
+The values below are checked against fixed lists of lowercase words.
+When the database that holds this procedure has a case sensitive
+collation, 'Duration' or 'Improved' would miss those lists and fall
+back to a different value, so lowercase them once before any check.
+*/
+SELECT
+    @sort_order = LOWER(@sort_order),
+    @regression_comparator = LOWER(@regression_comparator),
+    @regression_direction = LOWER(@regression_direction),
+    @execution_type_desc = LOWER(@execution_type_desc),
+    @wait_filter = LOWER(@wait_filter);
+
+
+/*
 Normalize Sort Order.
 Allow avg/average prefix for backwards compatibility,
 e.g. 'avg cpu' or 'average cpu' maps to 'cpu'.
@@ -531,6 +892,7 @@ IF @sort_order NOT IN
        'writes',
        'duration',
        'memory',
+       'log',
        'tempdb',
        'executions',
        'recent',
@@ -558,6 +920,7 @@ IF @sort_order NOT IN
        'total writes',
        'total duration',
        'total memory',
+       'total log',
        'total tempdb',
        'total rows'
    )
@@ -742,6 +1105,149 @@ If you can imagine a useful way to do that, then make a feature request. Otherwi
 END;
 
 /*
+@find_high_impact can't be used with @get_all_databases
+because the results would be diluted across databases
+*/
+IF
+(
+    @find_high_impact = 1
+AND @get_all_databases = 1
+)
+BEGIN
+    RAISERROR('@find_high_impact cannot be used with @get_all_databases. Run @find_high_impact against each database individually.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+@log_to_table can't be used with @find_high_impact
+because @find_high_impact takes a completely separate code path
+*/
+IF
+(
+    @log_to_table = 1
+AND @find_high_impact = 1
+)
+BEGIN
+    RAISERROR('@log_to_table cannot be used with @find_high_impact. Run them separately.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+@find_parameter_sensitive is a takeover mode like @find_high_impact,
+so the two of them can't be combined, and it can't be combined with
+the things @find_high_impact can't be combined with either.
+The hash-based include and ignore lists are honored in this mode
+(shapes are keyed by query_hash + query_plan_hash); the id-based
+lists and text filters are not
+*/
+IF
+(
+    @find_parameter_sensitive = 1
+AND @find_high_impact = 1
+)
+BEGIN
+    RAISERROR('@find_parameter_sensitive cannot be used with @find_high_impact. Pick one mode per run.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF
+(
+    @find_parameter_sensitive = 1
+AND @get_all_databases = 1
+)
+BEGIN
+    RAISERROR('@find_parameter_sensitive cannot be used with @get_all_databases. Run @find_parameter_sensitive against each database individually.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF
+(
+    @log_to_table = 1
+AND @find_parameter_sensitive = 1
+)
+BEGIN
+    RAISERROR('@log_to_table cannot be used with @find_parameter_sensitive. Run them separately.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+@plan_parsing adds one result set to the normal path, so it can't be
+combined with the takeover modes (which skip that path), with
+regression mode (two time windows, no plan findings for either),
+or with logging (the findings are not logged to a table).
+The check uses ISNULL because the parameter normalization runs later
+*/
+IF
+(
+    ISNULL(@plan_parsing, 0) = 1
+AND @find_high_impact = 1
+)
+BEGIN
+    RAISERROR('@plan_parsing cannot be used with @find_high_impact. Run them separately.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF
+(
+    ISNULL(@plan_parsing, 0) = 1
+AND @find_parameter_sensitive = 1
+)
+BEGIN
+    RAISERROR('@plan_parsing cannot be used with @find_parameter_sensitive. Run them separately.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF
+(
+    ISNULL(@plan_parsing, 0) = 1
+AND ISNULL(@regression_mode, 0) = 1
+)
+BEGIN
+    RAISERROR('@plan_parsing cannot be used with the @regression_ parameters. Run them separately.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+IF
+(
+    ISNULL(@plan_parsing, 0) = 1
+AND @log_to_table = 1
+)
+BEGIN
+    RAISERROR('@plan_parsing cannot be used with @log_to_table. Run them separately.', 11, 1) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
+@primary_window only applies to the @find_high_impact path, and must
+match one of the three bucket labels by case-insensitive prefix: b/o/w
+*/
+IF @primary_window IS NOT NULL
+BEGIN
+    IF @find_high_impact = 0
+    BEGIN
+        RAISERROR('@primary_window only applies when @find_high_impact = 1.', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    IF  LOWER(@primary_window) NOT LIKE N'b%'
+    AND LOWER(@primary_window) NOT LIKE N'o%'
+    AND LOWER(@primary_window) NOT LIKE N'w%'
+    BEGIN
+        RAISERROR('@primary_window must start with b (business), o (off-hours), or w (weekend).', 11, 1) WITH NOWAIT;
+        RETURN;
+    END;
+END;
+
+/*
+A negative @top would fail later as a TOP with a negative row count
+*/
+IF @top < 0
+BEGIN
+    RAISERROR('@top must be 0 or greater. You supplied %I64d.', 11, 1, @top) WITH NOWAIT;
+    RETURN;
+END;
+
+/*
 These are the tables that we'll use to grab data from query store
 It will be fun
 You'll love it
@@ -849,6 +1355,16 @@ CREATE TABLE
 );
 
 /*
+For filtering by @duration_ms.
+A plan is in here when any one of its intervals meets @duration_ms.
+*/
+CREATE TABLE
+    #plan_ids_having_enough_duration
+(
+    plan_id bigint PRIMARY KEY CLUSTERED
+);
+
+/*
 The following two tables are for adding extra columns
 on to our output. We need these for sorting by anything
 that isn't in #query_store_runtime_stats.
@@ -867,7 +1383,9 @@ is done after the point where we would truncate.
 */
 
 /*
-Holds plan_id with the count of the number of query hashes they have.
+Holds one row per query hash, with one representative plan_id,
+the count of plan hashes the query hash has, and counts that
+show why it has so many plans.
 Only used when we're sorting by how many plan hashes each
 query hash has.
 */
@@ -878,6 +1396,16 @@ CREATE TABLE
     plan_id bigint NOT NULL,
     query_hash binary(8) NOT NULL,
     plan_hash_count_for_query_hash integer NOT NULL,
+    plan_count_reasons nvarchar(2000) NULL,
+    plan_id_count_for_query_hash bigint NULL,
+    query_id_count_for_query_hash bigint NULL,
+    query_text_id_count_for_query_hash bigint NULL,
+    batch_sql_handle_count_for_query_hash bigint NULL,
+    object_id_count_for_query_hash bigint NULL,
+    compatibility_level_count_for_query_hash bigint NULL,
+    context_settings_count_for_query_hash bigint NULL,
+    context_settings_that_differ_for_query_hash nvarchar(256) NULL,
+    variant_query_count_for_query_hash bigint NULL,
     PRIMARY KEY CLUSTERED (database_id, plan_id, query_hash)
 );
 
@@ -1180,11 +1708,25 @@ CREATE TABLE
     last_compile_start_time datetimeoffset(7) NULL,
     last_execution_time datetimeoffset(7) NULL,
     avg_compile_duration_ms float NULL,
-    last_compile_duration_ms bigint NULL,
+    last_compile_duration_ms float NULL,
     plan_forcing_type_desc nvarchar(60) NULL,
     has_compile_replay_script bit NULL,
     is_optimized_plan_forcing_disabled bit NULL,
-    plan_type_desc nvarchar(120) NULL
+    plan_type_desc nvarchar(120) NULL,
+    /* Later steps join on these keys once per plan or query, so they need an index */
+    PRIMARY KEY CLUSTERED (database_id, plan_id)
+);
+
+/*
+Every plan for the queries in #query_store_plan,
+to build all_plan_ids in one pass
+*/
+CREATE TABLE
+    #all_plan_ids
+(
+    query_id bigint NOT NULL,
+    plan_id bigint NOT NULL,
+    PRIMARY KEY CLUSTERED (query_id, plan_id)
 );
 
 /*
@@ -1239,29 +1781,30 @@ CREATE TABLE
     avg_compile_duration_ms float NULL,
     total_compile_duration_ms AS
         (count_compiles * avg_compile_duration_ms),
-    last_compile_duration_ms bigint NULL,
+    last_compile_duration_ms float NULL,
     avg_bind_duration_ms float NULL,
     total_bind_duration_ms AS
         (count_compiles * avg_bind_duration_ms),
-    last_bind_duration_ms bigint NULL,
+    last_bind_duration_ms float NULL,
     avg_bind_cpu_time_ms float NULL,
     total_bind_cpu_time_ms AS
         (count_compiles * avg_bind_cpu_time_ms),
-    last_bind_cpu_time_ms bigint NULL,
+    last_bind_cpu_time_ms float NULL,
     avg_optimize_duration_ms float NULL,
     total_optimize_duration_ms AS
         (count_compiles * avg_optimize_duration_ms),
-    last_optimize_duration_ms bigint NULL,
+    last_optimize_duration_ms float NULL,
     avg_optimize_cpu_time_ms float NULL,
     total_optimize_cpu_time_ms AS
         (count_compiles * avg_optimize_cpu_time_ms),
-    last_optimize_cpu_time_ms bigint NULL,
+    last_optimize_cpu_time_ms float NULL,
     avg_compile_memory_mb float NULL,
     total_compile_memory_mb AS
         (count_compiles * avg_compile_memory_mb),
-    last_compile_memory_mb bigint NULL,
-    max_compile_memory_mb bigint NULL,
-    is_clouddb_internal_query bit NULL
+    last_compile_memory_mb float NULL,
+    max_compile_memory_mb float NULL,
+    is_clouddb_internal_query bit NULL,
+    PRIMARY KEY CLUSTERED (database_id, query_id)
 );
 
 /*
@@ -1276,18 +1819,18 @@ CREATE TABLE
     statement_sql_handle varbinary(64) NULL,
     is_part_of_encrypted_module bit NOT NULL,
     has_restricted_text bit NOT NULL,
-    total_grant_mb bigint NULL,
-    last_grant_mb bigint NULL,
-    min_grant_mb bigint NULL,
-    max_grant_mb bigint NULL,
-    total_used_grant_mb bigint NULL,
-    last_used_grant_mb bigint NULL,
-    min_used_grant_mb bigint NULL,
-    max_used_grant_mb bigint NULL,
-    total_ideal_grant_mb bigint NULL,
-    last_ideal_grant_mb bigint NULL,
-    min_ideal_grant_mb bigint NULL,
-    max_ideal_grant_mb bigint NULL,
+    total_grant_mb float NULL,
+    last_grant_mb float NULL,
+    min_grant_mb float NULL,
+    max_grant_mb float NULL,
+    total_used_grant_mb float NULL,
+    last_used_grant_mb float NULL,
+    min_used_grant_mb float NULL,
+    max_used_grant_mb float NULL,
+    total_ideal_grant_mb float NULL,
+    last_ideal_grant_mb float NULL,
+    min_ideal_grant_mb float NULL,
+    max_ideal_grant_mb float NULL,
     total_reserved_threads bigint NULL,
     last_reserved_threads bigint NULL,
     min_reserved_threads bigint NULL,
@@ -1295,7 +1838,8 @@ CREATE TABLE
     total_used_threads bigint NULL,
     last_used_threads bigint NULL,
     min_used_threads bigint NULL,
-    max_used_threads bigint NULL
+    max_used_threads bigint NULL,
+    PRIMARY KEY CLUSTERED (database_id, query_text_id)
 );
 
 /*
@@ -1305,18 +1849,18 @@ CREATE TABLE
     #dm_exec_query_stats
 (
     statement_sql_handle varbinary(64) NOT NULL,
-    total_grant_mb bigint NULL,
-    last_grant_mb bigint NULL,
-    min_grant_mb bigint NULL,
-    max_grant_mb bigint NULL,
-    total_used_grant_mb bigint NULL,
-    last_used_grant_mb bigint NULL,
-    min_used_grant_mb bigint NULL,
-    max_used_grant_mb bigint NULL,
-    total_ideal_grant_mb bigint NULL,
-    last_ideal_grant_mb bigint NULL,
-    min_ideal_grant_mb bigint NULL,
-    max_ideal_grant_mb bigint NULL,
+    total_grant_mb float NULL,
+    last_grant_mb float NULL,
+    min_grant_mb float NULL,
+    max_grant_mb float NULL,
+    total_used_grant_mb float NULL,
+    last_used_grant_mb float NULL,
+    min_used_grant_mb float NULL,
+    max_used_grant_mb float NULL,
+    total_ideal_grant_mb float NULL,
+    last_ideal_grant_mb float NULL,
+    min_ideal_grant_mb float NULL,
+    max_ideal_grant_mb float NULL,
     total_reserved_threads bigint NULL,
     last_reserved_threads bigint NULL,
     min_reserved_threads bigint NULL,
@@ -1344,7 +1888,7 @@ CREATE TABLE
     executions_per_second AS
         ISNULL
         (
-            count_executions /
+            count_executions * 1. /
                 NULLIF
                 (
                     DATEDIFF
@@ -1358,48 +1902,48 @@ CREATE TABLE
             0
         ),
     avg_duration_ms float NULL,
-    last_duration_ms bigint NOT NULL,
-    min_duration_ms bigint NOT NULL,
-    max_duration_ms bigint NOT NULL,
+    last_duration_ms float NOT NULL,
+    min_duration_ms float NOT NULL,
+    max_duration_ms float NOT NULL,
     total_duration_ms AS
         (avg_duration_ms * count_executions),
     avg_cpu_time_ms float NULL,
-    last_cpu_time_ms bigint NOT NULL,
-    min_cpu_time_ms bigint NOT NULL,
-    max_cpu_time_ms bigint NOT NULL,
+    last_cpu_time_ms float NOT NULL,
+    min_cpu_time_ms float NOT NULL,
+    max_cpu_time_ms float NOT NULL,
     total_cpu_time_ms AS
         (avg_cpu_time_ms * count_executions),
     avg_logical_io_reads_mb float NULL,
-    last_logical_io_reads_mb bigint NOT NULL,
-    min_logical_io_reads_mb bigint NOT NULL,
-    max_logical_io_reads_mb bigint NOT NULL,
+    last_logical_io_reads_mb float NOT NULL,
+    min_logical_io_reads_mb float NOT NULL,
+    max_logical_io_reads_mb float NOT NULL,
     total_logical_io_reads_mb AS
         (avg_logical_io_reads_mb * count_executions),
     avg_logical_io_writes_mb float NULL,
-    last_logical_io_writes_mb bigint NOT NULL,
-    min_logical_io_writes_mb bigint NOT NULL,
-    max_logical_io_writes_mb bigint NOT NULL,
+    last_logical_io_writes_mb float NOT NULL,
+    min_logical_io_writes_mb float NOT NULL,
+    max_logical_io_writes_mb float NOT NULL,
     total_logical_io_writes_mb AS
         (avg_logical_io_writes_mb * count_executions),
     avg_physical_io_reads_mb float NULL,
-    last_physical_io_reads_mb bigint NOT NULL,
-    min_physical_io_reads_mb bigint NOT NULL,
-    max_physical_io_reads_mb bigint NOT NULL,
+    last_physical_io_reads_mb float NOT NULL,
+    min_physical_io_reads_mb float NOT NULL,
+    max_physical_io_reads_mb float NOT NULL,
     total_physical_io_reads_mb AS
         (avg_physical_io_reads_mb * count_executions),
     avg_clr_time_ms float NULL,
-    last_clr_time_ms bigint NOT NULL,
-    min_clr_time_ms bigint NOT NULL,
-    max_clr_time_ms bigint NOT NULL,
+    last_clr_time_ms float NOT NULL,
+    min_clr_time_ms float NOT NULL,
+    max_clr_time_ms float NOT NULL,
     total_clr_time_ms AS
         (avg_clr_time_ms * count_executions),
     last_dop bigint NOT NULL,
     min_dop bigint NOT NULL,
     max_dop bigint NOT NULL,
     avg_query_max_used_memory_mb float NULL,
-    last_query_max_used_memory_mb bigint NOT NULL,
-    min_query_max_used_memory_mb bigint NOT NULL,
-    max_query_max_used_memory_mb bigint NOT NULL,
+    last_query_max_used_memory_mb float NOT NULL,
+    min_query_max_used_memory_mb float NOT NULL,
+    max_query_max_used_memory_mb float NOT NULL,
     total_query_max_used_memory_mb AS
         (avg_query_max_used_memory_mb * count_executions),
     avg_rowcount float NULL,
@@ -1408,22 +1952,22 @@ CREATE TABLE
     max_rowcount bigint NOT NULL,
     total_rowcount AS
         (avg_rowcount * count_executions),
-    avg_num_physical_io_reads_mb float NULL,
-    last_num_physical_io_reads_mb bigint NULL,
-    min_num_physical_io_reads_mb bigint NULL,
-    max_num_physical_io_reads_mb bigint NULL,
-    total_num_physical_io_reads_mb AS
-        (avg_num_physical_io_reads_mb * count_executions),
+    avg_num_physical_io_reads float NULL,
+    last_num_physical_io_reads bigint NULL,
+    min_num_physical_io_reads bigint NULL,
+    max_num_physical_io_reads bigint NULL,
+    total_num_physical_io_reads AS
+        (avg_num_physical_io_reads * count_executions),
     avg_log_bytes_used_mb float NULL,
-    last_log_bytes_used_mb bigint NULL,
-    min_log_bytes_used_mb bigint NULL,
-    max_log_bytes_used_mb bigint NULL,
+    last_log_bytes_used_mb float NULL,
+    min_log_bytes_used_mb float NULL,
+    max_log_bytes_used_mb float NULL,
     total_log_bytes_used_mb AS
         (avg_log_bytes_used_mb * count_executions),
     avg_tempdb_space_used_mb float NULL,
-    last_tempdb_space_used_mb bigint NULL,
-    min_tempdb_space_used_mb bigint NULL,
-    max_tempdb_space_used_mb bigint NULL,
+    last_tempdb_space_used_mb float NULL,
+    min_tempdb_space_used_mb float NULL,
+    max_tempdb_space_used_mb float NULL,
     total_tempdb_space_used_mb AS
         (avg_tempdb_space_used_mb * count_executions),
     from_regression_baseline varchar(3) NULL,
@@ -1443,7 +1987,27 @@ CREATE TABLE
     avg_query_wait_time_ms float NULL,
     last_query_wait_time_ms bigint NOT NULL,
     min_query_wait_time_ms bigint NOT NULL,
-    max_query_wait_time_ms bigint NOT NULL
+    max_query_wait_time_ms bigint NOT NULL,
+    from_regression_baseline varchar(3) NULL,
+    /*
+    The last interval with this wait for this plan,
+    so wait stats in total can take the latest last
+    */
+    last_runtime_stats_interval_id bigint NULL
+);
+
+/*
+Tuning Recommendations, When Available (2017+)
+*/
+CREATE TABLE
+    #tuning_recommendations
+(
+    database_id integer NOT NULL,
+    score integer NULL,
+    last_refresh datetime2 NULL,
+    /* These are from JSON, so the true schema cannot be known */
+    regressed_plan_id bigint NULL,
+    recommended_plan_id bigint NULL
 );
 
 /*
@@ -1496,6 +2060,385 @@ CREATE TABLE
     last_query_hint_failure_reason_desc nvarchar(256) NULL,
     query_hint_failure_count bigint NOT NULL,
     source_desc nvarchar(256) NULL
+);
+
+/*
+Plan parsing (@plan_parsing = 1): each plan is converted to xml once
+(plan_state: 0 = converted, 1 = no plan text, 2 = would not convert),
+then shredded once into the tables below. The rules read these tables.
+Operator rows are keyed on the statement and on the QueryPlan inside it (qp_id):
+a cursor has one QueryPlan per phase and each numbers its NodeIds from 0.
+*/
+CREATE TABLE
+    #plan_parsing_xml
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    plan_xml xml NULL,
+    plan_state tinyint NOT NULL
+);
+
+/*
+One row per plan with the Query Store numbers and hint flags the rules need
+*/
+CREATE TABLE
+    #plan_facts
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    query_id bigint NOT NULL,
+    plan_state tinyint NOT NULL,
+    compatibility_level smallint NULL,
+    avg_compile_duration_ms float NULL,
+    count_executions bigint NULL,
+    avg_cpu_ms float NULL,
+    avg_duration_ms float NULL,
+    max_dop bigint NULL,
+    executions_per_day float NULL,
+    qs_hint_maxdop_2 bit NOT NULL,
+    not_in_text bit NOT NULL,
+    PRIMARY KEY CLUSTERED (database_id, plan_id)
+);
+
+/*
+One row per QueryPlan: the plan of a StmtSimple, one per phase of a StmtCursor,
+and the plan of the IF condition of a StmtCond. qp_xml is that QueryPlan on its own,
+so every later pass reads one QueryPlan at a time
+*/
+CREATE TABLE
+    #plan_statements
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    stmt_type nvarchar(60) NULL,
+    plan_guide_name nvarchar(400) NULL,
+    operation_type nvarchar(60) NULL,
+    non_parallel_reason nvarchar(200) NULL,
+    qp_xml xml NOT NULL,
+    PRIMARY KEY CLUSTERED (database_id, plan_id, stmt_id, qp_id)
+);
+
+/*
+One row per operator (RelOp) and object it touches
+*/
+CREATE TABLE
+    #plan_operators
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    physical_op nvarchar(60) NULL,
+    logical_op nvarchar(60) NULL,
+    est_rows float NULL,
+    table_cardinality float NULL,
+    exec_mode nvarchar(10) NULL,
+    is_lookup bit NULL,
+    many_to_many bit NULL,
+    top_one bit NULL,
+    startup_expr bit NULL,
+    is_scan bit NOT NULL DEFAULT 0,
+    pred_text nvarchar(4000) NULL,
+    pred_intrinsic bit NULL,
+    pred_convert bit NULL,
+    pred_if bit NULL,
+    pred_like_lead bit NULL,
+    pred_base_col bit NULL,
+    pred_expr_col bit NULL,
+    obj_database nvarchar(258) NULL,
+    obj_schema nvarchar(258) NULL,
+    obj_table nvarchar(258) NULL,
+    obj_index nvarchar(258) NULL,
+    obj_storage nvarchar(60) NULL
+);
+
+/*
+Every object under an operator (a wide DML operator lists one per index)
+*/
+CREATE TABLE
+    #plan_objects
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    obj_database nvarchar(258) NULL,
+    obj_schema nvarchar(258) NULL,
+    obj_table nvarchar(258) NULL,
+    obj_index nvarchar(258) NULL,
+    obj_storage nvarchar(60) NULL
+);
+
+/*
+Indexes that one INSERT, UPDATE, DELETE or MERGE maintains, for the wide DML rule.
+Created here, with the other plan tables, so the debug dump finds it on every exit
+*/
+CREATE TABLE
+    #plan_dml_indexes
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    obj_schema nvarchar(258) NULL,
+    obj_table nvarchar(258) NULL,
+    obj_index nvarchar(258) NULL
+);
+
+/*
+Predicate text and flags, for the operators the rules look at.
+pred_xml is a copy of the predicate on its own, so the flags read a small document
+*/
+CREATE TABLE
+    #plan_predicates
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    startup_expr bit NULL,
+    pred_text nvarchar(4000) NULL,
+    pred_intrinsic bit NULL,
+    pred_convert bit NULL,
+    pred_if bit NULL,
+    pred_like_lead bit NULL,
+    pred_base_col bit NULL,
+    pred_expr_col bit NULL,
+    pred_xml xml NULL
+);
+
+/*
+Lookups, many-to-many merge joins and Top (1) operators (special: lookup, m2m, top1).
+A lookup keeps small copies of the columns it fetches and of its predicate, so its columns are read from those
+*/
+CREATE TABLE
+    #plan_specials
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    special varchar(10) NOT NULL,
+    pred_text nvarchar(4000) NULL,
+    fetch_xml xml NULL,
+    pred_xml xml NULL,
+    obj_alias nvarchar(258) NULL
+);
+
+/*
+Column references, one row each: the seek columns of an eager index spool (seek),
+its output columns (output), the columns a lookup fetches (fetch), and the columns its own predicate reads (lkpred).
+Only references to a table are kept. is_equality is 1 for the Prefix part of a seek.
+*/
+CREATE TABLE
+    #plan_columns
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    col_role varchar(10) NOT NULL,
+    is_equality bit NOT NULL,
+    col_ord integer NOT NULL,
+    col_database nvarchar(258) NULL,
+    col_schema nvarchar(258) NULL,
+    col_table nvarchar(258) NULL,
+    col_name sysname NULL
+);
+
+/*
+Parent and child operators: one row per child, child_ordinal 1 is the first child
+*/
+CREATE TABLE
+    #plan_edges
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    parent_node_id integer NOT NULL,
+    child_node_id integer NOT NULL,
+    child_ordinal integer NULL
+);
+
+/*
+Rule 8, for a Filter whose predicate reads a computed value (an Expr): the parts of its predicate
+(the conditions of a top level AND, or the whole predicate), the Exprs each part reads, and where
+each Expr of the statement comes from (is_agg: an aggregate or a window function; has_base: a table column)
+*/
+CREATE TABLE
+    #plan_filter_parts
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    part_ord integer NOT NULL,
+    part_base_col bit NOT NULL,
+    part_agg bit NULL,
+    part_flag bit NULL,
+    part_xml xml NULL
+);
+
+CREATE TABLE
+    #plan_filter_part_exprs
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    part_ord integer NOT NULL,
+    expr_name sysname NOT NULL
+);
+
+CREATE TABLE
+    #plan_expr_defs
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    expr_name sysname NULL,
+    is_agg bit NOT NULL,
+    has_base bit NOT NULL,
+    def_xml xml NULL
+);
+
+CREATE TABLE
+    #plan_expr_refs
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    expr_name sysname NOT NULL,
+    ref_name sysname NOT NULL
+);
+
+/*
+The Exprs that come from an aggregate or a window function (agg), directly or through other Exprs,
+and the ones built from a table column (base)
+*/
+CREATE TABLE
+    #plan_expr_class
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    expr_name sysname NOT NULL,
+    expr_source varchar(4) NOT NULL
+);
+
+/*
+Columns an anti semi join compares for equality (eq) and
+columns that an operator tests with IS NULL (isnull), for the NOT IN rule
+*/
+CREATE TABLE
+    #plan_anti_cols
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    col_kind varchar(6) NOT NULL,
+    col_ref nvarchar(1000) NOT NULL
+);
+
+/*
+Where large scans, table variable scans and Top operators sit in the plan
+*/
+CREATE TABLE
+    #plan_relations
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NOT NULL,
+    parent_node_id integer NULL,
+    parent_op nvarchar(60) NULL,
+    gp_node_id integer NULL,
+    gp_op nvarchar(60) NULL,
+    child_1_id integer NULL,
+    child_1_op nvarchar(60) NULL,
+    gchild_1_id integer NULL
+);
+
+/*
+Plan warnings and scalar UDFs: warning_type is convert or udf
+*/
+CREATE TABLE
+    #plan_warnings
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    node_id integer NULL,
+    warning_type varchar(10) NOT NULL,
+    detail nvarchar(4000) NULL
+);
+
+/*
+One row per missing index request
+*/
+CREATE TABLE
+    #plan_missing_indexes
+(
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    stmt_id integer NOT NULL,
+    qp_id integer NOT NULL,
+    impact float NULL,
+    mi_database nvarchar(258) NULL,
+    mi_schema nvarchar(258) NULL,
+    mi_table nvarchar(258) NULL,
+    equality_cols nvarchar(max) NULL,
+    inequality_cols nvarchar(max) NULL,
+    include_cols nvarchar(max) NULL,
+    n_equality integer NULL,
+    n_inequality integer NULL,
+    n_include integer NULL
+);
+
+/*
+Database scoped MAXDOP, for the serial plan and Standard Edition batch mode rules
+*/
+CREATE TABLE
+    #plan_database_maxdop
+(
+    database_id integer NOT NULL,
+    maxdop integer NULL
+);
+
+/*
+Findings before they are folded to one row per plan and rule
+*/
+CREATE TABLE
+    #plan_findings
+(
+    finding_id integer IDENTITY NOT NULL,
+    database_id integer NOT NULL,
+    plan_id bigint NOT NULL,
+    query_id bigint NOT NULL,
+    rule_id integer NOT NULL,
+    rule_name varchar(60) NOT NULL,
+    stmt_id integer NULL,
+    qp_id integer NULL,
+    node_id integer NULL,
+    phase varchar(10) NULL,
+    object_name nvarchar(1000) NULL,
+    finding nvarchar(max) NULL
 );
 
 /*
@@ -1651,15 +2594,16 @@ VALUES
     (20, 'metadata', 'force_count', 'force_failure_count', 'qsp.force_failure_count', 0, NULL, NULL, 0, NULL),
     (30, 'metadata', 'force_reason', 'last_force_failure_reason_desc', 'qsp.last_force_failure_reason_desc', 0, NULL, NULL, 0, NULL),
     /* SQL 2022 specific columns */
-    (40, 'sql_2022', 'feedback', 'has_query_feedback', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_plan_feedback AS qspf WHERE qspf.plan_id = qsp.plan_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
-    (50, 'sql_2022', 'hints', 'has_query_store_hints', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_hints AS qsqh WHERE qsqh.query_id = qsp.query_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
+    (40, 'sql_2022', 'feedback', 'has_query_feedback', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_plan_feedback AS qspf WHERE qspf.plan_id = qsp.plan_id AND qspf.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
+    (50, 'sql_2022', 'hints', 'has_query_store_hints', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_hints AS qsqh WHERE qsqh.query_id = qsp.query_id AND qsqh.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
     (55, 'sql_2022', 'hints', 'set_query_store_hints', '''EXECUTE ''+ QUOTENAME(DB_NAME(qsp.database_id)) + ''.sys.sp_query_store_set_hints @query_id = '' + CONVERT(nvarchar(20), qsq.query_id) + '', @query_hints = N''''OPTION(older_hints_go_here, USE HINT(''''''''newer_hints_go_here''''''''))'''';''', 1, 'sql_2022_views', 1, 1, NULL),
-    (60, 'sql_2022', 'variants', 'has_plan_variants', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_variant AS qsqv WHERE qsqv.query_variant_query_id = qsp.query_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
+    (60, 'sql_2022', 'variants', 'has_plan_variants', 'CASE WHEN EXISTS (SELECT 1/0 FROM #query_store_query_variant AS qsqv WHERE qsqv.query_variant_query_id = qsp.query_id AND qsqv.database_id = qsp.database_id) THEN ''Yes'' ELSE ''No'' END', 1, 'sql_2022_views', 1, 0, NULL),
     (70, 'sql_2022', 'replay', 'has_compile_replay_script', 'qsp.has_compile_replay_script', 1, 'sql_2022_views', 1, 0, NULL),
     (80, 'sql_2022', 'opt_forcing', 'is_optimized_plan_forcing_disabled', 'qsp.is_optimized_plan_forcing_disabled', 1, 'sql_2022_views', 1, 0, NULL),
     (90, 'sql_2022', 'plan_type', 'plan_type_desc', 'qsp.plan_type_desc', 1, 'sql_2022_views', 1, 0, NULL),
     /* New version features */
     (95, 'new_features', 'forcing_type', 'plan_forcing_type_desc', 'qsp.plan_forcing_type_desc', 1, 'new', 1, 0, NULL),
+    (96, 'new_features', 'forcing_status', 'plan_force_recommendation_status', 'tr.plan_force_recommendation_status', 1, 'new', 1, 1, NULL),
     (97, 'new_features', 'top_waits', 'top_waits', 'w.top_waits', 1, 'new', 1, 0, NULL),
     /* Date/time columns (not conditional, always included) */
     (100, 'execution_time', 'first', 'first_execution_time', 'CASE WHEN @timezone IS NULL THEN SWITCHOFFSET(qsrs.first_execution_time, @utc_offset_string) WHEN @timezone IS NOT NULL THEN qsrs.first_execution_time AT TIME ZONE @timezone END', 0, NULL, NULL, 0, NULL),
@@ -1671,7 +2615,7 @@ VALUES
     (150, 'regression', 'hash', 'query_hash_from_regression_checking', 'regression.query_hash', 1, 'regression_mode', 1, 0, NULL),
     /* Execution columns */
     (200, 'executions', 'count', 'count_executions', 'qsrs.count_executions', 0, NULL, NULL, 0, 'N0'),
-    (210, 'executions', 'per_second', 'executions_per_second', 'qsrs.executions_per_second', 0, NULL, NULL, 0, 'N0'),
+    (210, 'executions', 'per_second', 'executions_per_second', 'qsrs.executions_per_second', 0, NULL, NULL, 0, 'N2'),
     /* Hash totals - conditionally added */
     (215, 'executions', 'count_hash', 'count_executions_by_query_hash', 'qht.total_executions', 1, 'include_query_hash_totals', 1, 0, 'N0'),
     /* Duration metrics (group together avg, total, last, min, max) */
@@ -1743,14 +2687,14 @@ VALUES
     /* Hash totals for row counts */
     (1115, 'rowcount', 'total_hash', 'total_rowcount_by_query_hash', 'qht.total_rowcount', 1, 'include_query_hash_totals', 1, 0, 'N0'),
     /* New metrics for newer versions */
-    /* Physical IO Reads (for newer versions) */
-    (1200, 'num_physical_io_reads', 'avg', 'avg_num_physical_io_reads_mb', 'qsrs.avg_num_physical_io_reads_mb', 1, 'new', 1, 0, 'N0'),
-    (1210, 'num_physical_io_reads', 'last', 'last_num_physical_io_reads_mb', 'qsrs.last_num_physical_io_reads_mb', 1, 'new', 1, 1, 'N0'),
-    (1220, 'num_physical_io_reads', 'min', 'min_num_physical_io_reads_mb', 'qsrs.min_num_physical_io_reads_mb', 1, 'new', 1, 1, 'N0'),
-    (1230, 'num_physical_io_reads', 'max', 'max_num_physical_io_reads_mb', 'qsrs.max_num_physical_io_reads_mb', 1, 'new', 1, 0, 'N0'),
-    (1240, 'num_physical_io_reads', 'total', 'total_num_physical_io_reads_mb', 'qsrs.total_num_physical_io_reads_mb', 1, 'new', 1, 0, 'N0'),
+    /* Physical IO Reads (for newer versions). These count read operations, not pages, so there is no MB conversion */
+    (1200, 'num_physical_io_reads', 'avg', 'avg_num_physical_io_reads', 'qsrs.avg_num_physical_io_reads', 1, 'new', 1, 0, 'N0'),
+    (1210, 'num_physical_io_reads', 'last', 'last_num_physical_io_reads', 'qsrs.last_num_physical_io_reads', 1, 'new', 1, 1, 'N0'),
+    (1220, 'num_physical_io_reads', 'min', 'min_num_physical_io_reads', 'qsrs.min_num_physical_io_reads', 1, 'new', 1, 1, 'N0'),
+    (1230, 'num_physical_io_reads', 'max', 'max_num_physical_io_reads', 'qsrs.max_num_physical_io_reads', 1, 'new', 1, 0, 'N0'),
+    (1240, 'num_physical_io_reads', 'total', 'total_num_physical_io_reads', 'qsrs.total_num_physical_io_reads', 1, 'new', 1, 0, 'N0'),
     /* Hash totals for new physical IO reads */
-    (1215, 'num_physical_io_reads', 'total_hash', 'total_num_physical_io_reads_mb_by_query_hash', 'qht.total_num_physical_io_reads', 1, 'new_with_hash_totals', 1, 0, 'N0'),
+    (1215, 'num_physical_io_reads', 'total_hash', 'total_num_physical_io_reads_by_query_hash', 'qht.total_num_physical_io_reads', 1, 'new_with_hash_totals', 1, 0, 'N0'),
     /* Finish adding the remaining columns (log bytes and tempdb usage) */
     /* Log bytes used */
     (1300, 'log_bytes', 'avg', 'avg_log_bytes_used_mb', 'qsrs.avg_log_bytes_used_mb', 1, 'new', 1, 0, 'N0'),
@@ -1780,7 +2724,18 @@ BEGIN
     VALUES
         /* 230, so just before avg_query_duration_ms. */
         (230, 'sort_order', 'query_hash', 'query_hash_from_hash_counting', 'hashes.query_hash', 0, NULL, NULL, 0, NULL),
-        (231, 'sort_order', 'plan_hash_count', 'plan_hash_count_for_query_hash', 'hashes.plan_hash_count_for_query_hash', 0, NULL, NULL, 0, 'N0');
+        (231, 'sort_order', 'plan_hash_count', 'plan_hash_count_for_query_hash', 'hashes.plan_hash_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        /* Why the query hash has so many plans, counted over the window */
+        (232, 'sort_order', 'reasons', 'plan_count_reasons', 'hashes.plan_count_reasons', 0, NULL, NULL, 0, NULL),
+        (250, 'sort_order', 'plan_ids', 'plan_id_count_for_query_hash', 'hashes.plan_id_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        (251, 'sort_order', 'query_ids', 'query_id_count_for_query_hash', 'hashes.query_id_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        (252, 'sort_order', 'query_texts', 'query_text_id_count_for_query_hash', 'hashes.query_text_id_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        (253, 'sort_order', 'batches', 'batch_sql_handle_count_for_query_hash', 'hashes.batch_sql_handle_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        (254, 'sort_order', 'modules', 'object_id_count_for_query_hash', 'hashes.object_id_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        (255, 'sort_order', 'compat_levels', 'compatibility_level_count_for_query_hash', 'hashes.compatibility_level_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        (256, 'sort_order', 'contexts', 'context_settings_count_for_query_hash', 'hashes.context_settings_count_for_query_hash', 0, NULL, NULL, 0, 'N0'),
+        (257, 'sort_order', 'context_diffs', 'context_settings_that_differ_for_query_hash', 'hashes.context_settings_that_differ_for_query_hash', 0, NULL, NULL, 0, NULL),
+        (258, 'sort_order', 'variants', 'variant_query_count_for_query_hash', 'hashes.variant_query_count_for_query_hash', 1, 'sql_2022_views', 1, 0, 'N0');
 END;
 
 /* Dynamic regression change column based on formatting and comparator */
@@ -1813,7 +2768,7 @@ BEGIN
         (240, 'sort_order', 'wait_time', 'total_wait_time_from_sort_order_ms', 'waits.total_query_wait_time_ms', 0, NULL, NULL, 0, 'N0');
 END;
 
-/* ROW_NUMBER window function for sorting */
+/* ROW_NUMBER window function for sorting. plan_id repeats across databases, so partition by both */
 INSERT INTO
     @ColumnDefinitions (column_id, metric_group, metric_type, column_name, column_source, is_conditional, condition_param, condition_value, expert_only, format_pattern)
 VALUES
@@ -1822,7 +2777,7 @@ VALUES
         'metadata',
         'n',
         'n',
-        'ROW_NUMBER() OVER (PARTITION BY qsrs.plan_id ORDER BY ' +
+        'ROW_NUMBER() OVER (PARTITION BY qsrs.database_id, qsrs.plan_id ORDER BY ' +
         CASE WHEN @regression_mode = 1 THEN
              /* As seen when populating #regression_changes */
              CASE @regression_direction
@@ -1841,6 +2796,7 @@ VALUES
                  WHEN 'writes' THEN 'qsrs.avg_logical_io_writes_mb'
                  WHEN 'duration' THEN 'qsrs.avg_duration_ms'
                  WHEN 'memory' THEN 'qsrs.avg_query_max_used_memory_mb'
+                 WHEN 'log' THEN 'qsrs.avg_log_bytes_used_mb'
                  WHEN 'tempdb' THEN 'qsrs.avg_tempdb_space_used_mb' /*This gets validated later*/
                  WHEN 'executions' THEN 'qsrs.count_executions'
                  WHEN 'recent' THEN 'qsrs.last_execution_time'
@@ -1851,6 +2807,7 @@ VALUES
                  WHEN 'total writes' THEN 'qsrs.total_logical_io_writes_mb'
                  WHEN 'total duration' THEN 'qsrs.total_duration_ms'
                  WHEN 'total memory' THEN 'qsrs.total_query_max_used_memory_mb'
+                 WHEN 'total log' THEN 'qsrs.total_log_bytes_used_mb'
                  WHEN 'total tempdb' THEN 'qsrs.total_tempdb_space_used_mb' /*This gets validated later*/
                  WHEN 'total rows' THEN 'qsrs.total_rowcount'
                  WHEN 'plan count by hashes' THEN 'hashes.plan_hash_count_for_query_hash DESC, hashes.query_hash'
@@ -1923,7 +2880,44 @@ FROM
         is_include,
         requires_secondary_processing
     )
-WHERE v.parameter_value IS NOT NULL;
+/*
+A blank list is the same as no list. The NULLIF cleanup further down
+runs after this table is filled, so skip blank values here: a blank
+include list would otherwise add an EXISTS against an empty table and
+hide every row.
+*/
+WHERE NULLIF(v.parameter_value, N'') IS NOT NULL;
+
+/*
+Attempt at overloading procedure name so it can accept a schema.procedure or
+db.schema.procedure pasted from results from other executions of sp_QuickieStore.
+PARSENAME copes with bracketed ([dbo].[proc]) and unbracketed (dbo.proc) forms
+alike; the old LIKE '[[]%].[[]%]' pattern only matched the fully bracketed
+two-part form, so an unbracketed dbo.proc fell through and was later QUOTENAME'd
+whole into a single mangled [dbo.proc] identifier that could never resolve.
+This runs before the @database_name default below so a three-part paste can
+supply its own database.
+*/
+IF  @procedure_name IS NOT NULL
+AND @procedure_schema IS NULL
+AND PARSENAME(@procedure_name, 2) IS NOT NULL
+BEGIN
+    /*
+    A three-part db.schema.proc paste: adopt its database when the caller didn't
+    pass @database_name, rather than dropping it (which looked the procedure up
+    in the wrong database) or refusing to split it (a false 'not found').
+    */
+    IF  PARSENAME(@procedure_name, 3) IS NOT NULL
+    AND @database_name IS NULL
+    BEGIN
+        SELECT
+            @database_name = PARSENAME(@procedure_name, 3);
+    END;
+
+    SELECT
+        @procedure_schema = PARSENAME(@procedure_name, 2),
+        @procedure_name   = PARSENAME(@procedure_name, 1);
+END;
 
 /*
 Try to be helpful by subbing in a database name if null
@@ -1953,22 +2947,6 @@ BEGIN
 END;
 
 /*
-Attempt at overloading procedure name so it can
-accept a [schema].[procedure] pasted from results
-from other executions of sp_QuickieStore
-*/
-IF
-(
-      @procedure_name LIKE N'[[]%].[[]%]'
-  AND @procedure_schema IS NULL
-)
-BEGIN
-    SELECT
-        @procedure_schema = PARSENAME(@procedure_name, 2),
-        @procedure_name   = PARSENAME(@procedure_name, 1);
-END;
-
-/*
 Variables for the variable gods
 */
 DECLARE
@@ -1978,12 +2956,15 @@ DECLARE
     @database_id integer,
     @database_name_quoted sysname,
     @procedure_name_quoted nvarchar(1024),
+    @procedure_filter nvarchar(500),
     @collation sysname,
+    @text_search_column nvarchar(200),
+    @text_search_open nvarchar(10),
+    @text_search_close nvarchar(100),
     @new bit,
     @sql nvarchar(max),
     @isolation_level nvarchar(max),
     @parameters nvarchar(4000),
-    @plans_top bigint,
     @queries_top bigint,
     @nc10 nvarchar(2),
     @where_clause nvarchar(max),
@@ -2014,6 +2995,7 @@ DECLARE
     @regression_baseline_start_date_original datetimeoffset(7),
     @regression_baseline_end_date_original datetimeoffset(7),
     @regression_where_clause nvarchar(max),
+    @regression_partition nvarchar(max),
     @column_sql nvarchar(max),
     @param_name nvarchar(100),
     @param_value nvarchar(4000),
@@ -2030,7 +3012,23 @@ DECLARE
     @dynamic_sql nvarchar(max) = N'',
     @secondary_sql nvarchar(max) = N'',
     @temp_target_table nvarchar(100),
-    @exist_or_not_exist nvarchar(20);
+    @exist_or_not_exist nvarchar(20),
+    /*Log to table stuff*/
+    /* nvarchar(1024), not sysname: each holds a full 3-part quoted name (@log_database_schema + QUOTENAME(prefix_suffix)); sysname(128) truncated it, cutting the closing bracket on a long log database/schema name and breaking the generated CREATE/INSERT/DELETE. Matches @log_database_schema's own width. */
+    @log_table_runtime_stats nvarchar(1024),
+    @log_table_compilation_stats nvarchar(1024),
+    @log_table_resource_stats nvarchar(1024),
+    @log_table_wait_stats_by_query nvarchar(1024),
+    @log_table_wait_stats_total nvarchar(1024),
+    @log_table_plan_feedback nvarchar(1024),
+    @log_table_query_hints nvarchar(1024),
+    @log_table_query_variants nvarchar(1024),
+    @log_table_query_store_options nvarchar(1024),
+    @cleanup_date datetime2(7),
+    @create_sql nvarchar(max),
+    @insert_sql nvarchar(max),
+    @insert_column_list nvarchar(max),
+    @log_database_schema nvarchar(1024);
 
 /*
 In cases where we are escaping @query_text_search and
@@ -2050,6 +3048,853 @@ BEGIN
          @query_text_search_original_value = @query_text_search,
          @query_text_search_not_original_value = @query_text_search_not;
 END;
+
+/* Validate logging parameters */
+IF @log_to_table = 1
+BEGIN
+    SELECT
+        @log_database_name = ISNULL(@log_database_name, DB_NAME()),
+        @log_schema_name = ISNULL(@log_schema_name, N'dbo'),
+        /* A NULL prefix makes every log table name NULL, and nothing gets logged */
+        @log_table_name_prefix = ISNULL(@log_table_name_prefix, N'QuickieStore'),
+        @log_retention_days =
+            CASE
+                WHEN @log_retention_days < 0
+                THEN ABS(@log_retention_days)
+                ELSE @log_retention_days
+            END;
+
+    /* Validate database exists */
+    IF NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM sys.databases AS d
+        WHERE d.name = @log_database_name
+    )
+    BEGIN
+        RAISERROR('The specified logging database %s does not exist.', 11, 1, @log_database_name) WITH NOWAIT;
+        RETURN;
+    END;
+
+    SET
+        @log_database_schema =
+            QUOTENAME(@log_database_name) +
+            N'.' +
+            QUOTENAME(@log_schema_name) +
+            N'.';
+
+    /* Generate fully qualified table names */
+    SELECT
+        @log_table_runtime_stats =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_RuntimeStats'),
+        @log_table_compilation_stats =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_CompilationStats'),
+        @log_table_resource_stats =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_ResourceStats'),
+        @log_table_wait_stats_by_query =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_WaitStatsByQuery'),
+        @log_table_wait_stats_total =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_WaitStatsTotal'),
+        @log_table_plan_feedback =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_PlanFeedback'),
+        @log_table_query_hints =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_QueryHints'),
+        @log_table_query_variants =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_QueryVariants'),
+        @log_table_query_store_options =
+            @log_database_schema +
+            QUOTENAME(@log_table_name_prefix + N'_QueryStoreOptions');
+
+    /* Check if schema exists and create it if needed */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+            WHERE s.name = @schema_name
+        )
+        BEGIN
+            DECLARE
+                @create_schema_sql nvarchar(max) = N''CREATE SCHEMA '' + QUOTENAME(@schema_name);
+
+            EXECUTE ' + QUOTENAME(@log_database_name) + N'.sys.sp_executesql @create_schema_sql;
+            IF @debug = 1 BEGIN RAISERROR(''Created schema %s in database %s for logging.'', 0, 1, @schema_name, @db_name) WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @db_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_database_name,
+        @debug;
+
+    /* Create RuntimeStats table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_RuntimeStats''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_runtime_stats + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                source nvarchar(40) NULL,
+                database_name sysname NULL,
+                query_id bigint NULL,
+                plan_id bigint NULL,
+                all_plan_ids varchar(max) NULL,
+                query_plan_hash binary(8) NULL,
+                query_hash binary(8) NULL,
+                statement_sql_handle varbinary(64) NULL,
+                execution_type_desc nvarchar(60) NULL,
+                object_name nvarchar(257) NULL,
+                query_sql_text xml NULL,
+                query_plan xml NULL,
+                compatibility_level smallint NULL,
+                toggle_forcing nvarchar(300) NULL,
+                force_failure_count bigint NULL,
+                last_force_failure_reason_desc nvarchar(128) NULL,
+                has_query_feedback nvarchar(3) NULL,
+                has_query_store_hints nvarchar(3) NULL,
+                set_query_store_hints nvarchar(max) NULL,
+                has_plan_variants nvarchar(3) NULL,
+                has_compile_replay_script bit NULL,
+                is_optimized_plan_forcing_disabled bit NULL,
+                plan_type_desc nvarchar(120) NULL,
+                plan_forcing_type_desc nvarchar(60) NULL,
+                plan_force_recommendation_status nvarchar(max) NULL,
+                top_waits nvarchar(max) NULL,
+                first_execution_time datetimeoffset(7) NULL,
+                first_execution_time_utc datetimeoffset(7) NULL,
+                last_execution_time datetimeoffset(7) NULL,
+                last_execution_time_utc datetimeoffset(7) NULL,
+                from_regression_baseline_time_period varchar(3) NULL,
+                query_hash_from_regression_checking binary(8) NULL,
+                change_in_average_for_query_hash_since_regression_time_period float NULL,
+                count_executions bigint NULL,
+                executions_per_second decimal(38,6) NULL,
+                count_executions_by_query_hash bigint NULL,
+                avg_duration_ms float NULL,
+                last_duration_ms float NULL,
+                min_duration_ms float NULL,
+                max_duration_ms float NULL,
+                total_duration_ms float NULL,
+                total_duration_ms_by_query_hash float NULL,
+                avg_cpu_time_ms float NULL,
+                last_cpu_time_ms float NULL,
+                min_cpu_time_ms float NULL,
+                max_cpu_time_ms float NULL,
+                total_cpu_time_ms float NULL,
+                total_cpu_time_ms_by_query_hash float NULL,
+                avg_logical_io_reads_mb float NULL,
+                last_logical_io_reads_mb float NULL,
+                min_logical_io_reads_mb float NULL,
+                max_logical_io_reads_mb float NULL,
+                total_logical_io_reads_mb float NULL,
+                total_logical_io_reads_mb_by_query_hash float NULL,
+                avg_logical_io_writes_mb float NULL,
+                last_logical_io_writes_mb float NULL,
+                min_logical_io_writes_mb float NULL,
+                max_logical_io_writes_mb float NULL,
+                total_logical_io_writes_mb float NULL,
+                total_logical_io_writes_mb_by_query_hash float NULL,
+                avg_physical_io_reads_mb float NULL,
+                last_physical_io_reads_mb float NULL,
+                min_physical_io_reads_mb float NULL,
+                max_physical_io_reads_mb float NULL,
+                total_physical_io_reads_mb float NULL,
+                total_physical_io_reads_mb_by_query_hash float NULL,
+                avg_clr_time_ms float NULL,
+                last_clr_time_ms float NULL,
+                min_clr_time_ms float NULL,
+                max_clr_time_ms float NULL,
+                total_clr_time_ms float NULL,
+                total_clr_time_ms_by_query_hash float NULL,
+                last_dop bigint NULL,
+                min_dop bigint NULL,
+                max_dop bigint NULL,
+                avg_query_max_used_memory_mb float NULL,
+                last_query_max_used_memory_mb float NULL,
+                min_query_max_used_memory_mb float NULL,
+                max_query_max_used_memory_mb float NULL,
+                total_query_max_used_memory_mb float NULL,
+                total_query_max_used_memory_mb_by_query_hash float NULL,
+                avg_rowcount float NULL,
+                last_rowcount float NULL,
+                min_rowcount float NULL,
+                max_rowcount float NULL,
+                total_rowcount float NULL,
+                total_rowcount_by_query_hash float NULL,
+                avg_num_physical_io_reads float NULL,
+                last_num_physical_io_reads float NULL,
+                min_num_physical_io_reads float NULL,
+                max_num_physical_io_reads float NULL,
+                total_num_physical_io_reads float NULL,
+                total_num_physical_io_reads_by_query_hash float NULL,
+                avg_log_bytes_used_mb float NULL,
+                last_log_bytes_used_mb float NULL,
+                min_log_bytes_used_mb float NULL,
+                max_log_bytes_used_mb float NULL,
+                total_log_bytes_used_mb float NULL,
+                total_log_bytes_used_mb_by_query_hash float NULL,
+                avg_tempdb_space_used_mb float NULL,
+                last_tempdb_space_used_mb float NULL,
+                min_tempdb_space_used_mb float NULL,
+                max_tempdb_space_used_mb float NULL,
+                total_tempdb_space_used_mb float NULL,
+                total_tempdb_space_used_mb_by_query_hash float NULL,
+                query_hash_from_hash_counting binary(8) NULL,
+                plan_hash_count_for_query_hash bigint NULL,
+                plan_count_reasons nvarchar(2000) NULL,
+                plan_id_count_for_query_hash bigint NULL,
+                query_id_count_for_query_hash bigint NULL,
+                query_text_id_count_for_query_hash bigint NULL,
+                batch_sql_handle_count_for_query_hash bigint NULL,
+                object_id_count_for_query_hash bigint NULL,
+                compatibility_level_count_for_query_hash bigint NULL,
+                context_settings_count_for_query_hash bigint NULL,
+                context_settings_that_differ_for_query_hash nvarchar(256) NULL,
+                variant_query_count_for_query_hash bigint NULL,
+                total_wait_time_from_sort_order_ms bigint NULL,
+                context_settings nvarchar(256) NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Upgrade path: _RuntimeStats tables created before the
+    num_physical_io_reads columns lost their _mb suffix need the
+    new columns added, or the insert fails. The old _mb columns
+    stay, with the rows logged before
+    */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON c.object_id = t.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_RuntimeStats''
+            AND   s.name = @schema_name
+            AND   c.name = N''avg_num_physical_io_reads''
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_runtime_stats + N' ADD
+                avg_num_physical_io_reads float NULL,
+                last_num_physical_io_reads float NULL,
+                min_num_physical_io_reads float NULL,
+                max_num_physical_io_reads float NULL,
+                total_num_physical_io_reads float NULL,
+                total_num_physical_io_reads_by_query_hash float NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Added num_physical_io_reads columns to %s for runtime stats logging.'', 0, 1, ''' + REPLACE(@log_table_runtime_stats, N'''', N'''''') + N''') WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Upgrade path: _RuntimeStats tables created before 'plan count by hashes'
+    explained its plan counts need those columns, or the insert fails
+    */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON c.object_id = t.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_RuntimeStats''
+            AND   s.name = @schema_name
+            AND   c.name = N''plan_count_reasons''
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_runtime_stats + N' ADD
+                plan_count_reasons nvarchar(2000) NULL,
+                plan_id_count_for_query_hash bigint NULL,
+                query_id_count_for_query_hash bigint NULL,
+                query_text_id_count_for_query_hash bigint NULL,
+                batch_sql_handle_count_for_query_hash bigint NULL,
+                object_id_count_for_query_hash bigint NULL,
+                compatibility_level_count_for_query_hash bigint NULL,
+                context_settings_count_for_query_hash bigint NULL,
+                context_settings_that_differ_for_query_hash nvarchar(256) NULL,
+                variant_query_count_for_query_hash bigint NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Added plan count by hashes columns to %s for runtime stats logging.'', 0, 1, ''' + REPLACE(@log_table_runtime_stats, N'''', N'''''') + N''') WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create CompilationStats table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_CompilationStats''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_compilation_stats + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                source nvarchar(40) NULL,
+                database_name sysname NULL,
+                query_id bigint NULL,
+                object_name nvarchar(257) NULL,
+                query_text_id bigint NULL,
+                query_parameterization_type_desc nvarchar(60) NULL,
+                initial_compile_start_time datetimeoffset(7) NULL,
+                initial_compile_start_time_utc datetimeoffset(7) NULL,
+                last_compile_start_time datetimeoffset(7) NULL,
+                last_compile_start_time_utc datetimeoffset(7) NULL,
+                last_execution_time datetimeoffset(7) NULL,
+                last_execution_time_utc datetimeoffset(7) NULL,
+                count_compiles bigint NULL,
+                avg_compile_duration_ms float NULL,
+                total_compile_duration_ms float NULL,
+                last_compile_duration_ms float NULL,
+                avg_bind_duration_ms float NULL,
+                total_bind_duration_ms float NULL,
+                last_bind_duration_ms float NULL,
+                avg_bind_cpu_time_ms float NULL,
+                total_bind_cpu_time_ms float NULL,
+                last_bind_cpu_time_ms float NULL,
+                avg_optimize_duration_ms float NULL,
+                total_optimize_duration_ms float NULL,
+                last_optimize_duration_ms float NULL,
+                avg_optimize_cpu_time_ms float NULL,
+                total_optimize_cpu_time_ms float NULL,
+                last_optimize_cpu_time_ms float NULL,
+                avg_compile_memory_mb float NULL,
+                total_compile_memory_mb float NULL,
+                last_compile_memory_mb float NULL,
+                max_compile_memory_mb float NULL,
+                query_hash binary(8) NULL,
+                batch_sql_handle varbinary(64) NULL,
+                statement_sql_handle varbinary(64) NULL,
+                last_compile_batch_sql_handle varbinary(64) NULL,
+                last_compile_batch_offset_start bigint NULL,
+                last_compile_batch_offset_end bigint NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create ResourceStats table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_ResourceStats''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_resource_stats + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                source nvarchar(40) NULL,
+                database_name sysname NULL,
+                query_id bigint NULL,
+                object_name nvarchar(257) NULL,
+                total_grant_mb float NULL,
+                last_grant_mb float NULL,
+                min_grant_mb float NULL,
+                max_grant_mb float NULL,
+                total_used_grant_mb float NULL,
+                last_used_grant_mb float NULL,
+                min_used_grant_mb float NULL,
+                max_used_grant_mb float NULL,
+                total_ideal_grant_mb float NULL,
+                last_ideal_grant_mb float NULL,
+                min_ideal_grant_mb float NULL,
+                max_ideal_grant_mb float NULL,
+                total_reserved_threads bigint NULL,
+                last_reserved_threads bigint NULL,
+                min_reserved_threads bigint NULL,
+                max_reserved_threads bigint NULL,
+                total_used_threads bigint NULL,
+                last_used_threads bigint NULL,
+                min_used_threads bigint NULL,
+                max_used_threads bigint NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create WaitStatsByQuery table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_WaitStatsByQuery''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_wait_stats_by_query + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                source nvarchar(40) NULL,
+                database_name sysname NULL,
+                plan_id bigint NULL,
+                object_name nvarchar(257) NULL,
+                wait_category_desc nvarchar(60) NULL,
+                total_query_wait_time_ms bigint NULL,
+                total_query_duration_ms float NULL,
+                avg_query_wait_time_ms float NULL,
+                avg_query_duration_ms float NULL,
+                last_query_wait_time_ms bigint NULL,
+                last_query_duration_ms float NULL,
+                min_query_wait_time_ms bigint NULL,
+                min_query_duration_ms float NULL,
+                max_query_wait_time_ms bigint NULL,
+                max_query_duration_ms float NULL,
+                from_regression_baseline_time_period varchar(3) NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Upgrade path: _WaitStatsByQuery tables created before
+    from_regression_baseline_time_period existed need the column added,
+    or the regression mode insert fails
+    */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON c.object_id = t.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_WaitStatsByQuery''
+            AND   s.name = @schema_name
+            AND   c.name = N''from_regression_baseline_time_period''
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_wait_stats_by_query + N' ADD from_regression_baseline_time_period varchar(3) NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Added from_regression_baseline_time_period column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_wait_stats_by_query, N'''', N'''''') + N''') WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create WaitStatsTotal table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_WaitStatsTotal''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_wait_stats_total + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                source nvarchar(40) NULL,
+                database_name sysname NULL,
+                wait_category_desc nvarchar(60) NULL,
+                total_query_wait_time_ms bigint NULL,
+                total_query_duration_ms float NULL,
+                avg_query_wait_time_ms float NULL,
+                avg_query_duration_ms float NULL,
+                last_query_wait_time_ms bigint NULL,
+                last_query_duration_ms float NULL,
+                min_query_wait_time_ms bigint NULL,
+                min_query_duration_ms float NULL,
+                max_query_wait_time_ms bigint NULL,
+                max_query_duration_ms float NULL,
+                from_regression_baseline_time_period varchar(3) NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /*
+    Upgrade path: _WaitStatsTotal tables created before
+    from_regression_baseline_time_period existed need the column added,
+    or the regression mode insert fails
+    */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.columns AS c
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+              ON c.object_id = t.object_id
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_WaitStatsTotal''
+            AND   s.name = @schema_name
+            AND   c.name = N''from_regression_baseline_time_period''
+        )
+        BEGIN
+            ALTER TABLE ' + @log_table_wait_stats_total + N' ADD from_regression_baseline_time_period varchar(3) NULL;
+            IF @debug = 1 BEGIN RAISERROR(''Added from_regression_baseline_time_period column to %s for wait stats logging.'', 0, 1, ''' + REPLACE(@log_table_wait_stats_total, N'''', N'''''') + N''') WITH NOWAIT; END;
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create PlanFeedback table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_PlanFeedback''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_plan_feedback + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                database_name sysname NULL,
+                plan_feedback_id bigint NULL,
+                plan_id bigint NULL,
+                feature_desc nvarchar(120) NULL,
+                feedback_data nvarchar(max) NULL,
+                state_desc nvarchar(120) NULL,
+                create_time datetimeoffset(7) NULL,
+                create_time_utc datetimeoffset(7) NULL,
+                last_updated_time datetimeoffset(7) NULL,
+                last_updated_time_utc datetimeoffset(7) NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create QueryHints table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_QueryHints''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_query_hints + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                database_name sysname NULL,
+                query_hint_id bigint NULL,
+                query_id bigint NULL,
+                query_hint_text nvarchar(max) NULL,
+                remove_hint nvarchar(max) NULL,
+                last_query_hint_failure_reason_desc nvarchar(256) NULL,
+                query_hint_failure_count bigint NULL,
+                source_desc nvarchar(60) NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create QueryVariants table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_QueryVariants''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_query_variants + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                database_name sysname NULL,
+                query_variant_query_id bigint NULL,
+                parent_query_id bigint NULL,
+                dispatcher_plan_id bigint NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Create QueryStoreOptions table */
+    SET @create_sql = N'
+        IF NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM ' + QUOTENAME(@log_database_name) + N'.sys.tables AS t
+            JOIN ' + QUOTENAME(@log_database_name) + N'.sys.schemas AS s
+              ON t.schema_id = s.schema_id
+            WHERE t.name = @table_name + N''_QueryStoreOptions''
+            AND   s.name = @schema_name
+        )
+        BEGIN
+            CREATE TABLE ' + @log_table_query_store_options + N'
+            (
+                id bigint IDENTITY,
+                collection_time datetime2(7) NOT NULL DEFAULT SYSDATETIME(),
+                source nvarchar(40) NULL,
+                database_name sysname NULL,
+                desired_state_desc nvarchar(60) NULL,
+                actual_state_desc nvarchar(60) NULL,
+                readonly_reason nvarchar(100) NULL,
+                current_storage_size_mb bigint NULL,
+                flush_interval_seconds bigint NULL,
+                interval_length_minutes bigint NULL,
+                max_storage_size_mb bigint NULL,
+                stale_query_threshold_days integer NULL,
+                max_plans_per_query bigint NULL,
+                query_capture_mode_desc nvarchar(60) NULL,
+                wait_stats_capture_mode_desc nvarchar(60) NULL,
+                capture_policy_execution_count integer NULL,
+                capture_policy_total_compile_cpu_time_ms bigint NULL,
+                capture_policy_total_execution_cpu_time_ms bigint NULL,
+                capture_policy_stale_threshold_hours integer NULL,
+                size_based_cleanup_mode_desc nvarchar(60) NULL,
+                PRIMARY KEY CLUSTERED (collection_time, id)
+            );
+        END';
+
+    EXECUTE sys.sp_executesql
+        @create_sql,
+      N'@schema_name sysname,
+        @table_name sysname,
+        @debug bit',
+        @log_schema_name,
+        @log_table_name_prefix,
+        @debug;
+
+    /* Handle log retention if specified */
+    IF @log_retention_days > 0
+    BEGIN
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Cleaning up log tables older than %i days', 0, 1, @log_retention_days) WITH NOWAIT;
+        END;
+
+        SET @cleanup_date =
+            DATEADD
+            (
+                DAY,
+                -@log_retention_days,
+                SYSDATETIME()
+            );
+
+        SET @create_sql = N'
+    DELETE FROM ' + @log_table_runtime_stats + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_compilation_stats + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_resource_stats + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_wait_stats_by_query + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_wait_stats_total + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_plan_feedback + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_query_hints + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_query_variants + N'
+    WHERE collection_time < @cleanup_date;
+
+    DELETE FROM ' + @log_table_query_store_options + N'
+    WHERE collection_time < @cleanup_date;
+        ';
+
+        IF @debug = 1
+        BEGIN
+            PRINT @create_sql;
+        END;
+
+        EXECUTE sys.sp_executesql
+            @create_sql,
+          N'@cleanup_date datetime2(7)',
+            @cleanup_date;
+
+        IF @debug = 1
+        BEGIN
+            RAISERROR('Log cleanup complete', 0, 0) WITH NOWAIT;
+        END;
+    END;
+END; /*End @log_to_table validation and setup*/
+
+
+/*
+With only @end_date given, search the seven days before it, the same
+length as the default window. Leaving @start_date at its default put
+it after an older @end_date, and the window was then quietly moved to
+seven days after the default start. @start_date keeps the offset of
+@end_date, so both are read the same way in the UTC conversion below.
+*/
+IF
+(
+    @start_date IS NULL
+AND @end_date IS NOT NULL
+)
+BEGIN
+    SELECT
+        @start_date =
+            DATEADD
+            (
+                DAY,
+                -7,
+                @end_date
+            );
+END;
+
 
 /*
 We also need to capture original values here.
@@ -2132,13 +3977,14 @@ Error out if the @execution_type_desc value is invalid.
 IF
 (
     @execution_type_desc IS NOT NULL
-AND @execution_type_desc NOT IN ('regular', 'aborted', 'exception')
+AND @execution_type_desc NOT IN ('regular', 'aborted', 'exception', 'failed')
 )
 BEGIN
-    RAISERROR('@execution_type_desc can only take one of these three non-NULL values:
+    RAISERROR('@execution_type_desc can only take one of these four non-NULL values:
     1) ''regular'' (meaning a successful execution),
     2) ''aborted'' (meaning that the client cancelled the query),
-    3) ''exception'' (meaning that an exception cancelled the query).
+    3) ''exception'' (meaning that an exception cancelled the query),
+    4) ''failed'' (a convenience value that bundles both ''aborted'' and ''exception'').
 
 You supplied ''%s''.
 
@@ -2193,10 +4039,11 @@ BEGIN
                 x = CONVERT
                     (
                         xml,
+                        /* escape &, <, > before building the XML (innermost, so the tags we add stay literal); a legal database name like R&D otherwise makes CONVERT(xml, ...) throw error 9411 and aborts the procedure */
                         N'<i>' +
                         REPLACE
                         (
-                            @include_databases,
+                            REPLACE(REPLACE(REPLACE(@include_databases, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
                             N',',
                             N'</i><i>'
                         ) +
@@ -2227,10 +4074,11 @@ BEGIN
                 x = CONVERT
                     (
                         xml,
+                        /* escape &, <, > before building the XML (innermost, so the tags we add stay literal); a legal database name like R&D otherwise makes CONVERT(xml, ...) throw error 9411 and aborts the procedure */
                         N'<i>' +
                         REPLACE
                         (
-                            @exclude_databases,
+                            REPLACE(REPLACE(REPLACE(@exclude_databases, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'),
                             N',',
                             N'</i><i>'
                         ) +
@@ -2262,8 +4110,8 @@ BEGIN
             /* If we found any conflicts, raise an error */
             IF LEN(@conflict_list) > 0
             BEGIN
-                /* Remove trailing comma and space */
-                SET @conflict_list = LEFT(@conflict_list, LEN(@conflict_list) - 2);
+                /* Remove trailing comma and space. LEN does not count the trailing space, so take off one character */
+                SET @conflict_list = LEFT(@conflict_list, LEN(@conflict_list) - 1);
 
                 SET @error_msg =
                     N'The following databases appear in both @include_databases and @exclude_databases, which creates ambiguity: ' +
@@ -2313,6 +4161,21 @@ BEGIN
     AND   d.state = 0
     AND   d.is_in_standby = 0
     AND   d.is_read_only = 0
+    AND   ISNULL(HAS_DBACCESS(d.name), 0) = 1
+    /*
+    A database the caller can enter but cannot read Query Store in fails the whole
+    run on the first Query Store view (Msg 262 or Msg 297). Query Store needs VIEW
+    DATABASE PERFORMANCE STATE on SQL Server 2022 and later, and VIEW DATABASE STATE
+    before that. HAS_PERMS_BY_NAME returns NULL for a permission the server does
+    not know, so the first call decides where the permission exists and the second
+    call decides on older versions. Both calls count a permission that implies the
+    one asked for, such as CONTROL on the database or VIEW SERVER STATE.
+    */
+    AND   ISNULL
+          (
+              HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+              ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+          ) = 1
     AND   (
             @include_databases IS NULL
             OR EXISTS (SELECT 1/0 FROM #include_databases AS id WHERE id.database_name = d.name)
@@ -2351,6 +4214,14 @@ BEGIN
                     THEN 'Database is read-only'
                     WHEN d.database_id <= 4
                     THEN 'System database'
+                    WHEN ISNULL(HAS_DBACCESS(d.name), 0) = 0
+                    THEN 'No database access'
+                    WHEN ISNULL
+                         (
+                             HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+                             ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+                         ) = 0
+                    THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
                 END
         FROM #include_databases AS id
@@ -2392,18 +4263,28 @@ BEGIN
     AND   d.state = 0
     AND   d.is_in_standby = 0
     AND   d.is_read_only = 0
-    AND   NOT EXISTS
-    (
-        SELECT
-            1/0
-        FROM sys.dm_hadr_availability_replica_states AS s
-        JOIN sys.availability_databases_cluster AS c
-          ON  s.group_id = c.group_id
-          AND d.name = c.database_name
-        WHERE s.is_local <> 1
-        AND   s.role_desc <> N'PRIMARY'
-        AND   DATABASEPROPERTYEX(c.database_name, N'Updateability') <> N'READ_WRITE'
-    )
+    /*
+    A database the caller cannot enter still shows ONLINE here, and querying
+    it fails the whole run with Msg 916 (the login has no user in it), Msg 924
+    (single-user and held by another session) or Msg 976 (an availability
+    group secondary the session cannot read). HAS_DBACCESS returns 0 for all
+    three, so those databases are skipped instead.
+    */
+    AND   ISNULL(HAS_DBACCESS(d.name), 0) = 1
+    /*
+    A database the caller can enter but cannot read Query Store in fails the whole
+    run on the first Query Store view (Msg 262 or Msg 297). Query Store needs VIEW
+    DATABASE PERFORMANCE STATE on SQL Server 2022 and later, and VIEW DATABASE STATE
+    before that. HAS_PERMS_BY_NAME returns NULL for a permission the server does
+    not know, so the first call decides where the permission exists and the second
+    call decides on older versions. Both calls count a permission that implies the
+    one asked for, such as CONTROL on the database or VIEW SERVER STATE.
+    */
+    AND   ISNULL
+          (
+              HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+              ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+          ) = 1
     AND   (
             @include_databases IS NULL
             OR EXISTS (SELECT 1/0 FROM #include_databases AS id WHERE id.database_name = d.name)
@@ -2436,18 +4317,13 @@ BEGIN
                     WHEN d.is_in_standby = 1 THEN 'Database is in standby'
                     WHEN d.is_read_only = 1 THEN 'Database is read-only'
                     WHEN d.database_id <= 4 THEN 'System database'
-                    WHEN EXISTS
+                    WHEN ISNULL(HAS_DBACCESS(d.name), 0) = 0 THEN 'No database access'
+                    WHEN ISNULL
                          (
-                             SELECT
-                                 1/0
-                             FROM sys.dm_hadr_availability_replica_states AS s
-                             JOIN sys.availability_databases_cluster AS c
-                               ON  s.group_id = c.group_id
-                               AND d.name = c.database_name
-                             WHERE s.is_local <> 1
-                             AND   s.role_desc <> N'PRIMARY'
-                             AND   DATABASEPROPERTYEX(c.database_name, N'Updateability') <> N'READ_WRITE'
-                         ) THEN 'AG replica issues'
+                             HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE PERFORMANCE STATE'),
+                             ISNULL(HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'VIEW DATABASE STATE'), 0)
+                         ) = 0
+                    THEN 'No permission to read Query Store'
                     ELSE 'Other issue'
                 END
         FROM #include_databases AS id
@@ -2543,6 +4419,9 @@ TRUNCATE TABLE
     #plan_ids_having_enough_executions;
 
 TRUNCATE TABLE
+    #plan_ids_having_enough_duration;
+
+TRUNCATE TABLE
     #include_plan_ids;
 
 TRUNCATE TABLE
@@ -2574,6 +4453,9 @@ TRUNCATE TABLE
 
 TRUNCATE TABLE
     #query_hash_totals;
+
+TRUNCATE TABLE
+    #all_plan_ids;
 
 
 /*
@@ -2661,8 +4543,6 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
           @work_end_utc time(0),
           @regression_baseline_start_date datetimeoffset(7),
           @regression_baseline_end_date datetimeoffset(7)',
-    @plans_top =
-        9223372036854775807,
     @queries_top =
         9223372036854775807,
     @nc10 = NCHAR(10),
@@ -2688,6 +4568,15 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
     @sql_2022_views = 0,
     @ags_present = 0,
     @current_table = N'',
+    /*
+    Both reusable list splitters below carry WHERE ids.ids IS NOT NULL: a
+    leading, trailing, or doubled comma in a caller's list (e.g. '123,456,')
+    produces an empty <x></x> node whose value is NULL, which otherwise flows
+    into the NOT NULL primary-key id/hash/handle columns and aborts the whole
+    procedure with Msg 515. The @include_databases splitter already guarded this.
+    Spaces separate values the same as commas, so '50 51' is two ids, not 5051,
+    and the empty node that '50, 51' leaves between them is dropped the same way.
+    */
     @string_split_ints = N'
         SELECT DISTINCT
             ids =
@@ -2719,18 +4608,19 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
                             (
                                 REPLACE
                                 (
-                                    @ids,
+                                    CONVERT(nvarchar(max), @ids),
                                     '','',
                                     ''</x><x>''
                                 ),
                                 '' '',
-                                ''''
+                                ''</x><x>''
                             ) +
                             ''</x>''
-                        ).query(''.'')
+                        )
             ) AS ids
                 CROSS APPLY ids.nodes(''x'') AS x (x)
         ) AS ids
+        WHERE ids.ids IS NOT NULL
         OPTION(RECOMPILE);
         ',
     @string_split_strings = N'
@@ -2764,18 +4654,19 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;',
                             (
                                 REPLACE
                                 (
-                                    @ids,
+                                    CONVERT(nvarchar(max), @ids),
                                     '','',
                                     ''</x><x>''
                                 ),
                                 '' '',
-                                ''''
+                                ''</x><x>''
                             ) +
                             ''</x>''
-                        ).query(''.'')
+                        )
             ) AS ids
                 CROSS APPLY ids.nodes(''x'') AS x (x)
         ) AS ids
+        WHERE ids.ids IS NOT NULL
         OPTION(RECOMPILE);
         ',
     @troubleshoot_insert = N'
@@ -2898,6 +4789,8 @@ SELECT
         ISNULL(@only_queries_with_forced_plan_failures, 0),
     @escape_brackets =
         ISNULL(@escape_brackets, 0),
+    @escape_character =
+        ISNULL(@escape_character, N'\'),
     @wait_filter =
         NULLIF(@wait_filter, ''),
     @query_type =
@@ -2920,9 +4813,15 @@ SELECT
         ISNULL(@include_query_hash_totals, 0),
     @include_maintenance =
         ISNULL(@include_maintenance, 0),
+    @plan_parsing =
+        ISNULL(@plan_parsing, 0),
     /*
         doing start and end date last because they're more complicated
         if start or end date is null,
+
+        a date with a non-zero offset already says which instant it means,
+        so it only gets switched to UTC. a date without an offset arrives
+        here as +00:00 and is read as server local time.
     */
     @start_date =
         CASE
@@ -2938,6 +4837,14 @@ SELECT
                         '19000101',
                         SYSUTCDATETIME()
                     )
+                )
+            WHEN @start_date IS NOT NULL
+            AND  DATEPART(TZOFFSET, @start_date_original) <> 0
+            THEN
+                SWITCHOFFSET
+                (
+                    @start_date_original,
+                    '+00:00'
                 )
             WHEN @start_date IS NOT NULL
             THEN
@@ -2969,6 +4876,14 @@ SELECT
                     )
                 )
             WHEN @end_date IS NOT NULL
+            AND  DATEPART(TZOFFSET, @end_date_original) <> 0
+            THEN
+                SWITCHOFFSET
+                (
+                    @end_date_original,
+                    '+00:00'
+                )
+            WHEN @end_date IS NOT NULL
             THEN
                 DATEADD
                 (
@@ -2992,11 +4907,16 @@ BEGIN
                 7,
                 @start_date
             ),
+        /*
+        Same seven days as @end_date above: these originals feed the
+        logging tables and debug output, so a different span here would
+        record a window the queries did not actually use
+        */
         @end_date_original =
             DATEADD
             (
                 DAY,
-                1,
+                7,
                 @start_date_original
             );
 END;
@@ -3008,22 +4928,43 @@ IF @regression_mode = 1
 BEGIN
 /*
 We set both _date_original variables earlier.
+Offsets work the same way as for @start_date and @end_date.
 */
     SELECT
         @regression_baseline_start_date =
-            DATEADD
-            (
-                MINUTE,
-                @utc_minutes_difference,
-                @regression_baseline_start_date_original
-            ),
+            CASE
+                WHEN DATEPART(TZOFFSET, @regression_baseline_start_date_original) <> 0
+                THEN
+                    SWITCHOFFSET
+                    (
+                        @regression_baseline_start_date_original,
+                        '+00:00'
+                    )
+                ELSE
+                    DATEADD
+                    (
+                        MINUTE,
+                        @utc_minutes_difference,
+                        @regression_baseline_start_date_original
+                    )
+            END,
         @regression_baseline_end_date =
-            DATEADD
-            (
-                MINUTE,
-                @utc_minutes_difference,
-                @regression_baseline_end_date_original
-            );
+            CASE
+                WHEN DATEPART(TZOFFSET, @regression_baseline_end_date_original) <> 0
+                THEN
+                    SWITCHOFFSET
+                    (
+                        @regression_baseline_end_date_original,
+                        '+00:00'
+                    )
+                ELSE
+                    DATEADD
+                    (
+                        MINUTE,
+                        @utc_minutes_difference,
+                        @regression_baseline_end_date_original
+                    )
+            END;
 END;
 
 /*
@@ -3055,6 +4996,26 @@ BEGIN
 
     IF @get_all_databases = 1
     BEGIN
+        /* Skipped databases are listed as skipped in the results footer, not as processed */
+        INSERT
+            #requested_but_skipped_databases
+        WITH
+            (TABLOCK)
+        (
+            database_name,
+            reason
+        )
+        SELECT
+            database_name = @database_name,
+            reason = 'Database does not exist'
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #requested_but_skipped_databases AS rbs
+            WHERE rbs.database_name = @database_name
+        );
+
         FETCH NEXT
         FROM @database_cursor
         INTO @database_name;
@@ -3174,6 +5135,26 @@ BEGIN
 
     IF @get_all_databases = 1
     BEGIN
+        /* Skipped databases are listed as skipped in the results footer, not as processed */
+        INSERT
+            #requested_but_skipped_databases
+        WITH
+            (TABLOCK)
+        (
+            database_name,
+            reason
+        )
+        SELECT
+            database_name = @database_name,
+            reason = 'Query Store not enabled'
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #requested_but_skipped_databases AS rbs
+            WHERE rbs.database_name = @database_name
+        );
+
         FETCH NEXT
         FROM @database_cursor
         INTO @database_name;
@@ -3359,7 +5340,13 @@ OPTION(RECOMPILE);' + @nc10;
             @procedure_schema,
             @procedure_name;
 
-        IF ROWCOUNT_BIG() = 0
+        /*
+        With @get_all_databases = 1, a database without a match is
+        skipped by the procedure existence check below, the same as
+        an exact name, rather than ending the whole run
+        */
+        IF  ROWCOUNT_BIG() = 0
+        AND @get_all_databases = 0
         BEGIN
             RAISERROR('No object_ids were found for %s in schema %s', 11, 1, @procedure_name, @procedure_schema) WITH NOWAIT;
             RETURN;
@@ -3434,7 +5421,7 @@ OPTION(RECOMPILE);' + @nc10;
         EXECUTE sys.sp_executesql
             @sql,
           N'@procedure_exists bit OUTPUT,
-            @procedure_name_quoted sysname',
+            @procedure_name_quoted nvarchar(1024)', /* nvarchar(1024) to match the variable's declaration; sysname truncated a quoted 3-part name over 128 chars, so OBJECT_ID failed and a valid procedure was falsely reported absent */
             @procedure_exists OUTPUT,
             @procedure_name_quoted;
 
@@ -3498,7 +5485,7 @@ OPTION(RECOMPILE);' + @nc10;
         EXECUTE sys.sp_executesql
             @sql,
           N'@procedure_exists bit OUTPUT,
-            @procedure_name_quoted sysname',
+            @procedure_name_quoted nvarchar(1024)', /* nvarchar(1024) to match the variable's declaration; sysname truncated a quoted 3-part name over 128 chars, so OBJECT_ID failed and a valid procedure was falsely reported absent */
             @procedure_exists OUTPUT,
             @procedure_name_quoted;
 
@@ -3530,6 +5517,26 @@ OPTION(RECOMPILE);' + @nc10;
 Check that you spelled everything correctly and you''re in the right database
 We will skip this database and continue',
                        10, 1, @procedure_name, @database_name) WITH NOWAIT;
+        /* Skipped databases are listed as skipped in the results footer, not as processed */
+        INSERT
+            #requested_but_skipped_databases
+        WITH
+            (TABLOCK)
+        (
+            database_name,
+            reason
+        )
+        SELECT
+            database_name = @database_name,
+            reason = 'Procedure not in Query Store'
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #requested_but_skipped_databases AS rbs
+            WHERE rbs.database_name = @database_name
+        );
+
         FETCH NEXT
         FROM @database_cursor
         INTO @database_name;
@@ -3579,12 +5586,20 @@ END;
 
 /*
 See if our cool new 2022 views exist.
-May have to tweak this if views aren't present in some cloudy situations.
+
+Threshold is >= 4 rather than = 5 because query_store_replicas is
+the one view in this set that standard Azure SQL Database tiers can
+be missing (replicas are managed differently there). The other four
+are what the sproc actually uses for hints, feedback, and variants,
+and those work fine on Azure SQL DB. Requiring all 5 would disable
+every 2022-era feature on DBs that are legitimately 2022-class.
+4 of 5 plus the rest being older builds is not a realistic shape —
+pre-2022 servers have 0 or 1 of these views, not 4.
 */
 SELECT
     @sql_2022_views =
         CASE
-            WHEN COUNT_BIG(*) = 5
+            WHEN COUNT_BIG(*) >= 4
             THEN 1
             ELSE 0
         END
@@ -3614,16 +5629,19 @@ IF
 BEGIN
     RAISERROR('Query Store hints, feedback, and variants are not available prior to SQL Server 2022', 10, 1) WITH NOWAIT;
 
-    IF @get_all_databases = 0
+    /*
+    Instance-level condition: these views are missing for EVERY database on a
+    pre-2022 instance, so halt in both single- and all-databases mode. The old
+    IF @get_all_databases = 0 guard let all-databases mode fall through and
+    return fully unfiltered results after only a level-10 warning.
+    */
+    IF @debug = 1
     BEGIN
-        IF @debug = 1
-        BEGIN
-            GOTO DEBUG;
-        END;
-        ELSE
-        BEGIN
-            RETURN;
-        END;
+        GOTO DEBUG;
+    END;
+    ELSE
+    BEGIN
+        RETURN;
     END;
 END;
 
@@ -3638,16 +5656,19 @@ AND @new = 0
 BEGIN
     RAISERROR('Query Store wait stats are not available prior to SQL Server 2017', 10, 1) WITH NOWAIT;
 
-    IF @get_all_databases = 0
+    /*
+    Instance-level condition (@new is a per-instance version flag): wait stats
+    are missing for EVERY database on a pre-2017 instance, so halt in both
+    single- and all-databases mode rather than falling through in all-databases
+    mode and ignoring the @wait_filter the caller asked for.
+    */
+    IF @debug = 1
     BEGIN
-        IF @debug = 1
-        BEGIN
-            GOTO DEBUG;
-        END;
-        ELSE
-        BEGIN
-            RETURN;
-        END;
+        GOTO DEBUG;
+    END;
+    ELSE
+    BEGIN
+        RETURN;
     END;
 END;
 
@@ -3679,16 +5700,19 @@ AND @wait_filter NOT IN
 BEGIN
     RAISERROR('The wait category (%s) you chose is invalid', 10, 1, @wait_filter) WITH NOWAIT;
 
-    IF @get_all_databases = 0
+    /*
+    An invalid wait category is invalid for every database, so halt in both
+    single- and all-databases mode. Falling through in all-databases mode let
+    the invalid value reach the ELSE-less routing CASE, which returned NULL,
+    NULL'd the whole dynamic SQL, and silently produced zero rows.
+    */
+    IF @debug = 1
     BEGIN
-        IF @debug = 1
-        BEGIN
-            GOTO DEBUG;
-        END;
-        ELSE
-        BEGIN
-            RETURN;
-        END;
+        GOTO DEBUG;
+    END;
+    ELSE
+    BEGIN
+        RETURN;
     END;
 END;
 
@@ -3701,7 +5725,7 @@ We do it before the database-level checks because the relevant DMVs may not exis
 IF
 (
   (
-      @sort_order = 'tempdb'
+      @sort_order IN (N'log', N'total log', N'tempdb', N'total tempdb')
    OR @sort_order_is_a_wait = 1
   )
   AND
@@ -3723,7 +5747,7 @@ BEGIN
    UPDATE
        @ColumnDefinitions
    SET
-       column_source = N'ROW_NUMBER() OVER (PARTITION BY qsrs.plan_id ORDER BY qsrs.avg_cpu_time_ms DESC)'
+       column_source = N'ROW_NUMBER() OVER (PARTITION BY qsrs.database_id, qsrs.plan_id ORDER BY qsrs.avg_cpu_time_ms DESC)'
    WHERE metric_type = N'n';
 END;
 
@@ -3822,6 +5846,26 @@ BEGIN
     IF @get_all_databases = 1
     BEGIN
         RAISERROR('Query Store wait stats are not enabled for database %s, but you have requested them. We are skipping this database and continuing with any that remain.', 10, 1, @database_name_quoted) WITH NOWAIT;
+        /* Skipped databases are listed as skipped in the results footer, not as processed */
+        INSERT
+            #requested_but_skipped_databases
+        WITH
+            (TABLOCK)
+        (
+            database_name,
+            reason
+        )
+        SELECT
+            database_name = @database_name,
+            reason = 'Query Store wait stats not enabled'
+        WHERE NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #requested_but_skipped_databases AS rbs
+            WHERE rbs.database_name = @database_name
+        );
+
         FETCH NEXT
         FROM @database_cursor
         INTO @database_name;
@@ -3844,7 +5888,7 @@ BEGIN
         UPDATE
             @ColumnDefinitions
         SET
-            column_source = N'ROW_NUMBER() OVER (PARTITION BY qsrs.plan_id ORDER BY qsrs.avg_cpu_time_ms DESC)'
+            column_source = N'ROW_NUMBER() OVER (PARTITION BY qsrs.database_id, qsrs.plan_id ORDER BY qsrs.avg_cpu_time_ms DESC)'
         WHERE metric_type = N'n';
     END;
 END;
@@ -3921,6 +5965,4546 @@ BEGIN
 END;
 
 /*
+Find high impact queries: the vital few consuming
+disproportionate resources across multiple dimensions.
+Scores queries using PERCENT_RANK across 6 metrics,
+then shows share-of-total for the 80/20 context.
+*/
+IF @find_high_impact = 1
+BEGIN
+    /*Create temp tables for high impact analysis*/
+    CREATE TABLE
+        #hi_plan_stats
+    (
+        plan_id bigint NOT NULL
+            PRIMARY KEY CLUSTERED,
+        total_executions bigint NOT NULL,
+        total_cpu_ms decimal(38, 6) NOT NULL,
+        min_cpu_ms decimal(38, 6) NULL,
+        max_cpu_ms decimal(38, 6) NULL,
+        total_duration_ms decimal(38, 6) NOT NULL,
+        min_duration_ms decimal(38, 6) NULL,
+        max_duration_ms decimal(38, 6) NULL,
+        total_physical_reads_mb decimal(38, 6) NOT NULL,
+        min_physical_reads_mb decimal(38, 6) NULL,
+        max_physical_reads_mb decimal(38, 6) NULL,
+        total_writes_mb decimal(38, 6) NOT NULL,
+        min_writes_mb decimal(38, 6) NULL,
+        max_writes_mb decimal(38, 6) NULL,
+        total_memory_mb decimal(38, 6) NOT NULL,
+        min_memory_mb decimal(38, 6) NULL,
+        max_memory_mb decimal(38, 6) NULL,
+        max_dop bigint NULL,
+        total_tempdb_mb decimal(38, 6) NOT NULL DEFAULT (0),
+        total_rows bigint NOT NULL DEFAULT (0)
+    );
+
+    CREATE TABLE
+        #hi_query_stats
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        query_count bigint NOT NULL,
+        plan_count bigint NOT NULL,
+        total_executions bigint NOT NULL,
+        total_cpu_ms decimal(38, 6) NOT NULL,
+        avg_cpu_ms decimal(38, 6) NULL,
+        min_cpu_ms decimal(38, 6) NULL,
+        max_cpu_ms decimal(38, 6) NULL,
+        total_duration_ms decimal(38, 6) NOT NULL,
+        avg_duration_ms decimal(38, 6) NULL,
+        min_duration_ms decimal(38, 6) NULL,
+        max_duration_ms decimal(38, 6) NULL,
+        total_physical_reads_mb decimal(38, 6) NOT NULL,
+        avg_physical_reads_mb decimal(38, 6) NULL,
+        min_physical_reads_mb decimal(38, 6) NULL,
+        max_physical_reads_mb decimal(38, 6) NULL,
+        total_writes_mb decimal(38, 6) NOT NULL,
+        avg_writes_mb decimal(38, 6) NULL,
+        min_writes_mb decimal(38, 6) NULL,
+        max_writes_mb decimal(38, 6) NULL,
+        total_memory_mb decimal(38, 6) NOT NULL,
+        avg_memory_mb decimal(38, 6) NULL,
+        min_memory_mb decimal(38, 6) NULL,
+        max_memory_mb decimal(38, 6) NULL,
+        max_dop bigint NULL,
+        total_tempdb_mb decimal(38, 6) NOT NULL DEFAULT (0),
+        avg_tempdb_mb decimal(38, 6) NULL,
+        total_rows bigint NOT NULL DEFAULT (0),
+        avg_rows decimal(38, 6) NULL /* decimal, like every sibling average; bigint here integer-divided total_rows/total_executions and truncated (3/4 -> 0) */
+    );
+
+    CREATE TABLE
+        #hi_interesting
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED
+    );
+
+    CREATE TABLE
+        #hi_representative_text
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        query_sql_text nvarchar(max) NULL,
+        rn bigint NOT NULL
+    );
+
+    CREATE TABLE
+        #hi_time_buckets
+    (
+        query_hash binary(8) NOT NULL,
+        time_bucket nvarchar(20) NOT NULL,
+        executions bigint NOT NULL
+    );
+
+    CREATE TABLE
+        #hi_primary_window
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        primary_window nvarchar(60) NULL
+    );
+
+    CREATE TABLE
+        #hi_query_waits
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        top_waits nvarchar(max) NULL
+    );
+
+    CREATE TABLE
+        #hi_wait_staging
+    (
+        query_hash binary(8) NOT NULL,
+        wait_category_desc nvarchar(60) NOT NULL,
+        total_wait_ms decimal(38, 6) NOT NULL,
+        rn bigint NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, rn)
+    );
+
+    CREATE TABLE
+        #hi_query_identifiers
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        query_id_list nvarchar(max) NULL,
+        plan_id_list nvarchar(max) NULL,
+        object_name nvarchar(500) NULL
+    );
+
+    CREATE TABLE
+        #hi_id_staging_queries
+    (
+        query_hash binary(8) NOT NULL,
+        query_id bigint NOT NULL,
+        query_text_id bigint NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_id)
+    );
+
+    CREATE TABLE
+        #hi_id_staging_plans
+    (
+        query_hash binary(8) NOT NULL,
+        plan_id bigint NOT NULL,
+        last_execution_time datetimeoffset(7) NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, plan_id)
+    );
+
+    CREATE TABLE
+        #hi_id_staging_objects
+    (
+        query_hash binary(8) NOT NULL,
+        object_id integer NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, object_id)
+    );
+
+    CREATE TABLE
+        #hi_plans
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        query_plan nvarchar(max) NULL
+    );
+
+    CREATE TABLE
+        #hi_output
+    (
+        primary_window nvarchar(60) NULL,
+        object_name nvarchar(500) NULL,
+        query_sql_text nvarchar(max) NULL,
+        top_waits nvarchar(max) NULL,
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        query_count bigint NOT NULL,
+        plan_count bigint NOT NULL,
+        query_id_list nvarchar(max) NULL,
+        plan_id_list nvarchar(max) NULL,
+        impact_score decimal(4, 2) NULL,
+        high_signals nvarchar(4000) NULL,
+        total_executions bigint NOT NULL,
+        cpu_share decimal(5, 1) NULL,
+        duration_share decimal(5, 1) NULL,
+        physical_reads_share decimal(5, 1) NULL,
+        writes_share decimal(5, 1) NULL,
+        memory_share decimal(5, 1) NULL,
+        executions_share decimal(5, 1) NULL,
+        tempdb_share decimal(5, 1) NULL,
+        rows_share decimal(5, 1) NULL,
+        diagnostics nvarchar(4000) NULL,
+        volatile_metrics nvarchar(4000) NULL,
+        resource_metrics xml NULL,
+        total_cpu_ms decimal(38, 6) NULL,
+        total_duration_ms decimal(38, 6) NULL,
+        total_physical_reads_mb decimal(38, 6) NULL,
+        total_writes_mb decimal(38, 6) NULL,
+        total_memory_mb decimal(38, 6) NULL,
+        total_tempdb_mb decimal(38, 6) NULL,
+        total_rows bigint NULL,
+        max_dop bigint NULL
+    );
+
+    CREATE TABLE
+        #hi_eligible
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED
+    );
+
+    /*
+    The query-hash include and ignore lists apply in this mode (results
+    are query_hash-grained, so the plan-hash lists do not). They are
+    parsed locally with the same splitter (the main filter-processing
+    section is never reached from here: this mode returns at the end of
+    its block). The lists gate which hashes are ELIGIBLE for the top-N
+    picks in step 2 — before the TOP, so a filtered-out hash does not
+    consume a slot. Shares and percentiles in step 3 are still computed
+    over the full workload on purpose: ignoring a query must not change
+    what percent of the server another query consumed.
+    */
+    IF
+    (
+       @include_query_hashes IS NOT NULL
+    OR @ignore_query_hashes  IS NOT NULL
+    )
+    BEGIN
+        SELECT
+            @include_query_hashes =
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                LTRIM(RTRIM(@include_query_hashes)),
+                CHAR(10), N' '), CHAR(13), N' '),
+                NCHAR(10), N' '), NCHAR(13), N' '),
+                NCHAR(9), N' '),
+            @ignore_query_hashes =
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                LTRIM(RTRIM(@ignore_query_hashes)),
+                CHAR(10), N' '), CHAR(13), N' '),
+                NCHAR(10), N' '), NCHAR(13), N' '),
+                NCHAR(9), N' ');
+
+        IF @include_query_hashes IS NOT NULL
+        BEGIN
+            INSERT
+                #include_query_hashes WITH (TABLOCK)
+            (
+                query_hash_s
+            )
+            EXECUTE sys.sp_executesql
+                @string_split_strings,
+              N'@ids nvarchar(4000)',
+                @include_query_hashes;
+        END;
+
+        IF @ignore_query_hashes IS NOT NULL
+        BEGIN
+            INSERT
+                #ignore_query_hashes WITH (TABLOCK)
+            (
+                query_hash_s
+            )
+            EXECUTE sys.sp_executesql
+                @string_split_strings,
+              N'@ids nvarchar(4000)',
+                @ignore_query_hashes;
+        END;
+    END;
+
+    /*Step 1a: Stage interval IDs for the time window*/
+    CREATE TABLE
+        #hi_intervals
+    (
+        runtime_stats_interval_id bigint NOT NULL
+        PRIMARY KEY CLUSTERED
+    );
+
+    SELECT
+        @current_table = 'inserting #hi_intervals',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    qsrsi.runtime_stats_interval_id
+FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+WHERE qsrsi.start_time >= @start_date
+AND   qsrsi.start_time <  @end_date
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_intervals WITH (TABLOCK)
+    (
+        runtime_stats_interval_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7)',
+        @start_date,
+        @end_date;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 1b: Aggregate runtime stats to plan_id level using staged intervals*/
+    SELECT
+        @current_table = 'inserting #hi_plan_stats',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    qsrs.plan_id,
+    total_executions =
+        SUM(qsrs.count_executions),
+    total_cpu_ms =
+        SUM(qsrs.avg_cpu_time / 1000.0 * qsrs.count_executions),
+    min_cpu_ms =
+        MIN(qsrs.min_cpu_time / 1000.0),
+    max_cpu_ms =
+        MAX(qsrs.max_cpu_time / 1000.0),
+    total_duration_ms =
+        SUM(qsrs.avg_duration / 1000.0 * qsrs.count_executions),
+    min_duration_ms =
+        MIN(qsrs.min_duration / 1000.0),
+    max_duration_ms =
+        MAX(qsrs.max_duration / 1000.0),
+    total_physical_reads_mb =
+        SUM(qsrs.avg_physical_io_reads * 8.0 / 1024.0 * qsrs.count_executions),
+    min_physical_reads_mb =
+        MIN(qsrs.min_physical_io_reads * 8.0 / 1024.0),
+    max_physical_reads_mb =
+        MAX(qsrs.max_physical_io_reads * 8.0 / 1024.0),
+    total_writes_mb =
+        SUM(qsrs.avg_logical_io_writes * 8.0 / 1024.0 * qsrs.count_executions),
+    min_writes_mb =
+        MIN(qsrs.min_logical_io_writes * 8.0 / 1024.0),
+    max_writes_mb =
+        MAX(qsrs.max_logical_io_writes * 8.0 / 1024.0),
+    total_memory_mb =
+        SUM(qsrs.avg_query_max_used_memory * 8.0 / 1024.0 * qsrs.count_executions),
+    min_memory_mb =
+        MIN(qsrs.min_query_max_used_memory * 8.0 / 1024.0),
+    max_memory_mb =
+        MAX(qsrs.max_query_max_used_memory * 8.0 / 1024.0),
+    max_dop =
+        MAX(qsrs.max_dop),' +
+    CASE
+        WHEN @new = 1
+        THEN N'
+    total_tempdb_mb =
+        SUM(qsrs.avg_tempdb_space_used * 8.0 / 1024.0 * qsrs.count_executions),'
+        ELSE N'
+    total_tempdb_mb =
+        CONVERT(decimal(38, 6), 0),'
+    END + N'
+    total_rows =
+        SUM(CONVERT(bigint, qsrs.avg_rowcount * qsrs.count_executions))
+FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #hi_intervals AS hi
+    WHERE hi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+)
+GROUP BY
+    qsrs.plan_id
+HAVING
+    SUM(qsrs.count_executions) > 0
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_plan_stats WITH (TABLOCK)
+    (
+        plan_id,
+        total_executions,
+        total_cpu_ms,
+        min_cpu_ms,
+        max_cpu_ms,
+        total_duration_ms,
+        min_duration_ms,
+        max_duration_ms,
+        total_physical_reads_mb,
+        min_physical_reads_mb,
+        max_physical_reads_mb,
+        total_writes_mb,
+        min_writes_mb,
+        max_writes_mb,
+        total_memory_mb,
+        min_memory_mb,
+        max_memory_mb,
+        max_dop,
+        total_tempdb_mb,
+        total_rows
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 1b: Roll up to query_hash level (qsp + qsq against pre-aggregated temp table)*/
+    SELECT
+        @current_table = 'inserting #hi_query_stats',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    qsq.query_hash,
+    query_count =
+        COUNT(DISTINCT qsp.query_id),
+    plan_count =
+        COUNT(DISTINCT ps.plan_id),
+    total_executions =
+        SUM(ps.total_executions),
+    total_cpu_ms =
+        SUM(ps.total_cpu_ms),
+    avg_cpu_ms =
+        SUM(ps.total_cpu_ms) /
+        NULLIF(SUM(ps.total_executions), 0),
+    min_cpu_ms =
+        MIN(ps.min_cpu_ms),
+    max_cpu_ms =
+        MAX(ps.max_cpu_ms),
+    total_duration_ms =
+        SUM(ps.total_duration_ms),
+    avg_duration_ms =
+        SUM(ps.total_duration_ms) /
+        NULLIF(SUM(ps.total_executions), 0),
+    min_duration_ms =
+        MIN(ps.min_duration_ms),
+    max_duration_ms =
+        MAX(ps.max_duration_ms),
+    total_physical_reads_mb =
+        SUM(ps.total_physical_reads_mb),
+    avg_physical_reads_mb =
+        SUM(ps.total_physical_reads_mb) /
+        NULLIF(SUM(ps.total_executions), 0),
+    min_physical_reads_mb =
+        MIN(ps.min_physical_reads_mb),
+    max_physical_reads_mb =
+        MAX(ps.max_physical_reads_mb),
+    total_writes_mb =
+        SUM(ps.total_writes_mb),
+    avg_writes_mb =
+        SUM(ps.total_writes_mb) /
+        NULLIF(SUM(ps.total_executions), 0),
+    min_writes_mb =
+        MIN(ps.min_writes_mb),
+    max_writes_mb =
+        MAX(ps.max_writes_mb),
+    total_memory_mb =
+        SUM(ps.total_memory_mb),
+    avg_memory_mb =
+        SUM(ps.total_memory_mb) /
+        NULLIF(SUM(ps.total_executions), 0),
+    min_memory_mb =
+        MIN(ps.min_memory_mb),
+    max_memory_mb =
+        MAX(ps.max_memory_mb),
+    max_dop =
+        MAX(ps.max_dop),
+    total_tempdb_mb =
+        SUM(ps.total_tempdb_mb),
+    avg_tempdb_mb =
+        SUM(ps.total_tempdb_mb) /
+        NULLIF(SUM(ps.total_executions), 0),
+    total_rows =
+        SUM(ps.total_rows),
+    avg_rows =
+        CONVERT(decimal(38, 6), SUM(ps.total_rows)) /
+        NULLIF(SUM(ps.total_executions), 0)
+FROM #hi_plan_stats AS ps
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+    ON qsp.plan_id = ps.plan_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = qsp.query_id
+GROUP BY
+    qsq.query_hash
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_query_stats WITH (TABLOCK)
+    (
+        query_hash,
+        query_count,
+        plan_count,
+        total_executions,
+        total_cpu_ms,
+        avg_cpu_ms,
+        min_cpu_ms,
+        max_cpu_ms,
+        total_duration_ms,
+        avg_duration_ms,
+        min_duration_ms,
+        max_duration_ms,
+        total_physical_reads_mb,
+        avg_physical_reads_mb,
+        min_physical_reads_mb,
+        max_physical_reads_mb,
+        total_writes_mb,
+        avg_writes_mb,
+        min_writes_mb,
+        max_writes_mb,
+        total_memory_mb,
+        avg_memory_mb,
+        min_memory_mb,
+        max_memory_mb,
+        max_dop,
+        total_tempdb_mb,
+        avg_tempdb_mb,
+        total_rows,
+        avg_rows
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*
+    Stage the hashes eligible for the top-N picks. With no lists set this
+    is every hash; the include/ignore lists narrow it here, before the
+    TOP picks, so a filtered-out hash never consumes a slot.
+    */
+    INSERT
+        #hi_eligible WITH (TABLOCK)
+    (
+        query_hash
+    )
+    SELECT
+        qs.query_hash
+    FROM #hi_query_stats AS qs
+    WHERE
+    (
+        NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #include_query_hashes AS iqh
+        )
+     OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM #include_query_hashes AS iqh
+            WHERE iqh.query_hash = qs.query_hash
+        )
+    )
+    AND NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #ignore_query_hashes AS igh
+        WHERE igh.query_hash = qs.query_hash
+    );
+
+    /*
+    Step 2: Top N per metric (static SQL, temp tables only).
+    query_hash breaks ties, so a rerun picks the same hashes at the cut.
+    */
+    INSERT
+        #hi_interesting WITH (TABLOCK)
+    (
+        query_hash
+    )
+    SELECT
+        qs.query_hash
+    FROM
+    (
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_cpu_ms DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_duration_ms DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_physical_reads_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE qs.total_writes_mb > 0
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_writes_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_memory_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_executions DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE qs.total_tempdb_mb > 0
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_tempdb_mb DESC, qs.query_hash
+
+        UNION
+
+        SELECT TOP (@top)
+            qs.query_hash
+        FROM #hi_query_stats AS qs
+        WHERE qs.total_rows > 0
+        AND   EXISTS
+        (
+            SELECT
+                1/0
+            FROM #hi_eligible AS e
+            WHERE e.query_hash = qs.query_hash
+        )
+        ORDER BY qs.total_rows DESC, qs.query_hash
+    ) AS qs;
+
+    /*Step 3: Score with PERCENT_RANK (static SQL, SELECT INTO)*/
+    SELECT
+        qs.*,
+        cpu_pctl =
+            CASE WHEN qs.total_cpu_ms >=
+                      SUM(qs.total_cpu_ms) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_cpu_ms)
+            END,
+        duration_pctl =
+            CASE WHEN qs.total_duration_ms >=
+                      SUM(qs.total_duration_ms) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_duration_ms)
+            END,
+        reads_pctl =
+            CASE WHEN qs.total_physical_reads_mb >=
+                      SUM(qs.total_physical_reads_mb) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_physical_reads_mb)
+            END,
+        writes_pctl =
+            CASE WHEN qs.total_writes_mb >=
+                      SUM(qs.total_writes_mb) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_writes_mb)
+            END,
+        memory_pctl =
+            CASE WHEN qs.total_memory_mb >=
+                      SUM(qs.total_memory_mb) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_memory_mb)
+            END,
+        executions_pctl =
+            CASE WHEN qs.total_executions >=
+                      SUM(CONVERT(float, qs.total_executions)) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_executions)
+            END,
+        tempdb_pctl =
+            CASE WHEN qs.total_tempdb_mb >=
+                      SUM(qs.total_tempdb_mb) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_tempdb_mb)
+            END,
+        rows_pctl =
+            CASE WHEN qs.total_rows >=
+                      SUM(CONVERT(float, qs.total_rows)) OVER () * 0.001
+                 THEN PERCENT_RANK() OVER (ORDER BY qs.total_rows)
+            END,
+        cpu_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_cpu_ms /
+            NULLIF(SUM(qs.total_cpu_ms) OVER (), 0)),
+        duration_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_duration_ms /
+            NULLIF(SUM(qs.total_duration_ms) OVER (), 0)),
+        reads_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_physical_reads_mb /
+            NULLIF(SUM(qs.total_physical_reads_mb) OVER (), 0)),
+        writes_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_writes_mb /
+            NULLIF(SUM(qs.total_writes_mb) OVER (), 0)),
+        memory_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_memory_mb /
+            NULLIF(SUM(qs.total_memory_mb) OVER (), 0)),
+        executions_share =
+            CONVERT
+            (
+                decimal(5, 1),
+                100.0 * qs.total_executions /
+                NULLIF(SUM(CONVERT(float, qs.total_executions)) OVER (), 0)
+            ),
+        tempdb_share =
+            CONVERT(decimal(5, 1), 100.0 * qs.total_tempdb_mb /
+            NULLIF(SUM(qs.total_tempdb_mb) OVER (), 0)),
+        rows_share =
+            CONVERT
+            (
+                decimal(5, 1),
+                100.0 * qs.total_rows /
+                NULLIF(SUM(CONVERT(float, qs.total_rows)) OVER (), 0)
+            )
+    INTO #hi_scored
+    FROM #hi_query_stats AS qs;
+
+    /*Step 3b: Stage query_ids for interesting hashes (reused by text, time bucketing, and identifiers)*/
+    SELECT
+        @current_table = 'inserting #hi_id_staging_queries',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT DISTINCT
+    qsq.query_hash,
+    qsq.query_id,
+    qsq.query_text_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+JOIN #hi_interesting AS i
+    ON qsq.query_hash = i.query_hash
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_id_staging_queries WITH (TABLOCK)
+    (
+        query_hash,
+        query_id,
+        query_text_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*
+    Step 3c: Representative query text per query_hash.
+    query_text_id comes from the staging table, so this does not read
+    sys.query_store_query again. The hash join reads each view once:
+    nested loops read the in-memory part of the plan and query views
+    again for every staged row, about 14 ms each, 10 seconds in all
+    on a Query Store with 16,000 queries.
+    */
+    SELECT
+        @current_table = 'inserting #hi_representative_text',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    ranked.query_hash,
+    qsqt.query_sql_text,
+    ranked.rn
+FROM
+(
+    SELECT
+        sq.query_hash,
+        sq.query_text_id,
+        rn =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY sq.query_hash
+                ORDER BY SUM(qsrs.count_executions) DESC, sq.query_text_id
+            )
+    FROM #hi_id_staging_queries AS sq
+    JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+        ON qsp.query_id = sq.query_id
+    JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+        ON qsrs.plan_id = qsp.plan_id
+    JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+        ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+    WHERE qsrsi.start_time >= @start_date
+    AND   qsrsi.start_time <  @end_date' + @nc10;
+
+    SELECT
+        @sql += N'    GROUP BY
+        sq.query_hash,
+        sq.query_text_id
+) AS ranked
+JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    ON qsqt.query_text_id = ranked.query_text_id
+WHERE ranked.rn = 1
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_representative_text WITH (TABLOCK)
+    (
+        query_hash,
+        query_sql_text,
+        rn
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7)',
+        @start_date,
+        @end_date;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 4: Time bucketing (starts from staged query_ids, skips query_store_query)*/
+    DECLARE
+        @hi_utc_to_local smallint = -@utc_minutes_difference;
+
+    SELECT
+        @current_table = 'inserting #hi_time_buckets',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    /*
+    Weekend detection uses DATEDIFF(DAY, 0, local) % 7 IN (5, 6), which is
+    independent of @@DATEFIRST and language: SQL Server's day 0 (1900-01-01)
+    is a Monday, so the modulo is 0=Mon..5=Sat..6=Sun everywhere. The old
+    DATEPART(WEEKDAY, ...) IN (1, 7) only meant Sat+Sun under @@DATEFIRST = 7;
+    on a DATEFIRST = 1 server it mislabeled Monday as Weekend and Saturday as
+    a weekday. The SELECT and GROUP BY expressions below must stay identical.
+
+    The hash join reads sys.query_store_plan once. With a small @top or
+    a short window, nested loops read its in-memory part again for every
+    staged query, about 14 ms each.
+    */
+    SELECT
+        @sql += N'
+SELECT
+    sq.query_hash,
+    time_bucket =
+        CASE
+            WHEN DATEDIFF
+                 (
+                     DAY,
+                     0,
+                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                 ) % 7 IN (5, 6)
+                THEN N''Weekend''
+            WHEN CONVERT
+                 (
+                     time,
+                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                 ) >= @work_start
+             AND CONVERT
+                 (
+                     time,
+                     DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+                 ) < @work_end
+                THEN N''Business''
+            ELSE N''Off-hours''
+        END,
+    executions =
+        SUM(qsrs.count_executions)
+FROM #hi_id_staging_queries AS sq
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+    ON qsp.query_id = sq.query_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    ON qsrs.plan_id = qsp.plan_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+    ON qsrsi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+WHERE qsrsi.start_time >= @start_date
+AND   qsrsi.start_time <  @end_date
+GROUP BY
+    sq.query_hash,
+    CASE
+        WHEN DATEDIFF
+             (
+                 DAY,
+                 0,
+                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+             ) % 7 IN (5, 6)
+            THEN N''Weekend''
+        WHEN CONVERT
+             (
+                 time,
+                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+             ) >= @work_start
+         AND CONVERT
+             (
+                 time,
+                 DATEADD(MINUTE, @utc_minutes_original, CONVERT(datetime, qsrsi.start_time))
+             ) < @work_end
+            THEN N''Business''
+        ELSE N''Off-hours''
+    END
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_time_buckets WITH (TABLOCK)
+    (
+        query_hash,
+        time_bucket,
+        executions
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7),
+        @utc_minutes_original smallint,
+        @work_start time(0),
+        @work_end time(0)',
+        @start_date,
+        @end_date,
+        @hi_utc_to_local,
+        @work_start,
+        @work_end;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Derive primary execution window per query_hash (static SQL)*/
+    INSERT
+        #hi_primary_window WITH (TABLOCK)
+    (
+        query_hash,
+        primary_window
+    )
+    SELECT
+        pcts.query_hash,
+        primary_window =
+            CASE
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Business'  THEN pcts.pct END) > 50
+                    THEN N'Business ('  +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Business' THEN pcts.pct END)) +
+                         N'%)'
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct END) > 50
+                    THEN N'Off-hours (' +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Off-hours' THEN pcts.pct END)) +
+                         N'%)'
+                WHEN MAX(CASE WHEN pcts.time_bucket = N'Weekend'   THEN pcts.pct END) > 50
+                    THEN N'Weekend ('   +
+                         CONVERT(nvarchar(10), MAX(CASE WHEN pcts.time_bucket = N'Weekend' THEN pcts.pct END)) +
+                         N'%)'
+                ELSE N'Spread'
+            END
+    FROM
+    (
+        SELECT
+            tb.query_hash,
+            tb.time_bucket,
+            pct =
+                /* decimal, not integer: CONVERT(integer, 50.99) = 50, so a genuine 50.1-50.99% majority was truncated to exactly 50 and failed the '> 50' test below, mislabeling the query 'Spread' */
+                CONVERT
+                (
+                    decimal(5, 1),
+                    100.0 * tb.executions /
+                    SUM(tb.executions) OVER (PARTITION BY tb.query_hash)
+                )
+        FROM #hi_time_buckets AS tb
+    ) AS pcts
+    GROUP BY
+        pcts.query_hash;
+
+    /*Step 5: Wait stats (SQL 2017+ only, two-stage approach)*/
+    IF
+    (
+        @new = 1
+    AND @query_store_waits_enabled = 1
+    )
+    BEGIN
+        /*Stage 1: Dynamic SQL populates staging table*/
+        SELECT
+            @current_table = 'inserting #hi_wait_staging',
+            @sql = @isolation_level;
+
+        IF @troubleshoot_performance = 1
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @troubleshoot_insert,
+              N'@current_table nvarchar(100)',
+                @current_table;
+
+            SET STATISTICS XML ON;
+        END;
+
+        SELECT
+            @sql += N'
+SELECT
+    qsq.query_hash,
+    qsws.wait_category_desc,
+    total_wait_ms =
+        SUM(qsws.total_query_wait_time_ms),
+    rn =
+        ROW_NUMBER() OVER
+        (
+            PARTITION BY qsq.query_hash
+            ORDER BY SUM(qsws.total_query_wait_time_ms) DESC, qsws.wait_category_desc
+        )
+FROM ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+    ON qsws.plan_id = qsp.plan_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsp.query_id = qsq.query_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+    ON qsws.runtime_stats_interval_id = qsrsi.runtime_stats_interval_id
+JOIN #hi_interesting AS i
+    ON qsq.query_hash = i.query_hash
+WHERE qsrsi.start_time >= @start_date
+AND   qsrsi.start_time <  @end_date
+GROUP BY
+    qsq.query_hash,
+    qsws.wait_category_desc
+OPTION(RECOMPILE);' + @nc10;
+
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        INSERT
+            #hi_wait_staging WITH (TABLOCK)
+        (
+            query_hash,
+            wait_category_desc,
+            total_wait_ms,
+            rn
+        )
+        EXECUTE sys.sp_executesql
+            @sql,
+          N'@start_date datetimeoffset(7),
+            @end_date datetimeoffset(7)',
+            @start_date,
+            @end_date;
+
+        IF @troubleshoot_performance = 1
+        BEGIN
+            SET STATISTICS XML OFF;
+
+            EXECUTE sys.sp_executesql
+                @troubleshoot_update,
+              N'@current_table nvarchar(100)',
+                @current_table;
+
+            EXECUTE sys.sp_executesql
+                @troubleshoot_info,
+              N'@sql nvarchar(max),
+                @current_table nvarchar(100)',
+                @sql,
+                @current_table;
+        END;
+
+        /*Stage 2: Aggregate top 3 waits per hash (static SQL, XML PATH)*/
+        INSERT
+            #hi_query_waits WITH (TABLOCK)
+        (
+            query_hash,
+            top_waits
+        )
+        SELECT
+            ws.query_hash,
+            top_waits =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ws2.wait_category_desc +
+                            N' (' +
+                            CONVERT(nvarchar(20), CONVERT(bigint, ws2.total_wait_ms)) +
+                            N' ms)'
+                        FROM #hi_wait_staging AS ws2
+                        WHERE ws2.query_hash = ws.query_hash
+                        AND   ws2.rn <= 3
+                        ORDER BY
+                            ws2.rn
+                        FOR
+                            XML PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+        FROM
+        (
+            SELECT DISTINCT
+                ws.query_hash
+            FROM #hi_wait_staging AS ws
+        ) AS ws;
+    END; /*End wait stats*/
+
+    /*Step 5b: Query identifiers (plan and object IDs)*/
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
+SELECT DISTINCT
+    qsq.query_hash,
+    qsp.plan_id,
+    qsp.last_execution_time
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+    ON qsq.query_id = qsp.query_id
+JOIN #hi_interesting AS i
+    ON qsq.query_hash = i.query_hash
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_id_staging_plans WITH (TABLOCK)
+    (
+        query_hash,
+        plan_id,
+        last_execution_time
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
+SELECT DISTINCT
+    qsq.query_hash,
+    qsq.object_id
+FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+JOIN #hi_interesting AS i
+    ON qsq.query_hash = i.query_hash
+WHERE qsq.object_id > 0
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_id_staging_objects WITH (TABLOCK)
+    (
+        query_hash,
+        object_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    /*Stage 2: Aggregate IDs with XML PATH (static SQL)*/
+    INSERT
+        #hi_query_identifiers WITH (TABLOCK)
+    (
+        query_hash,
+        query_id_list,
+        plan_id_list,
+        object_name
+    )
+    SELECT
+        i.query_hash,
+        query_id_list =
+            STUFF
+            (
+                (
+                    SELECT DISTINCT
+                        N', ' +
+                        CONVERT(nvarchar(20), sq.query_id)
+                    FROM #hi_id_staging_queries AS sq
+                    WHERE sq.query_hash = i.query_hash
+                    ORDER BY
+                        N', ' +
+                        CONVERT(nvarchar(20), sq.query_id)
+                    FOR
+                        XML PATH(N''),
+                        TYPE
+                ).value(N'./text()[1]', N'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        plan_id_list =
+            STUFF
+            (
+                (
+                    SELECT DISTINCT
+                        N', ' +
+                        CONVERT(nvarchar(20), sp.plan_id)
+                    FROM #hi_id_staging_plans AS sp
+                    WHERE sp.query_hash = i.query_hash
+                    ORDER BY
+                        N', ' +
+                        CONVERT(nvarchar(20), sp.plan_id)
+                    FOR
+                        XML PATH(N''),
+                        TYPE
+                ).value(N'./text()[1]', N'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        object_name =
+            ISNULL
+            (
+                QUOTENAME
+                (
+                    OBJECT_SCHEMA_NAME
+                    (
+                        (
+                            SELECT TOP (1)
+                                so.object_id
+                            FROM #hi_id_staging_objects AS so
+                            WHERE so.query_hash = i.query_hash
+                            ORDER BY
+                                so.object_id
+                        ),
+                        @database_id
+                    )
+                ) +
+                N'.' +
+                QUOTENAME
+                (
+                    OBJECT_NAME
+                    (
+                        (
+                            SELECT TOP (1)
+                                so.object_id
+                            FROM #hi_id_staging_objects AS so
+                            WHERE so.query_hash = i.query_hash
+                            ORDER BY
+                                so.object_id
+                        ),
+                        @database_id
+                    )
+                ),
+                CASE
+                    WHEN EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM #hi_id_staging_objects AS so
+                        WHERE so.query_hash = i.query_hash
+                    )
+                    THEN N'Unknown object_id'
+                    ELSE N'Adhoc'
+                END
+            )
+    FROM #hi_interesting AS i;
+
+    /*Step 5c: Workload concentration summary*/
+    DECLARE
+        @hi_max_pct decimal(5, 1);
+
+    SELECT
+        @hi_max_pct =
+            MAX(v.pct)
+    FROM
+    (
+        SELECT
+            pct = SUM(CONVERT(decimal(5, 1), s.cpu_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+
+        UNION ALL
+
+        SELECT
+            pct = SUM(CONVERT(decimal(5, 1), s.duration_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+
+        UNION ALL
+
+        SELECT
+            pct = SUM(CONVERT(decimal(5, 1), s.reads_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+
+        UNION ALL
+
+        SELECT
+            pct = SUM(CONVERT(decimal(5, 1), s.writes_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+
+        UNION ALL
+
+        SELECT
+            pct = SUM(CONVERT(decimal(5, 1), s.memory_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+
+        UNION ALL
+
+        SELECT
+            pct = SUM(CONVERT(float, s.executions_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+
+        UNION ALL
+
+        SELECT
+            pct = SUM(CONVERT(decimal(5, 1), s.tempdb_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+
+        UNION ALL
+
+        SELECT
+            pct = SUM(CONVERT(decimal(5, 1), s.rows_share))
+        FROM #hi_scored AS s
+        JOIN #hi_interesting AS i
+            ON s.query_hash = i.query_hash
+    ) AS v (pct);
+
+    SELECT
+        total_query_hashes =
+            (SELECT COUNT_BIG(*) FROM #hi_query_stats),
+        surfaced_query_hashes =
+            (SELECT COUNT_BIG(*) FROM #hi_interesting),
+        top_n_cpu_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(decimal(5, 1), s.cpu_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        top_n_duration_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(decimal(5, 1), s.duration_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        top_n_reads_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(decimal(5, 1), s.reads_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        top_n_writes_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(decimal(5, 1), s.writes_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        top_n_memory_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(decimal(5, 1), s.memory_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        top_n_executions_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(float, s.executions_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        top_n_tempdb_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(decimal(5, 1), s.tempdb_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        top_n_rows_pct =
+            CONVERT
+            (
+                decimal(5, 1),
+                ISNULL
+                (
+                    (
+                        SELECT
+                            SUM(CONVERT(decimal(5, 1), s.rows_share))
+                        FROM #hi_scored AS s
+                        JOIN #hi_interesting AS i
+                            ON s.query_hash = i.query_hash
+                    ),
+                    0
+                )
+            ),
+        workload_profile =
+            CASE
+                WHEN @hi_max_pct >= 50
+                    THEN N'Concentrated'
+                WHEN @hi_max_pct >= 25
+                    THEN N'Moderate'
+                ELSE N'Flat'
+            END,
+        recommendation =
+            CASE
+                WHEN @hi_max_pct >= 50
+                    THEN N'Tune the surfaced queries for the most impact.'
+                WHEN @hi_max_pct >= 25
+                    THEN N'Some outliers, but a significant long tail. Tune surfaced queries, then investigate hash sprawl from missing schema prefixes, RECOMPILE hints, or temp table patterns.'
+                ELSE N'No dominant queries. Look for forced parameterization opportunities, missing schema prefixes (dbo.Proc vs Proc), temp table patterns causing recompilation, or RECOMPILE hints generating unique plans.'
+            END;
+
+    /*Step 6: Assemble output (static SQL, no plans yet)*/
+    SELECT
+        @current_table = 'inserting #hi_output',
+        @sql = N'';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    INSERT
+        #hi_output WITH (TABLOCK)
+    (
+        primary_window,
+        object_name,
+        query_sql_text,
+        top_waits,
+        query_hash,
+        query_count,
+        plan_count,
+        query_id_list,
+        plan_id_list,
+        impact_score,
+        high_signals,
+        total_executions,
+        cpu_share,
+        duration_share,
+        physical_reads_share,
+        writes_share,
+        memory_share,
+        executions_share,
+        tempdb_share,
+        rows_share,
+        diagnostics,
+        volatile_metrics,
+        resource_metrics,
+        total_cpu_ms,
+        total_duration_ms,
+        total_physical_reads_mb,
+        total_writes_mb,
+        total_memory_mb,
+        total_tempdb_mb,
+        total_rows,
+        max_dop
+    )
+    SELECT
+        pw.primary_window,
+        qi.object_name,
+        rt.query_sql_text,
+        top_waits =
+            CASE
+                WHEN @new = 1
+                 AND @query_store_waits_enabled = 1
+                THEN qw.top_waits
+            END,
+        s.query_hash,
+        /*
+        query_count and plan_count are the all-time number of distinct
+        query_ids and plans for this query_hash (matching query_id_list
+        and plan_id_list), not just the ones active in the analyzed
+        window. The #hi_query_stats counts only cover window-active
+        query_ids and plans, which under-counts here; #hi_query_stats.
+        plan_count is still used below for the window-scoped plan
+        instability diagnostics.
+        */
+        query_count =
+        (
+            SELECT
+                COUNT_BIG(DISTINCT sq.query_id)
+            FROM #hi_id_staging_queries AS sq
+            WHERE sq.query_hash = s.query_hash
+        ),
+        plan_count =
+        (
+            SELECT
+                COUNT_BIG(DISTINCT sp.plan_id)
+            FROM #hi_id_staging_plans AS sp
+            WHERE sp.query_hash = s.query_hash
+        ),
+        qi.query_id_list,
+        qi.plan_id_list,
+        impact_score =
+            CONVERT
+            (
+                decimal(4, 2),
+                (
+                    ISNULL(s.cpu_pctl, 0) +
+                    ISNULL(s.duration_pctl, 0) +
+                    ISNULL(s.reads_pctl, 0) +
+                    ISNULL(s.writes_pctl, 0) +
+                    ISNULL(s.memory_pctl, 0) +
+                    ISNULL(s.executions_pctl, 0) +
+                    ISNULL(s.tempdb_pctl, 0) +
+                    ISNULL(s.rows_pctl, 0)
+                ) /
+                NULLIF
+                (
+                    CASE WHEN s.cpu_pctl        IS NOT NULL THEN 1 ELSE 0 END +
+                    CASE WHEN s.duration_pctl   IS NOT NULL THEN 1 ELSE 0 END +
+                    CASE WHEN s.reads_pctl      IS NOT NULL THEN 1 ELSE 0 END +
+                    CASE WHEN s.writes_pctl     IS NOT NULL THEN 1 ELSE 0 END +
+                    CASE WHEN s.memory_pctl     IS NOT NULL THEN 1 ELSE 0 END +
+                    CASE WHEN s.executions_pctl IS NOT NULL THEN 1 ELSE 0 END +
+                    CASE WHEN s.tempdb_pctl     IS NOT NULL THEN 1 ELSE 0 END +
+                    CASE WHEN s.rows_pctl       IS NOT NULL THEN 1 ELSE 0 END,
+                    0
+                )
+            ),
+        high_signals =
+            STUFF
+            (
+                ISNULL(N', ' + CASE WHEN s.cpu_pctl        >= 0.80 THEN N'cpu' END, N'') +
+                ISNULL(N', ' + CASE WHEN s.duration_pctl   >= 0.80 THEN N'duration' END, N'') +
+                ISNULL(N', ' + CASE WHEN s.reads_pctl      >= 0.80 THEN N'physical reads' END, N'') +
+                ISNULL(N', ' + CASE WHEN s.writes_pctl     >= 0.80 THEN N'writes' END, N'') +
+                ISNULL(N', ' + CASE WHEN s.memory_pctl     >= 0.80 THEN N'memory' END, N'') +
+                ISNULL(N', ' + CASE WHEN s.executions_pctl >= 0.80 THEN N'executions' END, N'') +
+                ISNULL(N', ' + CASE WHEN s.tempdb_pctl     >= 0.80 THEN N'tempdb' END, N'') +
+                ISNULL(N', ' + CASE WHEN s.rows_pctl       >= 0.80 THEN N'rows' END, N''),
+                1,
+                2,
+                N''
+            ),
+        s.total_executions,
+        s.cpu_share,
+        s.duration_share,
+        physical_reads_share =
+            s.reads_share,
+        s.writes_share,
+        s.memory_share,
+        s.executions_share,
+        s.tempdb_share,
+        s.rows_share,
+        diagnostics =
+            STUFF
+            (
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN s.avg_duration_ms > s.avg_cpu_ms * 5
+                         AND s.avg_duration_ms > 100
+                        THEN N'wait time (dur/cpu=' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, s.avg_duration_ms / NULLIF(s.avg_cpu_ms, 0.001))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN s.plan_count = 1
+                         AND s.max_cpu_ms > 100
+                         AND (s.max_cpu_ms - s.min_cpu_ms) /
+                             NULLIF(s.avg_cpu_ms, 0) > 10
+                        THEN N'param sensitive (1 plan, cpu ' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, (s.max_cpu_ms - s.min_cpu_ms) / NULLIF(s.avg_cpu_ms, 0))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN s.plan_count > 1
+                         AND s.total_executions / s.plan_count < 5
+                         AND rt.query_sql_text NOT LIKE N'%RECOMPILE%'
+                        THEN N'plan instability (' +
+                             CONVERT(nvarchar(10), s.plan_count) +
+                             N' plans)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        /*
+                        The per-exec floor keeps this from firing as
+                        "spills/spools (0.0 MB/exec)" when a huge execution
+                        count carries a few stray KB of writes.
+                        */
+                        WHEN s.total_writes_mb / NULLIF(s.total_executions, 0) >= 1
+                         AND rt.query_sql_text NOT LIKE N'%INSERT%'
+                         AND rt.query_sql_text NOT LIKE N'%UPDATE%'
+                         AND rt.query_sql_text NOT LIKE N'%DELETE%'
+                         AND rt.query_sql_text NOT LIKE N'%MERGE%'
+                         AND rt.query_sql_text NOT LIKE N'%INTO%'
+                        THEN N'spills/spools (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(decimal(10, 1), s.total_writes_mb / NULLIF(s.total_executions, 0))
+                             ) +
+                             N' MB/exec)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN s.max_dop > 1
+                         AND s.avg_duration_ms > 0
+                        THEN N'parallel efficiency (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT
+                                 (
+                                     decimal(5, 1),
+                                     IIF
+                                     (
+                                         (CONVERT(float, s.avg_cpu_ms) / s.avg_duration_ms - 1.0) /
+                                         (s.max_dop - 1.0) * 100.0 > 100.0,
+                                         100.0,
+                                         IIF
+                                         (
+                                             (CONVERT(float, s.avg_cpu_ms) / s.avg_duration_ms - 1.0) /
+                                             (s.max_dop - 1.0) * 100.0 < 0.0,
+                                             0.0,
+                                             (CONVERT(float, s.avg_cpu_ms) / s.avg_duration_ms - 1.0) /
+                                             (s.max_dop - 1.0) * 100.0
+                                         )
+                                     )
+                                 )
+                             ) +
+                             N'% @ DOP ' +
+                             CONVERT(nvarchar(10), s.max_dop) +
+                             N')'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN (s.max_duration_ms - s.min_duration_ms) /
+                             NULLIF(s.avg_duration_ms, 0) > 10
+                         AND s.max_duration_ms > 1000
+                         AND (s.max_cpu_ms - s.min_cpu_ms) /
+                             NULLIF(s.avg_cpu_ms, 0) < 3
+                        THEN N'intermittent waits (duration ' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, (s.max_duration_ms - s.min_duration_ms) / NULLIF(s.avg_duration_ms, 0))
+                             ) +
+                             N'x, cpu ' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(decimal(5, 1), (s.max_cpu_ms - s.min_cpu_ms) / NULLIF(s.avg_cpu_ms, 0))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN s.total_executions < 10
+                         AND (s.cpu_share > 5
+                          OR  s.duration_share > 5)
+                        THEN N'rare but expensive (' +
+                             CONVERT(nvarchar(20), s.total_executions) +
+                             N' execs, ' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT
+                                 (
+                                     decimal(5, 1),
+                                     IIF(s.cpu_share > s.duration_share, s.cpu_share, s.duration_share)
+                                 )
+                             ) +
+                             N'% share)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN s.query_count > 10
+                        THEN N'adhoc bloat (' +
+                             CONVERT(nvarchar(20), s.query_count) +
+                             N' variants)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN s.avg_physical_reads_mb > 50
+                        THEN N'scan heavy (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(decimal(10, 1), s.avg_physical_reads_mb)
+                             ) +
+                             N' MB/exec)'
+                    END,
+                    N''
+                ),
+                1,
+                3,
+                N''
+            ),
+        volatile_metrics =
+            STUFF
+            (
+                ISNULL
+                (
+                    N', ' +
+                    CASE
+                        WHEN s.max_cpu_ms > 100
+                         AND (s.max_cpu_ms - s.min_cpu_ms) /
+                             NULLIF(s.avg_cpu_ms, 0) > 10
+                        THEN N'cpu (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, (s.max_cpu_ms - s.min_cpu_ms) / NULLIF(s.avg_cpu_ms, 0))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N', ' +
+                    CASE
+                        WHEN s.max_duration_ms > 1000
+                         AND (s.max_duration_ms - s.min_duration_ms) /
+                             NULLIF(s.avg_duration_ms, 0) > 10
+                        THEN N'duration (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, (s.max_duration_ms - s.min_duration_ms) / NULLIF(s.avg_duration_ms, 0))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N', ' +
+                    CASE
+                        WHEN s.max_physical_reads_mb > 1
+                         AND (s.max_physical_reads_mb - s.min_physical_reads_mb) /
+                             NULLIF(s.avg_physical_reads_mb, 0) > 10
+                        THEN N'physical reads (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, (s.max_physical_reads_mb - s.min_physical_reads_mb) / NULLIF(s.avg_physical_reads_mb, 0))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N', ' +
+                    CASE
+                        WHEN s.max_writes_mb > 1
+                         AND (s.max_writes_mb - s.min_writes_mb) /
+                             NULLIF(s.avg_writes_mb, 0) > 10
+                        THEN N'writes (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, (s.max_writes_mb - s.min_writes_mb) / NULLIF(s.avg_writes_mb, 0))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N', ' +
+                    CASE
+                        WHEN s.max_memory_mb > 1
+                         AND (s.max_memory_mb - s.min_memory_mb) /
+                             NULLIF(s.avg_memory_mb, 0) > 10
+                        THEN N'memory (' +
+                             CONVERT
+                             (
+                                 nvarchar(20),
+                                 CONVERT(integer, (s.max_memory_mb - s.min_memory_mb) / NULLIF(s.avg_memory_mb, 0))
+                             ) +
+                             N'x)'
+                    END,
+                    N''
+                ),
+                1,
+                2,
+                N''
+            ),
+        resource_metrics =
+        (
+            SELECT
+                [cpu/@total_ms]            = s.total_cpu_ms,
+                [cpu/@avg_ms]              = s.avg_cpu_ms,
+                [cpu/@min_ms]              = s.min_cpu_ms,
+                [cpu/@max_ms]              = s.max_cpu_ms,
+                [duration/@total_ms]       = s.total_duration_ms,
+                [duration/@avg_ms]         = s.avg_duration_ms,
+                [duration/@min_ms]         = s.min_duration_ms,
+                [duration/@max_ms]         = s.max_duration_ms,
+                [physical_reads/@total_mb] = s.total_physical_reads_mb,
+                [physical_reads/@avg_mb]   = s.avg_physical_reads_mb,
+                [physical_reads/@min_mb]   = s.min_physical_reads_mb,
+                [physical_reads/@max_mb]   = s.max_physical_reads_mb,
+                [writes/@total_mb]         = s.total_writes_mb,
+                [writes/@avg_mb]           = s.avg_writes_mb,
+                [writes/@min_mb]           = s.min_writes_mb,
+                [writes/@max_mb]           = s.max_writes_mb,
+                [memory/@total_mb]         = s.total_memory_mb,
+                [memory/@avg_mb]           = s.avg_memory_mb,
+                [memory/@min_mb]           = s.min_memory_mb,
+                [memory/@max_mb]           = s.max_memory_mb,
+                [tempdb/@total_mb]         = s.total_tempdb_mb,
+                [tempdb/@avg_mb]           = s.avg_tempdb_mb,
+                [executions/@total]        = s.total_executions,
+                [rows/@total]              = s.total_rows,
+                [rows/@avg]                = s.avg_rows,
+                [parallelism/@max_dop]     = s.max_dop
+            FOR
+                XML
+                PATH(N'metrics'),
+                TYPE
+        ),
+        s.total_cpu_ms,
+        s.total_duration_ms,
+        s.total_physical_reads_mb,
+        s.total_writes_mb,
+        s.total_memory_mb,
+        s.total_tempdb_mb,
+        s.total_rows,
+        s.max_dop
+    FROM #hi_scored AS s
+    JOIN #hi_interesting AS i
+        ON s.query_hash = i.query_hash
+    LEFT JOIN #hi_representative_text AS rt
+        ON  s.query_hash = rt.query_hash
+        AND rt.rn = 1
+    LEFT JOIN #hi_query_identifiers AS qi
+        ON s.query_hash = qi.query_hash
+    LEFT JOIN #hi_primary_window AS pw
+        ON s.query_hash = pw.query_hash
+    LEFT JOIN #hi_query_waits AS qw
+        ON s.query_hash = qw.query_hash
+    WHERE
+        (
+            ISNULL(s.cpu_pctl, 0) +
+            ISNULL(s.duration_pctl, 0) +
+            ISNULL(s.reads_pctl, 0) +
+            ISNULL(s.writes_pctl, 0) +
+            ISNULL(s.memory_pctl, 0) +
+            ISNULL(s.executions_pctl, 0) +
+            ISNULL(s.tempdb_pctl, 0) +
+            ISNULL(s.rows_pctl, 0)
+        ) /
+        NULLIF
+        (
+            CASE WHEN s.cpu_pctl        IS NOT NULL THEN 1 ELSE 0 END +
+            CASE WHEN s.duration_pctl   IS NOT NULL THEN 1 ELSE 0 END +
+            CASE WHEN s.reads_pctl      IS NOT NULL THEN 1 ELSE 0 END +
+            CASE WHEN s.writes_pctl     IS NOT NULL THEN 1 ELSE 0 END +
+            CASE WHEN s.memory_pctl     IS NOT NULL THEN 1 ELSE 0 END +
+            CASE WHEN s.executions_pctl IS NOT NULL THEN 1 ELSE 0 END +
+            CASE WHEN s.tempdb_pctl     IS NOT NULL THEN 1 ELSE 0 END +
+            CASE WHEN s.rows_pctl       IS NOT NULL THEN 1 ELSE 0 END,
+            0
+        ) >= 0.50;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+    END;
+
+    /*
+    Step 6b: The latest plan per output query hash, read in one pass.
+    The latest plan_id comes from the staging table, so only the
+    picked plans are read and decompressed. An apply per output row in
+    the final select sorted every staged plan of the hash with its
+    plan text to find the latest one, and could read the in-memory
+    part of sys.query_store_plan again for every row. The final select
+    cannot take OPTION(HASH JOIN) because of its query_sql_text subquery.
+    */
+    SELECT
+        @current_table = 'inserting #hi_plans',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    lp.query_hash,
+    qsp.query_plan
+FROM
+(
+    SELECT
+        sp.query_hash,
+        sp.plan_id,
+        n =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY
+                    sp.query_hash
+                ORDER BY
+                    sp.last_execution_time DESC,
+                    sp.plan_id DESC
+            )
+    FROM #hi_id_staging_plans AS sp
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #hi_output AS o
+        WHERE o.query_hash = sp.query_hash
+    )
+) AS lp
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+  ON qsp.plan_id = lp.plan_id
+WHERE lp.n = 1
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #hi_plans WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 7: Final output with plans*/
+    SELECT
+        @current_table = 'selecting high impact results',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    database_name =
+        @database_name,
+    start_date =
+        ' +
+        CASE
+            WHEN @timezone IS NOT NULL
+            THEN N'@start_date AT TIME ZONE @timezone'
+            ELSE N'SWITCHOFFSET(@start_date, @utc_offset_string)'
+        END + N',
+    end_date =
+        ' +
+        CASE
+            WHEN @timezone IS NOT NULL
+            THEN N'@end_date AT TIME ZONE @timezone'
+            ELSE N'SWITCHOFFSET(@end_date, @utc_offset_string)'
+        END + N',
+    o.primary_window,
+    o.object_name,
+    query_sql_text =
+        (
+             SELECT
+                 [processing-instruction(query)] =
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                         o.query_sql_text COLLATE Latin1_General_BIN2,
+                     NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
+                     NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
+                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N'''')
+             FOR XML
+                 PATH(N''''),
+                 TYPE
+        ),
+    query_plan =
+        TRY_CONVERT(xml, qp.query_plan),
+    ' +
+    CASE
+        WHEN @new = 1
+         AND @query_store_waits_enabled = 1
+        THEN N'o.top_waits,
+    '
+        ELSE N''
+    END + N'o.query_hash,
+    o.query_count,
+    o.plan_count,
+    o.query_id_list,
+    o.plan_id_list,
+    o.impact_score,
+    o.high_signals,
+    o.total_executions,
+    o.cpu_share,
+    o.duration_share,
+    o.physical_reads_share,
+    o.writes_share,
+    o.memory_share,
+    o.executions_share,
+    o.tempdb_share,
+    o.rows_share,
+    o.total_cpu_ms,
+    o.total_duration_ms,
+    o.total_physical_reads_mb,
+    o.total_writes_mb,
+    o.total_memory_mb,
+    o.total_tempdb_mb,
+    o.total_rows,
+    o.max_dop,
+    o.diagnostics,
+    o.volatile_metrics,
+    o.resource_metrics
+FROM #hi_output AS o
+LEFT JOIN #hi_plans AS qp
+  ON qp.query_hash = o.query_hash
+' +
+    CASE
+        WHEN @primary_window IS NULL
+        THEN N''
+        WHEN LOWER(@primary_window) LIKE N'b%'
+        THEN N'WHERE o.primary_window LIKE N''Business%''' + @nc10
+        WHEN LOWER(@primary_window) LIKE N'o%'
+        THEN N'WHERE o.primary_window LIKE N''Off-hours%''' + @nc10
+        WHEN LOWER(@primary_window) LIKE N'w%'
+        THEN N'WHERE o.primary_window LIKE N''Weekend%''' + @nc10
+        ELSE N''
+    END + N'ORDER BY
+    o.impact_score DESC,
+    ' +
+    CASE LOWER(@sort_order)
+        WHEN 'duration'       THEN N'o.duration_share'
+        WHEN 'physical reads' THEN N'o.physical_reads_share'
+        WHEN 'writes'         THEN N'o.writes_share'
+        WHEN 'memory'         THEN N'o.memory_share'
+        WHEN 'executions'     THEN N'o.executions_share'
+        ELSE N'o.cpu_share'
+    END + N' DESC,
+    o.query_hash
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@database_name sysname,
+        @start_date datetimeoffset(7),
+        @end_date datetimeoffset(7),
+        @utc_offset_string varchar(6),
+        @timezone sysname',
+        @database_name,
+        @start_date,
+        @end_date,
+        @utc_offset_string,
+        @timezone;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Exit: go to DEBUG dump or return*/
+    IF @debug = 1
+    BEGIN
+        GOTO DEBUG;
+    END;
+    ELSE
+    BEGIN
+        RETURN;
+    END;
+END; /*End @find_high_impact*/
+
+/*
+Find parameter sensitive queries: plan shapes (query_hash + query_plan_hash)
+whose runtime metrics swing wildly across executions of the same plan.
+Groups every plan_id that compiled to the same shape, computes a proper
+execution-weighted coefficient of variation from the stdev columns, and
+ranks shapes by how unpredictable the @sort_order metric is.
+*/
+IF @find_parameter_sensitive = 1
+BEGIN
+    /*Create temp tables for parameter sensitivity analysis*/
+    CREATE TABLE
+        #ps_intervals
+    (
+        runtime_stats_interval_id bigint NOT NULL
+            PRIMARY KEY CLUSTERED
+    );
+
+    CREATE TABLE
+        #ps_shape_stats
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        query_count bigint NOT NULL,
+        plan_count bigint NOT NULL,
+        last_execution_time datetimeoffset(7) NULL,
+        total_executions bigint NOT NULL,
+        aborted_executions bigint NOT NULL,
+        exception_executions bigint NOT NULL,
+        total_cpu_ms decimal(38, 6) NULL,
+        min_cpu_ms decimal(38, 6) NULL,
+        avg_cpu_ms decimal(38, 6) NULL,
+        max_cpu_ms decimal(38, 6) NULL,
+        cpu_volatility decimal(19, 4) NULL,
+        total_duration_ms decimal(38, 6) NULL,
+        min_duration_ms decimal(38, 6) NULL,
+        avg_duration_ms decimal(38, 6) NULL,
+        max_duration_ms decimal(38, 6) NULL,
+        duration_volatility decimal(19, 4) NULL,
+        min_rows bigint NULL,
+        avg_rows decimal(38, 6) NULL,
+        max_rows bigint NULL,
+        rows_volatility decimal(19, 4) NULL,
+        min_memory_mb decimal(38, 6) NULL,
+        avg_memory_mb decimal(38, 6) NULL,
+        max_memory_mb decimal(38, 6) NULL,
+        memory_volatility decimal(19, 4) NULL,
+        min_physical_reads_mb decimal(38, 6) NULL,
+        avg_physical_reads_mb decimal(38, 6) NULL,
+        max_physical_reads_mb decimal(38, 6) NULL,
+        physical_reads_volatility decimal(19, 4) NULL,
+        min_writes_mb decimal(38, 6) NULL,
+        avg_writes_mb decimal(38, 6) NULL,
+        max_writes_mb decimal(38, 6) NULL,
+        writes_volatility decimal(19, 4) NULL,
+        min_tempdb_mb decimal(38, 6) NULL,
+        avg_tempdb_mb decimal(38, 6) NULL,
+        max_tempdb_mb decimal(38, 6) NULL,
+        tempdb_volatility decimal(19, 4) NULL,
+        max_dop bigint NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    CREATE TABLE
+        #ps_query_rollup
+    (
+        query_hash binary(8) NOT NULL
+            PRIMARY KEY CLUSTERED,
+        shape_count bigint NOT NULL,
+        min_shape_avg_cpu_ms decimal(38, 6) NULL,
+        max_shape_avg_cpu_ms decimal(38, 6) NULL
+    );
+
+    CREATE TABLE
+        #ps_interesting
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    CREATE TABLE
+        #ps_id_staging
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        query_id bigint NOT NULL,
+        plan_id bigint NOT NULL,
+        query_text_id bigint NOT NULL,
+        last_execution_time datetimeoffset(7) NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash, query_id, plan_id)
+    );
+
+    CREATE TABLE
+        #ps_representative_text
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        query_sql_text nvarchar(max) NULL,
+        rn bigint NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    CREATE TABLE
+        #ps_plans
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        query_plan nvarchar(max) NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    CREATE TABLE
+        #ps_object_staging
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        object_id integer NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash, object_id)
+    );
+
+    CREATE TABLE
+        #ps_wait_staging
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        wait_category_desc nvarchar(60) NOT NULL,
+        total_wait_ms decimal(38, 6) NOT NULL,
+        rn bigint NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash, rn)
+    );
+
+    CREATE TABLE
+        #ps_shape_waits
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        top_waits nvarchar(max) NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    CREATE TABLE
+        #ps_variant_flags
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        has_variants bit NOT NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    CREATE TABLE
+        #ps_identifiers
+    (
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        query_id_list nvarchar(max) NULL,
+        plan_id_list nvarchar(max) NULL,
+        object_name nvarchar(500) NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    CREATE TABLE
+        #ps_output
+    (
+        object_name nvarchar(500) NULL,
+        query_sql_text nvarchar(max) NULL,
+        top_waits nvarchar(max) NULL,
+        query_hash binary(8) NOT NULL,
+        query_plan_hash binary(8) NOT NULL,
+        query_count bigint NOT NULL,
+        plan_count bigint NOT NULL,
+        shapes_for_query_hash bigint NOT NULL,
+        query_id_list nvarchar(max) NULL,
+        plan_id_list nvarchar(max) NULL,
+        ranked_on nvarchar(40) NOT NULL,
+        volatility_score decimal(19, 4) NULL,
+        signals nvarchar(4000) NULL,
+        total_executions bigint NOT NULL,
+        aborted_executions bigint NOT NULL,
+        exception_executions bigint NOT NULL,
+        min_cpu_ms decimal(38, 6) NULL,
+        avg_cpu_ms decimal(38, 6) NULL,
+        max_cpu_ms decimal(38, 6) NULL,
+        cpu_volatility decimal(19, 4) NULL,
+        min_duration_ms decimal(38, 6) NULL,
+        avg_duration_ms decimal(38, 6) NULL,
+        max_duration_ms decimal(38, 6) NULL,
+        duration_volatility decimal(19, 4) NULL,
+        min_rows bigint NULL,
+        avg_rows decimal(38, 6) NULL,
+        max_rows bigint NULL,
+        rows_volatility decimal(19, 4) NULL,
+        last_execution_time datetimeoffset(7) NULL,
+        variance_metrics xml NULL,
+        sort_value float NULL,
+        PRIMARY KEY CLUSTERED
+            (query_hash, query_plan_hash)
+    );
+
+    /*
+    Local knobs: minimum executions for variance to mean anything,
+    and which metric's volatility ranks the results
+    */
+    DECLARE
+        @ps_min_executions bigint =
+            ISNULL(@execution_count, 2),
+        @ps_rank_metric nvarchar(20) =
+            CASE
+                WHEN @sort_order IN
+                     (
+                         'duration',
+                         'physical reads',
+                         'writes',
+                         'memory',
+                         'rows'
+                     )
+                THEN @sort_order
+                WHEN @sort_order = 'tempdb'
+                 AND @new = 1
+                THEN @sort_order
+                ELSE N'cpu'
+            END;
+
+    /*
+    The hash-based include and ignore lists apply in this mode, because
+    plan shapes are keyed by the same columns (query_hash + query_plan_hash).
+    The main filter-processing section is never reached from here (this mode
+    returns at the end of its block), so the lists are parsed locally with
+    the same splitter. The id-based lists and text filters do not apply:
+    shapes aggregate across query and plan ids.
+    */
+    IF
+    (
+       @include_query_hashes IS NOT NULL
+    OR @ignore_query_hashes  IS NOT NULL
+    OR @include_plan_hashes  IS NOT NULL
+    OR @ignore_plan_hashes   IS NOT NULL
+    )
+    BEGIN
+        SELECT
+            @include_query_hashes =
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                LTRIM(RTRIM(@include_query_hashes)),
+                CHAR(10), N' '), CHAR(13), N' '),
+                NCHAR(10), N' '), NCHAR(13), N' '),
+                NCHAR(9), N' '),
+            @ignore_query_hashes =
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                LTRIM(RTRIM(@ignore_query_hashes)),
+                CHAR(10), N' '), CHAR(13), N' '),
+                NCHAR(10), N' '), NCHAR(13), N' '),
+                NCHAR(9), N' '),
+            @include_plan_hashes =
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                LTRIM(RTRIM(@include_plan_hashes)),
+                CHAR(10), N' '), CHAR(13), N' '),
+                NCHAR(10), N' '), NCHAR(13), N' '),
+                NCHAR(9), N' '),
+            @ignore_plan_hashes =
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                LTRIM(RTRIM(@ignore_plan_hashes)),
+                CHAR(10), N' '), CHAR(13), N' '),
+                NCHAR(10), N' '), NCHAR(13), N' '),
+                NCHAR(9), N' ');
+
+        IF @include_query_hashes IS NOT NULL
+        BEGIN
+            INSERT
+                #include_query_hashes WITH (TABLOCK)
+            (
+                query_hash_s
+            )
+            EXECUTE sys.sp_executesql
+                @string_split_strings,
+              N'@ids nvarchar(4000)',
+                @include_query_hashes;
+        END;
+
+        IF @ignore_query_hashes IS NOT NULL
+        BEGIN
+            INSERT
+                #ignore_query_hashes WITH (TABLOCK)
+            (
+                query_hash_s
+            )
+            EXECUTE sys.sp_executesql
+                @string_split_strings,
+              N'@ids nvarchar(4000)',
+                @ignore_query_hashes;
+        END;
+
+        IF @include_plan_hashes IS NOT NULL
+        BEGIN
+            INSERT
+                #include_plan_hashes WITH (TABLOCK)
+            (
+                plan_hash_s
+            )
+            EXECUTE sys.sp_executesql
+                @string_split_strings,
+              N'@ids nvarchar(4000)',
+                @include_plan_hashes;
+        END;
+
+        IF @ignore_plan_hashes IS NOT NULL
+        BEGIN
+            INSERT
+                #ignore_plan_hashes WITH (TABLOCK)
+            (
+                plan_hash_s
+            )
+            EXECUTE sys.sp_executesql
+                @string_split_strings,
+              N'@ids nvarchar(4000)',
+                @ignore_plan_hashes;
+        END;
+    END;
+
+    /*Step 1a: Stage interval IDs for the time window*/
+    SELECT
+        @current_table = 'inserting #ps_intervals',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    qsrsi.runtime_stats_interval_id
+FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats_interval AS qsrsi
+WHERE qsrsi.start_time >= @start_date
+AND   qsrsi.start_time <  @end_date
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #ps_intervals WITH (TABLOCK)
+    (
+        runtime_stats_interval_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7)',
+        @start_date,
+        @end_date;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*
+    Step 1b: Aggregate runtime stats to plan shape level.
+    Only regular executions (execution_type = 0) feed the statistics,
+    because aborted executions have truncated metrics that poison
+    min/max and stdev; they get counted separately instead.
+    The variance combination is the standard execution-weighted
+    formula: combined variance = SUM(n * (stdev^2 + avg^2)) / SUM(n)
+    minus the square of the combined average, computed in float
+    because the native microsecond values squared overflow decimals.
+    */
+    SELECT
+        @current_table = 'inserting #ps_shape_stats',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    x.query_hash,
+    x.query_plan_hash,
+    x.query_count,
+    x.plan_count,
+    x.last_execution_time,
+    total_executions = x.n,
+    x.aborted_executions,
+    x.exception_executions,
+    total_cpu_ms =
+        CONVERT(decimal(38, 6), x.cpu_sum / 1000.0),
+    min_cpu_ms =
+        CONVERT(decimal(38, 6), x.cpu_min / 1000.0),
+    avg_cpu_ms =
+        CONVERT(decimal(38, 6), x.cpu_sum / v.n_float / 1000.0),
+    max_cpu_ms =
+        CONVERT(decimal(38, 6), x.cpu_max / 1000.0),
+    cpu_volatility =
+        CONVERT
+        (
+            decimal(19, 4),
+            SQRT
+            (
+                CASE
+                    WHEN (x.cpu_ex2 / v.n_float) - POWER(x.cpu_sum / v.n_float, 2) < 0
+                    THEN 0
+                    ELSE (x.cpu_ex2 / v.n_float) - POWER(x.cpu_sum / v.n_float, 2)
+                END
+            ) /
+            NULLIF(x.cpu_sum / v.n_float, 0)
+        ),
+    total_duration_ms =
+        CONVERT(decimal(38, 6), x.duration_sum / 1000.0),
+    min_duration_ms =
+        CONVERT(decimal(38, 6), x.duration_min / 1000.0),
+    avg_duration_ms =
+        CONVERT(decimal(38, 6), x.duration_sum / v.n_float / 1000.0),
+    max_duration_ms =
+        CONVERT(decimal(38, 6), x.duration_max / 1000.0),
+    duration_volatility =
+        CONVERT
+        (
+            decimal(19, 4),
+            SQRT
+            (
+                CASE
+                    WHEN (x.duration_ex2 / v.n_float) - POWER(x.duration_sum / v.n_float, 2) < 0
+                    THEN 0
+                    ELSE (x.duration_ex2 / v.n_float) - POWER(x.duration_sum / v.n_float, 2)
+                END
+            ) /
+            NULLIF(x.duration_sum / v.n_float, 0)
+        ),
+    min_rows =
+        CONVERT(bigint, x.rows_min),
+    avg_rows =
+        CONVERT(decimal(38, 6), x.rows_sum / v.n_float),
+    max_rows =
+        CONVERT(bigint, x.rows_max),
+    rows_volatility =
+        CONVERT
+        (
+            decimal(19, 4),
+            SQRT
+            (
+                CASE
+                    WHEN (x.rows_ex2 / v.n_float) - POWER(x.rows_sum / v.n_float, 2) < 0
+                    THEN 0
+                    ELSE (x.rows_ex2 / v.n_float) - POWER(x.rows_sum / v.n_float, 2)
+                END
+            ) /
+            NULLIF(x.rows_sum / v.n_float, 0)
+        ),
+    min_memory_mb =
+        CONVERT(decimal(38, 6), x.memory_min * 8.0 / 1024.0),
+    avg_memory_mb =
+        CONVERT(decimal(38, 6), x.memory_sum / v.n_float * 8.0 / 1024.0),
+    max_memory_mb =
+        CONVERT(decimal(38, 6), x.memory_max * 8.0 / 1024.0),
+    memory_volatility =
+        CONVERT
+        (
+            decimal(19, 4),
+            SQRT
+            (
+                CASE
+                    WHEN (x.memory_ex2 / v.n_float) - POWER(x.memory_sum / v.n_float, 2) < 0
+                    THEN 0
+                    ELSE (x.memory_ex2 / v.n_float) - POWER(x.memory_sum / v.n_float, 2)
+                END
+            ) /
+            NULLIF(x.memory_sum / v.n_float, 0)
+        ),
+    min_physical_reads_mb =
+        CONVERT(decimal(38, 6), x.physical_reads_min * 8.0 / 1024.0),
+    avg_physical_reads_mb =
+        CONVERT(decimal(38, 6), x.physical_reads_sum / v.n_float * 8.0 / 1024.0),
+    max_physical_reads_mb =
+        CONVERT(decimal(38, 6), x.physical_reads_max * 8.0 / 1024.0),
+    physical_reads_volatility =
+        CONVERT
+        (
+            decimal(19, 4),
+            SQRT
+            (
+                CASE
+                    WHEN (x.physical_reads_ex2 / v.n_float) - POWER(x.physical_reads_sum / v.n_float, 2) < 0
+                    THEN 0
+                    ELSE (x.physical_reads_ex2 / v.n_float) - POWER(x.physical_reads_sum / v.n_float, 2)
+                END
+            ) /
+            NULLIF(x.physical_reads_sum / v.n_float, 0)
+        ),
+    min_writes_mb =
+        CONVERT(decimal(38, 6), x.writes_min * 8.0 / 1024.0),
+    avg_writes_mb =
+        CONVERT(decimal(38, 6), x.writes_sum / v.n_float * 8.0 / 1024.0),
+    max_writes_mb =
+        CONVERT(decimal(38, 6), x.writes_max * 8.0 / 1024.0),
+    writes_volatility =
+        CONVERT
+        (
+            decimal(19, 4),
+            SQRT
+            (
+                CASE
+                    WHEN (x.writes_ex2 / v.n_float) - POWER(x.writes_sum / v.n_float, 2) < 0
+                    THEN 0
+                    ELSE (x.writes_ex2 / v.n_float) - POWER(x.writes_sum / v.n_float, 2)
+                END
+            ) /
+            NULLIF(x.writes_sum / v.n_float, 0)
+        ),
+    min_tempdb_mb =
+        CONVERT(decimal(38, 6), x.tempdb_min * 8.0 / 1024.0),
+    avg_tempdb_mb =
+        CONVERT(decimal(38, 6), x.tempdb_sum / v.n_float * 8.0 / 1024.0),
+    max_tempdb_mb =
+        CONVERT(decimal(38, 6), x.tempdb_max * 8.0 / 1024.0),
+    tempdb_volatility =
+        CONVERT
+        (
+            decimal(19, 4),
+            SQRT
+            (
+                CASE
+                    WHEN (x.tempdb_ex2 / v.n_float) - POWER(x.tempdb_sum / v.n_float, 2) < 0
+                    THEN 0
+                    ELSE (x.tempdb_ex2 / v.n_float) - POWER(x.tempdb_sum / v.n_float, 2)
+                END
+            ) /
+            NULLIF(x.tempdb_sum / v.n_float, 0)
+        ),
+    x.max_dop
+FROM
+(
+    SELECT
+        qsq.query_hash,
+        qsp.query_plan_hash,
+        query_count =
+            COUNT_BIG(DISTINCT CASE WHEN qsrs.execution_type = 0 THEN qsp.query_id END),
+        plan_count =
+            COUNT_BIG(DISTINCT CASE WHEN qsrs.execution_type = 0 THEN qsp.plan_id END),
+        last_execution_time =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.last_execution_time END),
+        n =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions ELSE 0 END),
+        aborted_executions =
+            SUM(CASE WHEN qsrs.execution_type = 3 THEN qsrs.count_executions ELSE 0 END),
+        exception_executions =
+            SUM(CASE WHEN qsrs.execution_type = 4 THEN qsrs.count_executions ELSE 0 END),
+        cpu_sum =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_cpu_time * qsrs.count_executions END),
+        cpu_ex2 =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_cpu_time * qsrs.stdev_cpu_time + qsrs.avg_cpu_time * qsrs.avg_cpu_time) END),
+        cpu_min =
+            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_cpu_time END),
+        cpu_max =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_cpu_time END),
+        duration_sum =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_duration * qsrs.count_executions END),
+        duration_ex2 =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_duration * qsrs.stdev_duration + qsrs.avg_duration * qsrs.avg_duration) END),
+        duration_min =
+            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_duration END),
+        duration_max =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_duration END),
+        rows_sum =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_rowcount * qsrs.count_executions END),
+        rows_ex2 =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_rowcount * qsrs.stdev_rowcount + qsrs.avg_rowcount * qsrs.avg_rowcount) END),
+        rows_min =
+            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_rowcount END),
+        rows_max =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_rowcount END),
+        memory_sum =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_query_max_used_memory * qsrs.count_executions END),
+        memory_ex2 =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_query_max_used_memory * qsrs.stdev_query_max_used_memory + qsrs.avg_query_max_used_memory * qsrs.avg_query_max_used_memory) END),
+        memory_min =
+            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_query_max_used_memory END),
+        memory_max =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_query_max_used_memory END),
+        physical_reads_sum =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_physical_io_reads * qsrs.count_executions END),
+        physical_reads_ex2 =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_physical_io_reads * qsrs.stdev_physical_io_reads + qsrs.avg_physical_io_reads * qsrs.avg_physical_io_reads) END),
+        physical_reads_min =
+            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_physical_io_reads END),
+        physical_reads_max =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_physical_io_reads END),
+        writes_sum =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_logical_io_writes * qsrs.count_executions END),
+        writes_ex2 =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_logical_io_writes * qsrs.stdev_logical_io_writes + qsrs.avg_logical_io_writes * qsrs.avg_logical_io_writes) END),
+        writes_min =
+            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_logical_io_writes END),
+        writes_max =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_logical_io_writes END),' +
+    CASE
+        WHEN @new = 1
+        THEN N'
+        tempdb_sum =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.avg_tempdb_space_used * qsrs.count_executions END),
+        tempdb_ex2 =
+            SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions * (qsrs.stdev_tempdb_space_used * qsrs.stdev_tempdb_space_used + qsrs.avg_tempdb_space_used * qsrs.avg_tempdb_space_used) END),
+        tempdb_min =
+            MIN(CASE WHEN qsrs.execution_type = 0 THEN qsrs.min_tempdb_space_used END),
+        tempdb_max =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_tempdb_space_used END),'
+        ELSE N'
+        /*NULL, not 0: a zero would render in variance_metrics as a real
+          measurement of no tempdb use, when the truth is the columns
+          do not exist before 2017. NULL attributes drop out of the XML.*/
+        tempdb_sum =
+            CONVERT(float, NULL),
+        tempdb_ex2 =
+            CONVERT(float, NULL),
+        tempdb_min =
+            CONVERT(float, NULL),
+        tempdb_max =
+            CONVERT(float, NULL),'
+    END + N'
+        max_dop =
+            MAX(CASE WHEN qsrs.execution_type = 0 THEN qsrs.max_dop END)
+    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+        ON qsp.plan_id = qsrs.plan_id
+    JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+        ON qsq.query_id = qsp.query_id
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #ps_intervals AS pi
+        WHERE pi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+    )
+    GROUP BY
+        qsq.query_hash,
+        qsp.query_plan_hash
+    HAVING
+        SUM(CASE WHEN qsrs.execution_type = 0 THEN qsrs.count_executions ELSE 0 END) > 0
+) AS x
+CROSS APPLY
+(
+    VALUES
+        (CONVERT(float, x.n))
+) AS v (n_float)
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #ps_shape_stats WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan_hash,
+        query_count,
+        plan_count,
+        last_execution_time,
+        total_executions,
+        aborted_executions,
+        exception_executions,
+        total_cpu_ms,
+        min_cpu_ms,
+        avg_cpu_ms,
+        max_cpu_ms,
+        cpu_volatility,
+        total_duration_ms,
+        min_duration_ms,
+        avg_duration_ms,
+        max_duration_ms,
+        duration_volatility,
+        min_rows,
+        avg_rows,
+        max_rows,
+        rows_volatility,
+        min_memory_mb,
+        avg_memory_mb,
+        max_memory_mb,
+        memory_volatility,
+        min_physical_reads_mb,
+        avg_physical_reads_mb,
+        max_physical_reads_mb,
+        physical_reads_volatility,
+        min_writes_mb,
+        avg_writes_mb,
+        max_writes_mb,
+        writes_volatility,
+        min_tempdb_mb,
+        avg_tempdb_mb,
+        max_tempdb_mb,
+        tempdb_volatility,
+        max_dop
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 2: Roll up shape counts and average divergence per query_hash (static SQL)*/
+    INSERT
+        #ps_query_rollup WITH (TABLOCK)
+    (
+        query_hash,
+        shape_count,
+        min_shape_avg_cpu_ms,
+        max_shape_avg_cpu_ms
+    )
+    SELECT
+        ps.query_hash,
+        shape_count =
+            COUNT_BIG(*),
+        min_shape_avg_cpu_ms =
+            MIN(ps.avg_cpu_ms),
+        max_shape_avg_cpu_ms =
+            MAX(ps.avg_cpu_ms)
+    FROM #ps_shape_stats AS ps
+    GROUP BY
+        ps.query_hash;
+
+    /*
+    Step 3: Pick the top N shapes by the volatility of the ranking metric,
+    weighted by the log of the total work the shape did in the window.
+    The coefficient of variation alone is scale-blind: a 3ms query that
+    sometimes hits 60ms would outrank a 2 second query that sometimes hits
+    40 seconds. On a quiet system where every shape is tiny the weight is
+    nearly uniform and ranking stays effectively pure volatility; on a busy
+    system a shape has to be both volatile and expensive to make the cut.
+    The noise floors keep trivia out: a shape must have enough executions
+    for variance to mean anything, and must have done a measurable amount
+    of work at least once. @duration_ms takes over the work floor when set.
+    The hash-based include and ignore lists filter here, before the top-N.
+    */
+    INSERT
+        #ps_interesting WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan_hash
+    )
+    SELECT TOP (@top)
+        ps.query_hash,
+        ps.query_plan_hash
+    FROM #ps_shape_stats AS ps
+    WHERE ps.total_executions >= @ps_min_executions
+    AND
+    (
+        (
+             @duration_ms IS NOT NULL
+         AND ps.max_duration_ms >= @duration_ms
+        )
+     OR
+        (
+             @duration_ms IS NULL
+         AND
+            (
+                ps.max_cpu_ms >= 10
+             OR ps.max_duration_ms >= 100
+            )
+        )
+    )
+    AND
+    (
+        NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #include_query_hashes AS iqh
+        )
+     OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM #include_query_hashes AS iqh
+            WHERE iqh.query_hash = ps.query_hash
+        )
+    )
+    AND
+    (
+        NOT EXISTS
+        (
+            SELECT
+                1/0
+            FROM #include_plan_hashes AS iph
+        )
+     OR EXISTS
+        (
+            SELECT
+                1/0
+            FROM #include_plan_hashes AS iph
+            WHERE iph.plan_hash = ps.query_plan_hash
+        )
+    )
+    AND NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #ignore_query_hashes AS igh
+        WHERE igh.query_hash = ps.query_hash
+    )
+    AND NOT EXISTS
+    (
+        SELECT
+            1/0
+        FROM #ignore_plan_hashes AS igp
+        WHERE igp.plan_hash = ps.query_plan_hash
+    )
+    ORDER BY
+        CASE @ps_rank_metric
+            WHEN N'duration' THEN ps.duration_volatility
+            WHEN N'physical reads' THEN ps.physical_reads_volatility
+            WHEN N'writes' THEN ps.writes_volatility
+            WHEN N'memory' THEN ps.memory_volatility
+            WHEN N'rows' THEN ps.rows_volatility
+            WHEN N'tempdb' THEN ps.tempdb_volatility
+            ELSE ps.cpu_volatility
+        END *
+        LOG10
+        (
+            10. +
+            ISNULL
+            (
+                CASE @ps_rank_metric
+                    WHEN N'duration' THEN ps.total_duration_ms
+                    WHEN N'physical reads' THEN ps.avg_physical_reads_mb * ps.total_executions
+                    WHEN N'writes' THEN ps.avg_writes_mb * ps.total_executions
+                    WHEN N'memory' THEN ps.avg_memory_mb * ps.total_executions
+                    WHEN N'rows' THEN ps.avg_rows * ps.total_executions
+                    WHEN N'tempdb' THEN ps.avg_tempdb_mb * ps.total_executions
+                    ELSE ps.total_cpu_ms
+                END,
+                0.
+            )
+        ) DESC,
+        ps.total_cpu_ms DESC,
+        ps.query_hash,
+        ps.query_plan_hash;
+
+    /*Step 3b: Shape volatility summary, returned before the details*/
+    SELECT
+        total_shapes =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM #ps_shape_stats AS ps
+            ),
+        shapes_past_floors =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM #ps_shape_stats AS ps
+                WHERE ps.total_executions >= @ps_min_executions
+                AND
+                (
+                    (
+                         @duration_ms IS NOT NULL
+                     AND ps.max_duration_ms >= @duration_ms
+                    )
+                 OR
+                    (
+                         @duration_ms IS NULL
+                     AND
+                        (
+                            ps.max_cpu_ms >= 10
+                         OR ps.max_duration_ms >= 100
+                        )
+                    )
+                )
+            ),
+        surfaced_shapes =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM #ps_interesting AS i
+            ),
+        multi_shape_query_hashes =
+            (
+                SELECT
+                    COUNT_BIG(*)
+                FROM #ps_query_rollup AS qr
+                WHERE qr.shape_count > 1
+            ),
+        wait_stats =
+            CASE
+                WHEN @new = 0
+                THEN N'top_waits is not available before SQL Server 2017; the column is omitted'
+                WHEN @query_store_waits_enabled = 0
+                THEN N'query store wait stats capture is off for this database; the top_waits column is omitted'
+                ELSE N'top_waits shows the top 3 wait categories per shape'
+            END,
+        ranked_on =
+            @ps_rank_metric + N' volatility, work-weighted';
+
+    /*
+    Step 4: Stage query and plan ids for the interesting shapes.
+    Window-scoped to regular executions so the id lists agree with
+    query_count and plan_count in the shape statistics.
+    */
+    SELECT
+        @current_table = 'inserting #ps_id_staging',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT DISTINCT
+    qsq.query_hash,
+    qsp.query_plan_hash,
+    qsp.query_id,
+    qsp.plan_id,
+    qsq.query_text_id,
+    qsp.last_execution_time
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = qsp.query_id
+JOIN #ps_interesting AS i
+    ON  i.query_hash = qsq.query_hash
+    AND i.query_plan_hash = qsp.query_plan_hash
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    JOIN #ps_intervals AS pi
+        ON pi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+    WHERE qsrs.plan_id = qsp.plan_id
+    AND   qsrs.execution_type = 0
+)
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #ps_id_staging WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan_hash,
+        query_id,
+        plan_id,
+        query_text_id,
+        last_execution_time
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*
+    Step 4b: Representative query text per shape (the most-executed query_id in the window).
+    query_text_id comes from the staging table, so this does not read
+    sys.query_store_query, whose in-memory part nested loops read again
+    for every staged row, about 14 ms each.
+    */
+    SELECT
+        @current_table = 'inserting #ps_representative_text',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    ranked.query_hash,
+    ranked.query_plan_hash,
+    qsqt.query_sql_text,
+    ranked.rn
+FROM
+(
+    SELECT
+        s.query_hash,
+        s.query_plan_hash,
+        s.query_text_id,
+        rn =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY
+                    s.query_hash,
+                    s.query_plan_hash
+                ORDER BY
+                    SUM(qsrs.count_executions) DESC,
+                    s.query_text_id
+            )
+    FROM #ps_id_staging AS s
+    JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+        ON qsrs.plan_id = s.plan_id
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #ps_intervals AS pi
+        WHERE pi.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+    )
+    AND qsrs.execution_type = 0
+    GROUP BY
+        s.query_hash,
+        s.query_plan_hash,
+        s.query_text_id
+) AS ranked
+JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+    ON qsqt.query_text_id = ranked.query_text_id
+WHERE ranked.rn = 1
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #ps_representative_text WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan_hash,
+        query_sql_text,
+        rn
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 4c: Object ids per shape, for module name resolution*/
+    SELECT
+        @sql = @isolation_level;
+
+    SELECT
+        @sql += N'
+SELECT DISTINCT
+    s.query_hash,
+    s.query_plan_hash,
+    qsq.object_id
+FROM #ps_id_staging AS s
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    ON qsq.query_id = s.query_id
+WHERE qsq.object_id > 0
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #ps_object_staging WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan_hash,
+        object_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    /*Step 5: Wait stats per shape (SQL 2017+ only, two-stage approach)*/
+    IF
+    (
+        @new = 1
+    AND @query_store_waits_enabled = 1
+    )
+    BEGIN
+        /*Stage 1: Dynamic SQL populates staging table*/
+        SELECT
+            @current_table = 'inserting #ps_wait_staging',
+            @sql = @isolation_level;
+
+        IF @troubleshoot_performance = 1
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @troubleshoot_insert,
+              N'@current_table nvarchar(100)',
+                @current_table;
+
+            SET STATISTICS XML ON;
+        END;
+
+        SELECT
+            @sql += N'
+SELECT
+    s.query_hash,
+    s.query_plan_hash,
+    qsws.wait_category_desc,
+    total_wait_ms =
+        SUM(qsws.total_query_wait_time_ms),
+    rn =
+        ROW_NUMBER() OVER
+        (
+            PARTITION BY
+                s.query_hash,
+                s.query_plan_hash
+            ORDER BY
+                SUM(qsws.total_query_wait_time_ms) DESC,
+                qsws.wait_category_desc
+        )
+FROM ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
+JOIN #ps_id_staging AS s
+    ON qsws.plan_id = s.plan_id
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #ps_intervals AS pi
+    WHERE pi.runtime_stats_interval_id = qsws.runtime_stats_interval_id
+)
+GROUP BY
+    s.query_hash,
+    s.query_plan_hash,
+    qsws.wait_category_desc
+OPTION(RECOMPILE);' + @nc10;
+
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        INSERT
+            #ps_wait_staging WITH (TABLOCK)
+        (
+            query_hash,
+            query_plan_hash,
+            wait_category_desc,
+            total_wait_ms,
+            rn
+        )
+        EXECUTE sys.sp_executesql
+            @sql;
+
+        IF @troubleshoot_performance = 1
+        BEGIN
+            SET STATISTICS XML OFF;
+
+            EXECUTE sys.sp_executesql
+                @troubleshoot_update,
+              N'@current_table nvarchar(100)',
+                @current_table;
+
+            EXECUTE sys.sp_executesql
+                @troubleshoot_info,
+              N'@sql nvarchar(max),
+                @current_table nvarchar(100)',
+                @sql,
+                @current_table;
+        END;
+
+        /*Stage 2: Aggregate top 3 waits per shape (static SQL, XML PATH)*/
+        INSERT
+            #ps_shape_waits WITH (TABLOCK)
+        (
+            query_hash,
+            query_plan_hash,
+            top_waits
+        )
+        SELECT
+            ws.query_hash,
+            ws.query_plan_hash,
+            top_waits =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' +
+                            ws2.wait_category_desc +
+                            N' (' +
+                            CONVERT(nvarchar(20), CONVERT(bigint, ws2.total_wait_ms)) +
+                            N' ms)'
+                        FROM #ps_wait_staging AS ws2
+                        WHERE ws2.query_hash = ws.query_hash
+                        AND   ws2.query_plan_hash = ws.query_plan_hash
+                        AND   ws2.rn <= 3
+                        ORDER BY
+                            ws2.rn
+                        FOR
+                            XML PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+        FROM
+        (
+            SELECT DISTINCT
+                ws.query_hash,
+                ws.query_plan_hash
+            FROM #ps_wait_staging AS ws
+        ) AS ws;
+    END; /*End wait stats*/
+
+    /*Step 5b: Flag shapes the Parameter Sensitive Plan feature already touched (SQL 2022+ only)*/
+    IF @sql_2022_views = 1
+    BEGIN
+        SELECT
+            @current_table = 'inserting #ps_variant_flags',
+            @sql = @isolation_level;
+
+        SELECT
+            @sql += N'
+SELECT DISTINCT
+    s.query_hash,
+    s.query_plan_hash,
+    has_variants =
+        CONVERT(bit, 1)
+FROM #ps_id_staging AS s
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+    WHERE qsqv.query_variant_query_id = s.query_id
+    OR    qsqv.parent_query_id = s.query_id
+)
+OPTION(RECOMPILE);' + @nc10;
+
+        IF @debug = 1
+        BEGIN
+            PRINT LEN(@sql);
+            PRINT @sql;
+        END;
+
+        INSERT
+            #ps_variant_flags WITH (TABLOCK)
+        (
+            query_hash,
+            query_plan_hash,
+            has_variants
+        )
+        EXECUTE sys.sp_executesql
+            @sql;
+    END; /*End variant flags*/
+
+    /*Step 5c: Aggregate ids with XML PATH and resolve object names (static SQL)*/
+    INSERT
+        #ps_identifiers WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan_hash,
+        query_id_list,
+        plan_id_list,
+        object_name
+    )
+    SELECT
+        i.query_hash,
+        i.query_plan_hash,
+        query_id_list =
+            STUFF
+            (
+                (
+                    SELECT DISTINCT
+                        N', ' +
+                        CONVERT(nvarchar(20), s.query_id)
+                    FROM #ps_id_staging AS s
+                    WHERE s.query_hash = i.query_hash
+                    AND   s.query_plan_hash = i.query_plan_hash
+                    ORDER BY
+                        N', ' +
+                        CONVERT(nvarchar(20), s.query_id)
+                    FOR
+                        XML PATH(N''),
+                        TYPE
+                ).value(N'./text()[1]', N'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        plan_id_list =
+            STUFF
+            (
+                (
+                    SELECT DISTINCT
+                        N', ' +
+                        CONVERT(nvarchar(20), s.plan_id)
+                    FROM #ps_id_staging AS s
+                    WHERE s.query_hash = i.query_hash
+                    AND   s.query_plan_hash = i.query_plan_hash
+                    ORDER BY
+                        N', ' +
+                        CONVERT(nvarchar(20), s.plan_id)
+                    FOR
+                        XML PATH(N''),
+                        TYPE
+                ).value(N'./text()[1]', N'nvarchar(max)'),
+                1,
+                2,
+                N''
+            ),
+        object_name =
+            ISNULL
+            (
+                QUOTENAME
+                (
+                    OBJECT_SCHEMA_NAME
+                    (
+                        (
+                            SELECT TOP (1)
+                                os.object_id
+                            FROM #ps_object_staging AS os
+                            WHERE os.query_hash = i.query_hash
+                            AND   os.query_plan_hash = i.query_plan_hash
+                            ORDER BY
+                                os.object_id
+                        ),
+                        @database_id
+                    )
+                ) +
+                N'.' +
+                QUOTENAME
+                (
+                    OBJECT_NAME
+                    (
+                        (
+                            SELECT TOP (1)
+                                os.object_id
+                            FROM #ps_object_staging AS os
+                            WHERE os.query_hash = i.query_hash
+                            AND   os.query_plan_hash = i.query_plan_hash
+                            ORDER BY
+                                os.object_id
+                        ),
+                        @database_id
+                    )
+                ),
+                CASE
+                    WHEN EXISTS
+                    (
+                        SELECT
+                            1/0
+                        FROM #ps_object_staging AS os
+                        WHERE os.query_hash = i.query_hash
+                        AND   os.query_plan_hash = i.query_plan_hash
+                    )
+                    THEN N'Unknown object_id'
+                    ELSE N'Adhoc'
+                END
+            )
+    FROM #ps_interesting AS i;
+
+    /*Step 6: Assemble output (static SQL, no plans yet)*/
+    SELECT
+        @current_table = 'inserting #ps_output',
+        @sql = N'';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    INSERT
+        #ps_output WITH (TABLOCK)
+    (
+        object_name,
+        query_sql_text,
+        top_waits,
+        query_hash,
+        query_plan_hash,
+        query_count,
+        plan_count,
+        shapes_for_query_hash,
+        query_id_list,
+        plan_id_list,
+        ranked_on,
+        volatility_score,
+        signals,
+        total_executions,
+        aborted_executions,
+        exception_executions,
+        min_cpu_ms,
+        avg_cpu_ms,
+        max_cpu_ms,
+        cpu_volatility,
+        min_duration_ms,
+        avg_duration_ms,
+        max_duration_ms,
+        duration_volatility,
+        min_rows,
+        avg_rows,
+        max_rows,
+        rows_volatility,
+        last_execution_time,
+        variance_metrics,
+        sort_value
+    )
+    SELECT
+        qi.object_name,
+        rt.query_sql_text,
+        top_waits =
+            CASE
+                WHEN @new = 1
+                 AND @query_store_waits_enabled = 1
+                THEN qw.top_waits
+            END,
+        ps.query_hash,
+        ps.query_plan_hash,
+        ps.query_count,
+        ps.plan_count,
+        shapes_for_query_hash =
+            ISNULL(qr.shape_count, 1),
+        qi.query_id_list,
+        qi.plan_id_list,
+        ranked_on =
+            @ps_rank_metric + N' volatility, work-weighted',
+        volatility_score =
+            CASE @ps_rank_metric
+                WHEN N'duration' THEN ps.duration_volatility
+                WHEN N'physical reads' THEN ps.physical_reads_volatility
+                WHEN N'writes' THEN ps.writes_volatility
+                WHEN N'memory' THEN ps.memory_volatility
+                WHEN N'rows' THEN ps.rows_volatility
+                WHEN N'tempdb' THEN ps.tempdb_volatility
+                ELSE ps.cpu_volatility
+            END,
+        signals =
+            STUFF
+            (
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN sw.cpu_ratio >= 20
+                         AND ps.max_cpu_ms >= 10
+                         AND sw.cpu_ratio >= sw.rows_ratio * 10
+                        THEN N'parameter sensitive (cpu ' +
+                             CASE
+                                 WHEN sw.cpu_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.cpu_ratio))
+                             END +
+                             N'x, rows ' +
+                             CASE
+                                 WHEN ps.max_rows = 0
+                                 THEN N'flat'
+                                 WHEN sw.rows_ratio > 9999.
+                                 THEN N'9999+x'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.rows_ratio)) + N'x'
+                             END +
+                             N')'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN sw.rows_ratio >= 20
+                         AND sw.cpu_ratio <= sw.rows_ratio * 2
+                        THEN N'row driven (cpu ' +
+                             CASE
+                                 WHEN sw.cpu_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.cpu_ratio))
+                             END +
+                             N'x, rows ' +
+                             CASE
+                                 WHEN sw.rows_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.rows_ratio))
+                             END +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN sw.cpu_ratio >= 20
+                         AND ps.max_cpu_ms >= 10
+                         AND sw.cpu_ratio < sw.rows_ratio * 10
+                         AND
+                         (
+                              sw.rows_ratio < 20
+                           OR sw.cpu_ratio > sw.rows_ratio * 2
+                         )
+                        THEN N'mixed swings (cpu ' +
+                             CASE
+                                 WHEN sw.cpu_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.cpu_ratio))
+                             END +
+                             N'x, rows ' +
+                             CASE
+                                 WHEN sw.rows_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.rows_ratio))
+                             END +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN sw.duration_ratio >= 20
+                         AND ps.max_duration_ms >= 1000
+                         AND sw.cpu_ratio < 3
+                        THEN N'intermittent waits (duration ' +
+                             CASE
+                                 WHEN sw.duration_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.duration_ratio))
+                             END +
+                             N'x, cpu ' +
+                             CONVERT(nvarchar(20), CONVERT(decimal(5, 1), sw.cpu_ratio)) +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN sw.memory_ratio >= 10
+                         AND ps.max_memory_mb >= 8
+                        THEN N'memory grant swings (' +
+                             CASE
+                                 WHEN sw.memory_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.memory_ratio))
+                             END +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN sw.tempdb_ratio >= 10
+                         AND ps.max_tempdb_mb >= 8
+                        THEN N'tempdb swings (' +
+                             CASE
+                                 WHEN sw.tempdb_ratio > 9999.
+                                 THEN N'9999+'
+                                 ELSE CONVERT(nvarchar(20), CONVERT(bigint, sw.tempdb_ratio))
+                             END +
+                             N'x)'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN ps.aborted_executions > 0
+                        THEN N'timed out or cancelled ' +
+                             CONVERT(nvarchar(20), ps.aborted_executions) +
+                             N' times'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN ps.exception_executions > 0
+                        THEN N'errored ' +
+                             CONVERT(nvarchar(20), ps.exception_executions) +
+                             N' times'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN vf.has_variants = 1
+                        THEN N'psp variants involved'
+                    END,
+                    N''
+                ) +
+                ISNULL
+                (
+                    N' | ' +
+                    CASE
+                        WHEN qr.shape_count > 1
+                        THEN N'other plan shapes exist (' +
+                             CONVERT(nvarchar(20), qr.shape_count) +
+                             N' total, shape avg cpu ' +
+                             CONVERT(nvarchar(20), CONVERT(decimal(19, 1), qr.min_shape_avg_cpu_ms)) +
+                             N' to ' +
+                             CONVERT(nvarchar(20), CONVERT(decimal(19, 1), qr.max_shape_avg_cpu_ms)) +
+                             N' ms)'
+                    END,
+                    N''
+                ),
+                1,
+                3,
+                N''
+            ),
+        ps.total_executions,
+        ps.aborted_executions,
+        ps.exception_executions,
+        ps.min_cpu_ms,
+        ps.avg_cpu_ms,
+        ps.max_cpu_ms,
+        ps.cpu_volatility,
+        ps.min_duration_ms,
+        ps.avg_duration_ms,
+        ps.max_duration_ms,
+        ps.duration_volatility,
+        ps.min_rows,
+        ps.avg_rows,
+        ps.max_rows,
+        ps.rows_volatility,
+        ps.last_execution_time,
+        variance_metrics =
+        (
+            SELECT
+                [memory/@min_mb]              = ps.min_memory_mb,
+                [memory/@avg_mb]              = ps.avg_memory_mb,
+                [memory/@max_mb]              = ps.max_memory_mb,
+                [memory/@volatility]          = ps.memory_volatility,
+                [physical_reads/@min_mb]      = ps.min_physical_reads_mb,
+                [physical_reads/@avg_mb]      = ps.avg_physical_reads_mb,
+                [physical_reads/@max_mb]      = ps.max_physical_reads_mb,
+                [physical_reads/@volatility]  = ps.physical_reads_volatility,
+                [writes/@min_mb]              = ps.min_writes_mb,
+                [writes/@avg_mb]              = ps.avg_writes_mb,
+                [writes/@max_mb]              = ps.max_writes_mb,
+                [writes/@volatility]          = ps.writes_volatility,
+                [tempdb/@min_mb]              = ps.min_tempdb_mb,
+                [tempdb/@avg_mb]              = ps.avg_tempdb_mb,
+                [tempdb/@max_mb]              = ps.max_tempdb_mb,
+                [tempdb/@volatility]          = ps.tempdb_volatility,
+                [parallelism/@max_dop]        = ps.max_dop
+            FOR
+                XML
+                PATH(N'metrics'),
+                TYPE
+        ),
+        /*
+        The same work-weighted volatility expression that picked the top-N
+        in step 3, kept so the final result set presents in rank order.
+        volatility_score stays the raw coefficient of variation.
+        */
+        sort_value =
+            CASE @ps_rank_metric
+                WHEN N'duration' THEN ps.duration_volatility
+                WHEN N'physical reads' THEN ps.physical_reads_volatility
+                WHEN N'writes' THEN ps.writes_volatility
+                WHEN N'memory' THEN ps.memory_volatility
+                WHEN N'rows' THEN ps.rows_volatility
+                WHEN N'tempdb' THEN ps.tempdb_volatility
+                ELSE ps.cpu_volatility
+            END *
+            LOG10
+            (
+                10. +
+                ISNULL
+                (
+                    CASE @ps_rank_metric
+                        WHEN N'duration' THEN ps.total_duration_ms
+                        WHEN N'physical reads' THEN ps.avg_physical_reads_mb * ps.total_executions
+                        WHEN N'writes' THEN ps.avg_writes_mb * ps.total_executions
+                        WHEN N'memory' THEN ps.avg_memory_mb * ps.total_executions
+                        WHEN N'rows' THEN ps.avg_rows * ps.total_executions
+                        WHEN N'tempdb' THEN ps.avg_tempdb_mb * ps.total_executions
+                        ELSE ps.total_cpu_ms
+                    END,
+                    0.
+                )
+            )
+    FROM #ps_shape_stats AS ps
+    JOIN #ps_interesting AS i
+        ON  i.query_hash = ps.query_hash
+        AND i.query_plan_hash = ps.query_plan_hash
+    CROSS APPLY
+    (
+        /*
+        max/min ratios with clamped mins, not (max - min) / avg: when a
+        third of executions are slow, the average inflates and the swing
+        reads small even when max/min is four orders of magnitude apart,
+        which is exactly the case this mode exists to catch
+        */
+        VALUES
+            (
+                ps.max_cpu_ms /
+                    CASE
+                        WHEN ps.min_cpu_ms < 0.001
+                        THEN 0.001
+                        ELSE ps.min_cpu_ms
+                    END,
+                ps.max_duration_ms /
+                    CASE
+                        WHEN ps.min_duration_ms < 0.001
+                        THEN 0.001
+                        ELSE ps.min_duration_ms
+                    END,
+                CONVERT(decimal(38, 6), ps.max_rows) /
+                    CASE
+                        WHEN ps.min_rows < 1
+                        THEN 1
+                        ELSE ps.min_rows
+                    END,
+                ps.max_memory_mb /
+                    CASE
+                        WHEN ps.min_memory_mb < 0.001
+                        THEN 0.001
+                        ELSE ps.min_memory_mb
+                    END,
+                ps.max_tempdb_mb /
+                    CASE
+                        WHEN ps.min_tempdb_mb < 0.001
+                        THEN 0.001
+                        ELSE ps.min_tempdb_mb
+                    END
+            )
+    ) AS sw (cpu_ratio, duration_ratio, rows_ratio, memory_ratio, tempdb_ratio)
+    LEFT JOIN #ps_representative_text AS rt
+        ON  rt.query_hash = ps.query_hash
+        AND rt.query_plan_hash = ps.query_plan_hash
+        AND rt.rn = 1
+    LEFT JOIN #ps_identifiers AS qi
+        ON  qi.query_hash = ps.query_hash
+        AND qi.query_plan_hash = ps.query_plan_hash
+    LEFT JOIN #ps_shape_waits AS qw
+        ON  qw.query_hash = ps.query_hash
+        AND qw.query_plan_hash = ps.query_plan_hash
+    LEFT JOIN #ps_variant_flags AS vf
+        ON  vf.query_hash = ps.query_hash
+        AND vf.query_plan_hash = ps.query_plan_hash
+    LEFT JOIN #ps_query_rollup AS qr
+        ON qr.query_hash = ps.query_hash;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+    END;
+
+    /*
+    Step 6b: The latest plan per output shape, read in one pass.
+    The latest plan_id comes from the staging table, so only the
+    picked plans are read and decompressed. An apply per output row in
+    the final select read the in-memory part of sys.query_store_plan
+    again for every row, about 14 ms each, and the final select cannot
+    take OPTION(HASH JOIN) because of its query_sql_text subquery.
+    */
+    SELECT
+        @current_table = 'inserting #ps_plans',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    lp.query_hash,
+    lp.query_plan_hash,
+    qsp.query_plan
+FROM
+(
+    SELECT
+        s.query_hash,
+        s.query_plan_hash,
+        s.plan_id,
+        n =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY
+                    s.query_hash,
+                    s.query_plan_hash
+                ORDER BY
+                    s.last_execution_time DESC,
+                    s.plan_id DESC
+            )
+    FROM #ps_id_staging AS s
+    WHERE EXISTS
+    (
+        SELECT
+            1/0
+        FROM #ps_output AS o
+        WHERE o.query_hash = s.query_hash
+        AND   o.query_plan_hash = s.query_plan_hash
+    )
+) AS lp
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+  ON qsp.plan_id = lp.plan_id
+WHERE lp.n = 1
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #ps_plans WITH (TABLOCK)
+    (
+        query_hash,
+        query_plan_hash,
+        query_plan
+    )
+    EXECUTE sys.sp_executesql
+        @sql;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Step 7: Final output with plans*/
+    SELECT
+        @current_table = 'selecting parameter sensitivity results',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+SELECT
+    database_name =
+        @database_name,
+    start_date =
+        ' +
+        CASE
+            WHEN @timezone IS NOT NULL
+            THEN N'@start_date AT TIME ZONE @timezone'
+            ELSE N'SWITCHOFFSET(@start_date, @utc_offset_string)'
+        END + N',
+    end_date =
+        ' +
+        CASE
+            WHEN @timezone IS NOT NULL
+            THEN N'@end_date AT TIME ZONE @timezone'
+            ELSE N'SWITCHOFFSET(@end_date, @utc_offset_string)'
+        END + N',
+    o.object_name,
+    query_sql_text =
+        (
+             SELECT
+                 [processing-instruction(query)] =
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                     REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                         o.query_sql_text COLLATE Latin1_General_BIN2,
+                     NCHAR(31),N''?''),NCHAR(30),N''?''),NCHAR(29),N''?''),NCHAR(28),N''?''),NCHAR(27),N''?''),NCHAR(26),N''?''),NCHAR(25),N''?''),NCHAR(24),N''?''),NCHAR(23),N''?''),NCHAR(22),N''?''),
+                     NCHAR(21),N''?''),NCHAR(20),N''?''),NCHAR(19),N''?''),NCHAR(18),N''?''),NCHAR(17),N''?''),NCHAR(16),N''?''),NCHAR(15),N''?''),NCHAR(14),N''?''),NCHAR(12),N''?''),
+                     NCHAR(11),N''?''),NCHAR(8),N''?''),NCHAR(7),N''?''),NCHAR(6),N''?''),NCHAR(5),N''?''),NCHAR(4),N''?''),NCHAR(3),N''?''),NCHAR(2),N''?''),NCHAR(1),N''?''),NCHAR(0),N'''')
+             FOR XML
+                 PATH(N''''),
+                 TYPE
+        ),
+    query_plan =
+        TRY_CONVERT(xml, qp.query_plan),
+    ' +
+    CASE
+        WHEN @new = 1
+         AND @query_store_waits_enabled = 1
+        THEN N'o.top_waits,
+    '
+        ELSE N''
+    END + N'o.query_hash,
+    o.query_plan_hash,
+    o.query_count,
+    o.plan_count,
+    o.shapes_for_query_hash,
+    o.query_id_list,
+    o.plan_id_list,
+    o.ranked_on,
+    o.volatility_score,
+    o.signals,
+    o.total_executions,
+    o.aborted_executions,
+    o.exception_executions,
+    o.min_cpu_ms,
+    o.avg_cpu_ms,
+    o.max_cpu_ms,
+    o.cpu_volatility,
+    o.min_duration_ms,
+    o.avg_duration_ms,
+    o.max_duration_ms,
+    o.duration_volatility,
+    o.min_rows,
+    o.avg_rows,
+    o.max_rows,
+    o.rows_volatility,
+    last_execution_time =
+        ' +
+        CASE
+            WHEN @timezone IS NOT NULL
+            THEN N'o.last_execution_time AT TIME ZONE @timezone'
+            ELSE N'SWITCHOFFSET(o.last_execution_time, @utc_offset_string)'
+        END + N',
+    o.variance_metrics
+FROM #ps_output AS o
+LEFT JOIN #ps_plans AS qp
+  ON  qp.query_hash = o.query_hash
+  AND qp.query_plan_hash = o.query_plan_hash
+ORDER BY
+    o.sort_value DESC,
+    o.query_hash,
+    o.query_plan_hash
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+      N'@database_name sysname,
+        @start_date datetimeoffset(7),
+        @end_date datetimeoffset(7),
+        @utc_offset_string varchar(6),
+        @timezone sysname',
+        @database_name,
+        @start_date,
+        @end_date,
+        @utc_offset_string,
+        @timezone;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*Exit: go to DEBUG dump or return*/
+    IF @debug = 1
+    BEGIN
+        GOTO DEBUG;
+    END;
+    ELSE
+    BEGIN
+        RETURN;
+    END;
+END; /*End @find_parameter_sensitive*/
+
+/*
 Get filters ready, or whatever
 We're only going to pull some stuff from runtime stats and plans
 */
@@ -3932,16 +10516,18 @@ BEGIN
 END;
 
 /*Other filters*/
-IF @duration_ms IS NOT NULL
-BEGIN
-    SELECT
-        @where_clause += N'    AND   qsrs.avg_duration >= (@duration_ms * 1000.)' + @nc10;
-END;
-
 IF @execution_type_desc IS NOT NULL
 BEGIN
-    SELECT
-        @where_clause += N'    AND   qsrs.execution_type_desc = @execution_type_desc' + @nc10;
+    IF @execution_type_desc = N'failed'
+    BEGIN
+        SELECT
+            @where_clause += N'    AND   qsrs.execution_type_desc IN (N''aborted'', N''exception'')' + @nc10;
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            @where_clause += N'    AND   qsrs.execution_type_desc = @execution_type_desc' + @nc10;
+    END;
 END;
 
 IF @workdays = 1
@@ -3996,20 +10582,21 @@ BEGIN
                 @work_end_utc
             );
 
-    IF @df = 1
-    BEGIN
-       SELECT
-           @where_clause += N'AND   DATEPART(WEEKDAY, qsrs.last_execution_time) BETWEEN 1 AND 5' + @nc10;
-    END;/*df 1*/
-    ELSE IF @df = 7
-    BEGIN
-       SELECT
-           @where_clause += N'AND   DATEPART(WEEKDAY, qsrs.last_execution_time) BETWEEN 2 AND 6' + @nc10;
-    END;/*df 7*/
-    ELSE
-    BEGIN
-       RAISERROR('Warning: @workdays filter does not support @@DATEFIRST = %i, weekday filter skipped', 10, 1, @df) WITH NOWAIT;
-    END;
+    /*
+    Derive the weekday from the LOCAL execution time, not the raw UTC value, so
+    it stays consistent with the local work-hour window above: qsrs.last_execution_time
+    is UTC, so shift it back to local by -@utc_minutes_difference (embedded as a
+    literal because @utc_minutes_difference isn't in the shared @parameters list).
+    Without this, a query run on a local weekday morning that lands on the previous
+    UTC day (far-east time zones) was dropped as a weekend/wrong day.
+    DATEDIFF(DAY, 0, local) % 7 is @@DATEFIRST-independent (0 = Monday .. 4 = Friday,
+    since 1900-01-01 was a Monday), so one predicate covers every server instead of
+    only @@DATEFIRST 1 and 7 (the other values previously skipped the filter).
+    */
+    SELECT
+        @where_clause += N'AND   DATEDIFF(DAY, 0, DATEADD(MINUTE, ' +
+                         CONVERT(nvarchar(20), -1 * @utc_minutes_difference) +
+                         N', qsrs.last_execution_time)) % 7 BETWEEN 0 AND 4' + @nc10;
 
     IF  @work_start_utc IS NOT NULL
     AND @work_end_utc IS NOT NULL
@@ -4042,6 +10629,135 @@ N')' + @nc10;
 END; /*Final end*/
 
 /*
+@duration_ms filters plans, not intervals.
+A plan qualifies when any one of its runtime stats intervals in the
+time period meets @duration_ms. Every interval of a qualifying plan
+then counts, so its executions, totals and averages cover all of its
+runs. Filtering the intervals themselves dropped the fast runs of a
+plan before they were added up, which understated executions and
+totals and overstated averages.
+
+The interval filters built so far (time period, execution type, work
+hours) apply to the intervals that are looked at here. Plan level
+filters are added to @where_clause after this point.
+
+In regression mode, @where_clause is also used for the baseline time
+period, so a plan qualifies when it meets @duration_ms in either time
+period. Otherwise a plan that only ran in the baseline period could
+never qualify. The baseline version of the time period filter is made
+the same way @regression_where_clause is made further down.
+*/
+IF @duration_ms IS NOT NULL
+BEGIN
+    SELECT
+        @current_table = 'inserting #plan_ids_having_enough_duration',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+    SELECT
+        qsrs.plan_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    WHERE qsrs.avg_duration >= (@duration_ms * 1000.)
+    AND
+    (
+        (
+            1 = 1
+            ' + @where_clause + N'
+        )' +
+    CASE
+        WHEN @regression_mode = 1
+        THEN N'
+     OR (
+            1 = 1
+            ' +
+            REPLACE
+            (
+                REPLACE
+                (
+                    @where_clause,
+                    '@start_date',
+                    '@regression_baseline_start_date'
+                ),
+                '@end_date',
+                '@regression_baseline_end_date'
+            ) + N'
+        )'
+        ELSE N''
+    END
+    + N'
+    )
+    GROUP BY
+        qsrs.plan_id
+    OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #plan_ids_having_enough_duration
+    WITH
+        (TABLOCK)
+    (
+        plan_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+        @parameters,
+        @top,
+        @start_date,
+        @end_date,
+        @execution_count,
+        @duration_ms,
+        @execution_type_desc,
+        @database_id,
+        @queries_top,
+        @work_start_utc,
+        @work_end_utc,
+        @regression_baseline_start_date,
+        @regression_baseline_end_date;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    SELECT
+        @where_clause += N'    AND   EXISTS
+    (
+        SELECT
+            1/0
+        FROM #plan_ids_having_enough_duration AS enough_duration
+        WHERE enough_duration.plan_id = qsrs.plan_id
+    )' + @nc10;
+END;
+
+/*
 In this section we set up the filter if someone's searching for
 a single stored procedure in Query Store.
 */
@@ -4065,36 +10781,58 @@ BEGIN
         SET STATISTICS XML ON;
     END;
 
+    /*
+    Parameter Sensitive Plan variants are queries of their own, with
+    object_id 0. Their runtime stats are on the variant plans, so
+    the variants of the procedure's queries come along here.
+
+    The variants are a second branch of a UNION ALL rather than an
+    apply per query, so the hash join can read sys.query_store_plan
+    once. Nested loops read its in-memory part again for every query
+    of the procedure, about 14 ms each.
+    */
+    SELECT
+        @procedure_filter =
+            CASE
+                WHEN CHARINDEX(N'%', @procedure_name) = 0
+                THEN N'qsq.object_id = OBJECT_ID(@procedure_name_quoted)'
+                ELSE N'EXISTS
+    (
+        SELECT
+            1/0
+        FROM #procedure_object_ids AS poi
+        WHERE poi.[object_id] = qsq.[object_id]
+    )'
+            END;
+
     SELECT
         @sql += N'
 SELECT DISTINCT
     qsp.plan_id
-FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-   ON qsq.query_id = qsp.query_id
-WHERE ';
-
-IF CHARINDEX(N'%', @procedure_name) = 0
-BEGIN
-    SELECT
-        @sql += N'qsq.object_id = OBJECT_ID(@procedure_name_quoted)';
-END;
-
-IF CHARINDEX(N'%', @procedure_name) > 0
-BEGIN
-    SELECT
-        @sql += N'EXISTS
+FROM
 (
-     SELECT
-         1/0
-    FROM #procedure_object_ids AS poi
-    WHERE poi.[object_id] = qsq.[object_id]
-)';
-END;
+    SELECT
+        query_id = qsq.query_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    WHERE ' + @procedure_filter +
+    CASE
+        WHEN @sql_2022_views = 1
+        THEN N'
+
+    UNION ALL
 
     SELECT
-        @sql += N'
-OPTION(RECOMPILE);' + @nc10;
+        query_id = qsqv.query_variant_query_id
+    FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+    JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+      ON qsqv.parent_query_id = qsq.query_id
+    WHERE ' + @procedure_filter
+        ELSE N''
+    END + N'
+) AS q
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+  ON qsp.query_id = q.query_id
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -4111,7 +10849,7 @@ OPTION(RECOMPILE);' + @nc10;
     )
     EXECUTE sys.sp_executesql
         @sql,
-      N'@procedure_name_quoted sysname',
+      N'@procedure_name_quoted nvarchar(1024)', /* nvarchar(1024) to match the variable's declaration; sysname truncated a quoted 3-part name over 128 chars */
         @procedure_name_quoted;
 
     IF @troubleshoot_performance = 1
@@ -4162,21 +10900,39 @@ BEGIN
         SET STATISTICS XML ON;
     END;
 
+    /*
+    Parameter Sensitive Plan variants have object_id 0, so they
+    take the object_id of their parent query.
+
+    The hash join reads each view once. Nested loops read the
+    in-memory part of sys.query_store_plan again for every module
+    query, about 14 ms each.
+    */
     SELECT
         @sql += N'
 SELECT DISTINCT
     qsp.plan_id
 FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
 JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-  ON qsq.query_id = qsp.query_id
-WHERE qsq.object_id ' +
+  ON qsq.query_id = qsp.query_id' +
+    CASE
+        WHEN @sql_2022_views = 1
+        THEN N'
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+  ON qsqv.query_variant_query_id = qsq.query_id
+LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
+  ON qsq_parent.query_id = qsqv.parent_query_id
+WHERE ISNULL(qsq_parent.object_id, qsq.object_id) '
+        ELSE N'
+WHERE qsq.object_id '
+    END +
 CASE
     WHEN LOWER(@query_type) LIKE 'a%'
     THEN N'= 0'
     ELSE N'<> 0'
 END
 + N'
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -4274,10 +11030,11 @@ BEGIN
         /* Clean parameter value */
         SELECT
             @param_value =
-                REPLACE(REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                 LTRIM(RTRIM(@param_value)),
-                CHAR(10), N''), CHAR(13), N''),
-                NCHAR(10), N''), NCHAR(13), N'');
+                CHAR(10), N' '), CHAR(13), N' '),
+                NCHAR(10), N' '), NCHAR(13), N' '),
+                NCHAR(9), N' ');
 
         /* Log current operation if debugging */
         IF @debug = 1
@@ -4331,6 +11088,20 @@ BEGIN
             PRINT @dynamic_sql;
         END;
 
+        /* The error handler prints @sql, so point it at this statement and the list it splits */
+        SELECT
+            @sql =
+                N'/* @' + @param_name + N' = ' + @param_value + N' */' +
+                @split_sql;
+
+        /* Id lists hold numbers only, so name the bad value here rather than fail a conversion later */
+        IF  @data_type = N'bigint'
+        AND @param_value LIKE N'%[^0-9, ]%'
+        BEGIN
+            RAISERROR('@%s takes numbers separated by commas or spaces. You supplied: %s', 11, 1, @param_name, @param_value) WITH NOWAIT;
+            RETURN;
+        END;
+
         EXECUTE sys.sp_executesql
             @dynamic_sql,
           N'@split_sql nvarchar(max),
@@ -4361,7 +11132,12 @@ BEGIN
             SELECT
                 @current_table = 'inserting #include_plan_ids for ' + @param_name;
 
-            /* Build appropriate SQL based on parameter type */
+            /*
+            Build appropriate SQL based on parameter type.
+            The hash joins read each Query Store view once. Nested loops
+            read the in-memory part of a view again for every id in the
+            list, about 14 ms each.
+            */
             IF @param_name = 'include_query_ids'
             OR @param_name = 'ignore_query_ids'
             BEGIN
@@ -4384,7 +11160,7 @@ BEGIN
                               N'_query_ids AS iqi
                           WHERE iqi.query_id = qsp.query_id
                       )
-                OPTION(RECOMPILE);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
             END;
             ELSE
 
@@ -4417,7 +11193,7 @@ BEGIN
                                     WHERE iqh.query_hash = qsq.query_hash
                                 )
                       )
-                OPTION(RECOMPILE);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
             END;
             ELSE
 
@@ -4442,7 +11218,7 @@ BEGIN
                               END + N'_plan_hashes AS iph
                           WHERE iph.plan_hash = qsp.query_plan_hash
                       )
-                OPTION(RECOMPILE);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
             END;
             ELSE
 
@@ -4481,7 +11257,7 @@ BEGIN
                                         )
                               )
                       )
-                OPTION(RECOMPILE);' + @nc10;
+                OPTION(RECOMPILE, HASH JOIN);' + @nc10;
             END;
 
             /* Process secondary sql if defined */
@@ -4501,6 +11277,9 @@ BEGIN
                 BEGIN
                     PRINT @secondary_sql;
                 END;
+
+                SELECT
+                    @sql = @secondary_sql;
 
                 /* Insert into the correct target table based on include/ignore */
                 IF @is_include = 1
@@ -4910,6 +11689,36 @@ OPTION(RECOMPILE);' + @nc10;
        )' + @nc10;
 END;
 
+/*
+Text searches run under a binary collation, which is several times
+cheaper than a linguistic LIKE over query_sql_text. query_sql_text is
+SQL_Latin1_General_CP1_CI_AS whatever the database collation is, so
+a plain LIKE on it was always case-insensitive. Both sides are upper-cased
+first so the matches stay the same, and the search text is upper-cased
+under the column's collation, because a Turkish collation would turn
+i into a dotted capital I that the binary match can't find.
+*/
+IF
+(
+    @query_text_search IS NOT NULL
+ OR @query_text_search_not IS NOT NULL
+)
+BEGIN
+    SELECT
+        @text_search_column = N'UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2',
+        @text_search_open = N'UPPER(',
+        @text_search_close =
+            N' COLLATE SQL_Latin1_General_CP1_CI_AS) COLLATE Latin1_General_100_BIN2' +
+            CASE
+                /* A single quote as the escape character has to be doubled inside the literal */
+                WHEN @escape_brackets = 1
+                THEN N' ESCAPE ''' +
+                     REPLACE(UPPER(@escape_character COLLATE SQL_Latin1_General_CP1_CI_AS), N'''', N'''''') +
+                     N''''
+                ELSE N''
+            END;
+END;
+
 IF @query_text_search IS NOT NULL
 BEGIN
     IF
@@ -4944,15 +11753,17 @@ BEGIN
     END;
 
     /* If our query texts contains square brackets (common in Entity Framework queries), add a leading escape character to each bracket character */
+    /* The escape character itself is doubled first, or LIKE reads it as escaping the next character. When it is [, ] or _ the doubling already escapes that character, so it is not escaped again */
     IF @escape_brackets = 1
     BEGIN
         SELECT
             @query_text_search =
-                REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(
                     @query_text_search,
-                N'[', @escape_character + N'['),
-                N']', @escape_character + N']'),
-                N'_', @escape_character + N'_');
+                @escape_character, @escape_character + @escape_character),
+                N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
+                N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
+                N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
 
     SELECT
@@ -4986,22 +11797,11 @@ WHERE EXISTS
                       1/0
                   FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
                   WHERE qsqt.query_text_id = qsq.query_text_id
-                  AND   qsqt.query_sql_text LIKE @query_text_search
+                  AND   ' + @text_search_column + N' LIKE ' + @text_search_open + N'@query_text_search' + @text_search_close + N'
               )
       )';
 
-    /* If we are escaping bracket character in our query text search, add the ESCAPE clause and character to the LIKE subquery*/
-    IF @escape_brackets = 1
-    BEGIN
-        SELECT
-            @sql =
-                REPLACE
-                (
-                    @sql,
-                    N'@query_text_search',
-                    N'@query_text_search ESCAPE ''' + @escape_character + N''''
-                );
-    END;
+    /* @text_search_close carries the ESCAPE clause when @escape_brackets = 1 */
 
 /*If we're searching by a procedure name, limit the text search to it */
 IF
@@ -5104,15 +11904,17 @@ BEGIN
     END;
 
     /* If our query texts contains square brackets (common in Entity Framework queries), add a leading escape character to each bracket character */
+    /* The escape character itself is doubled first, or LIKE reads it as escaping the next character. When it is [, ] or _ the doubling already escapes that character, so it is not escaped again */
     IF @escape_brackets = 1
     BEGIN
         SELECT
             @query_text_search_not =
-                REPLACE(REPLACE(REPLACE(
+                REPLACE(REPLACE(REPLACE(REPLACE(
                     @query_text_search_not,
-                N'[', @escape_character + N'['),
-                N']', @escape_character + N']'),
-                N'_', @escape_character + N'_');
+                @escape_character, @escape_character + @escape_character),
+                N'[', CASE WHEN @escape_character = N'[' THEN N'[' ELSE @escape_character + N'[' END),
+                N']', CASE WHEN @escape_character = N']' THEN N']' ELSE @escape_character + N']' END),
+                N'_', CASE WHEN @escape_character = N'_' THEN N'_' ELSE @escape_character + N'_' END);
     END;
 
     SELECT
@@ -5146,22 +11948,11 @@ WHERE EXISTS
                       1/0
                   FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
                   WHERE qsqt.query_text_id = qsq.query_text_id
-                  AND   qsqt.query_sql_text LIKE @query_text_search_not
+                  AND   ' + @text_search_column + N' LIKE ' + @text_search_open + N'@query_text_search_not' + @text_search_close + N'
               )
       )';
 
-    /* If we are escaping bracket character in our query text search, add the ESCAPE clause and character to the LIKE subquery*/
-    IF @escape_brackets = 1
-    BEGIN
-        SELECT
-            @sql =
-                REPLACE
-                (
-                    @sql,
-                    N'@query_text_search_not',
-                    N'@query_text_search_not ESCAPE ''' + @escape_character + N''''
-                );
-    END;
+    /* @text_search_close carries the ESCAPE clause when @escape_brackets = 1 */
 
 /*If we're searching by a procedure name, limit the text search to it */
 IF
@@ -5250,12 +12041,48 @@ BEGIN
             SET STATISTICS XML ON;
         END;
 
+        /*
+        No TOP here: this is a filter, and @top applies after all of
+        the filters. A TOP here kept only the plans with the most of
+        this wait, so other filters could leave nothing behind.
+        */
         SELECT
             @sql += N'
-SELECT TOP (@top)
+SELECT
     qsws.plan_id
 FROM  ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
+/*
+Restricting waits to the runtime stats rows the date range
+qualifies keeps the filter from matching queries whose waits
+of this category happened entirely outside of it. Matches the
+date semantics of the main where clause and the wait sort
+order joins.
+In regression mode this table also filters the baseline time
+period, so a plan with waits of this category only in the
+baseline period has to qualify too.
+*/
+JOIN  ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+  ON  qsws.plan_id = qsrs.plan_id
+  AND qsws.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
+  AND qsws.execution_type = qsrs.execution_type
 WHERE 1 = 1
+AND
+(
+    (
+        qsrs.last_execution_time >= @start_date
+    AND qsrs.last_execution_time <  @end_date
+    )' +
+CASE
+    WHEN @regression_mode = 1
+    THEN N'
+ OR (
+        qsrs.last_execution_time >= @regression_baseline_start_date
+    AND qsrs.last_execution_time <  @regression_baseline_end_date
+    )'
+    ELSE N''
+END
++ N'
+)
 AND   qsws.wait_category = ' +
 CASE @wait_filter
      WHEN 'cpu' THEN N'1'
@@ -5279,9 +12106,7 @@ GROUP BY
     qsws.plan_id
 HAVING
     SUM(qsws.avg_query_wait_time_ms) > 0
-ORDER BY
-    SUM(qsws.avg_query_wait_time_ms) DESC
-OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
+OPTION(RECOMPILE);' + @nc10;
     END;
 
     IF @debug = 1
@@ -5299,8 +12124,14 @@ OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
     )
     EXECUTE sys.sp_executesql
         @sql,
-      N'@top bigint',
-        @top;
+      N'@start_date datetimeoffset(7),
+        @end_date datetimeoffset(7),
+        @regression_baseline_start_date datetimeoffset(7),
+        @regression_baseline_end_date datetimeoffset(7)',
+        @start_date,
+        @end_date,
+        @regression_baseline_start_date,
+        @regression_baseline_end_date;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -5348,29 +12179,47 @@ BEGIN
     SET STATISTICS XML ON;
 END;
 
+/*
+This matches the maintenance patterns directly, under a binary
+collation on upper-cased text, the same way the text search does.
+Nine NOT LIKEs on every query text under the column's linguistic
+collation took most of the run time of a default run on a big
+Query Store.
+
+The patterns that only look at the start of the text test the
+first 40 characters, which is not a max type. Every LIKE against
+the upper-cased nvarchar(max) text costs about as much as the
+upper-casing itself, so only the two patterns that can match past
+the start of the text look at all of it.
+*/
 SELECT
     @sql += N'
 SELECT DISTINCT
    qsp.plan_id
-FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-WHERE NOT EXISTS
-      (
-          SELECT
-             1/0
-          FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-          JOIN ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
-            ON qsqt.query_text_id = qsq.query_text_id
-          WHERE qsq.query_id = qsp.query_id
-          AND   qsqt.query_sql_text NOT LIKE N''ALTER INDEX%''
-          AND   qsqt.query_sql_text NOT LIKE N''ALTER TABLE%''
-          AND   qsqt.query_sql_text NOT LIKE N''CREATE%INDEX%''
-          AND   qsqt.query_sql_text NOT LIKE N''CREATE STATISTICS%''
-          AND   qsqt.query_sql_text NOT LIKE N''UPDATE STATISTICS%''
-          AND   qsqt.query_sql_text NOT LIKE N''%SELECT StatMan%''
-          AND   qsqt.query_sql_text NOT LIKE N''DBCC%''
-          AND   qsqt.query_sql_text NOT LIKE N''(@[_]msparam%''
-          AND   qsqt.query_sql_text NOT LIKE N''WAITFOR%''
-      )
+FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
+JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+  ON qsq.query_text_id = qsqt.query_text_id
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+  ON qsp.query_id = qsq.query_id
+CROSS APPLY
+(
+    SELECT
+        query_sql_text_start =
+            UPPER(CONVERT(nvarchar(40), qsqt.query_sql_text)) COLLATE Latin1_General_100_BIN2
+) AS u
+WHERE u.query_sql_text_start LIKE N''ALTER INDEX%''
+OR    u.query_sql_text_start LIKE N''ALTER TABLE%''
+OR    u.query_sql_text_start LIKE N''CREATE STATISTICS%''
+OR    u.query_sql_text_start LIKE N''UPDATE STATISTICS%''
+OR    u.query_sql_text_start LIKE N''DBCC%''
+OR    u.query_sql_text_start LIKE N''(@[_]MSPARAM%''
+OR    u.query_sql_text_start LIKE N''WAITFOR%''
+OR
+(
+      u.query_sql_text_start LIKE N''CREATE%''
+  AND UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''CREATE%INDEX%''
+)
+OR    UPPER(qsqt.query_sql_text) COLLATE Latin1_General_100_BIN2 LIKE N''%SELECT STATMAN%''
 OPTION(RECOMPILE);' + @nc10;
 
 IF @debug = 1
@@ -5435,6 +12284,17 @@ This is similar to the sort-helping tables that you are
 about to see, but easier because we do not need to return or sort
 by the execution count.
 We just need to know that these plans have enough executions.
+
+The rows are summed per query, and query_id comes from
+sys.query_store_plan, which has it, instead of a join to
+sys.query_store_query.
+
+The executions are counted in the current time period only, but
+every plan_id of a query that has enough of them goes into the
+table, whether or not that plan ran in the current period. In
+regression mode this table also filters the baseline time period,
+and a plan that only ran in the baseline would otherwise be
+filtered out of the comparison it belongs in.
 */
 IF @execution_count > 0
 BEGIN
@@ -5454,26 +12314,26 @@ BEGIN
 
     SELECT
         @sql += N'
-    SELECT DISTINCT
-        unfiltered_execution_counts.plan_id
+    SELECT
+        qsp_all.plan_id
     FROM
     (
        SELECT
-           qsp.plan_id,
-           total_executions_for_query_of_plan =
-               SUM(qsrs.count_executions) OVER (PARTITION BY qsq.query_id)
-       FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-       JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-         ON qsq.query_id = qsp.query_id
+           qsp.query_id
+       FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
        JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
          ON qsp.plan_id = qsrs.plan_id
        WHERE 1 = 1
        ' + @where_clause
          + N'
-    ) AS unfiltered_execution_counts
-    WHERE
-        unfiltered_execution_counts.total_executions_for_query_of_plan >= @execution_count
-    OPTION(RECOMPILE);' + @nc10;
+       GROUP BY
+           qsp.query_id
+       HAVING
+           SUM(qsrs.count_executions) >= @execution_count
+    ) AS qualifying_queries
+    JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_all
+      ON qsp_all.query_id = qualifying_queries.query_id
+    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -5576,6 +12436,29 @@ to use @regression_where_clause.
 IF @regression_mode = 1
 BEGIN
 
+/*
+Fragility note for future maintainers:
+
+This block rebuilds @where_clause into @regression_where_clause by
+textually replacing the tokens '@start_date' and '@end_date' with their
+regression-baseline counterparts. It works today because the ONLY site
+that introduces those tokens into @where_clause is the date-range
+filter added further up (look for
+    "qsrs.last_execution_time >= @start_date
+     AND qsrs.last_execution_time <  @end_date")
+and that's exactly the fragment we want rewritten for the baseline
+window.
+
+If a new filter is ever added that references @start_date or @end_date
+for a DIFFERENT purpose (e.g. a statistical lookback window that should
+NOT move with the regression baseline), this string REPLACE will
+silently corrupt it. Either:
+  - don't use @start_date / @end_date as parameter names in any other
+    @where_clause += fragment, or
+  - switch to a sentinel-token approach (e.g. build with '{{start}}'
+    / '{{end}}' and REPLACE to the appropriate parameter name per
+    window) so the regression rewrite is explicit.
+*/
 SELECT
     @regression_where_clause =
         REPLACE
@@ -5630,63 +12513,88 @@ BEGIN
 
     SELECT
     /*
-    This sort order is useless if we don't show the
-    ties, so only DENSE_RANK() makes sense to use.
-    This is why this is not SELECT TOP.
+    One row per query hash: the top @top query hashes by how many
+    plan hashes they have, each with one representative plan. That
+    is the plan with the most executions in the window, then the most
+    recently run one, then the highest plan_id. Returning every plan of
+    each query hash made a hash with tens of thousands of query_ids
+    bring all of their plans along, when the count is the point.
     */
         @sql += N'
     SELECT
         @database_id,
-        ranked_plans.plan_id,
-        ranked_plans.query_hash,
-        ranked_plans.plan_hash_count_for_query_hash
+        hashes.plan_id,
+        hashes.query_hash,
+        hashes.plan_hash_count_for_query_hash
     FROM
     (
         SELECT
-            QueryHashesWithIds.plan_id,
-            QueryHashesWithCounts.query_hash,
-            QueryHashesWithCounts.plan_hash_count_for_query_hash,
+            plans.plan_id,
+            plans.query_hash,
+            plans.plan_hash_count_for_query_hash,
             ranking =
                 DENSE_RANK() OVER
                 (
                     ORDER BY
-                        QueryHashesWithCounts.plan_hash_count_for_query_hash DESC,
-                        QueryHashesWithCounts.query_hash DESC
+                        plans.plan_hash_count_for_query_hash DESC,
+                        plans.query_hash DESC
                 )
         FROM
         (
-           SELECT
-               qsq.query_hash,
-               plan_hash_count_for_query_hash =
-                   COUNT_BIG(DISTINCT qsp.query_plan_hash)
-           FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-           JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-             ON qsq.query_id = qsp.query_id
-           JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-             ON qsp.plan_id = qsrs.plan_id
-           WHERE 1 = 1
-           ' + @where_clause
-             + N'
-           GROUP
-               BY qsq.query_hash
-        ) AS QueryHashesWithCounts
-        JOIN
-        (
-           SELECT DISTINCT
-               qsq.query_hash,
-               qsp.plan_id
-           FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-           JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-              ON qsq.query_id = qsp.query_id
-           JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
-             ON qsp.plan_id = qsrs.plan_id
-            WHERE 1 = 1
-           ' + @where_clause
-             + N'
-        ) AS QueryHashesWithIds
-          ON QueryHashesWithCounts.query_hash = QueryHashesWithIds.query_hash
-    ) AS ranked_plans
-    WHERE ranked_plans.ranking <= @top
+            SELECT
+                plan_hashes.plan_id,
+                plan_hashes.query_hash,
+                plan_hash_count_for_query_hash =
+                    MAX(plan_hashes.plan_hash_number) OVER
+                    (
+                        PARTITION BY
+                            plan_hashes.query_hash
+                    ),
+                plan_rank =
+                    ROW_NUMBER() OVER
+                    (
+                        PARTITION BY
+                            plan_hashes.query_hash
+                        ORDER BY
+                            plan_hashes.count_executions DESC,
+                            plan_hashes.last_execution_time DESC,
+                            plan_hashes.plan_id DESC
+                    )
+            FROM
+            (
+                SELECT
+                    qsp.plan_id,
+                    qsq.query_hash,
+                    count_executions =
+                        SUM(qsrs.count_executions),
+                    last_execution_time =
+                        MAX(qsrs.last_execution_time),
+                    /* The highest number per query hash is its count of distinct plan hashes */
+                    plan_hash_number =
+                        DENSE_RANK() OVER
+                        (
+                            PARTITION BY
+                                qsq.query_hash
+                            ORDER BY
+                                qsp.query_plan_hash
+                        )
+                FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+                JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+                  ON qsq.query_id = qsp.query_id
+                JOIN ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+                  ON qsp.plan_id = qsrs.plan_id
+                WHERE 1 = 1
+                ' + @where_clause
+                  + N'
+                GROUP BY
+                    qsq.query_hash,
+                    qsp.query_plan_hash,
+                    qsp.plan_id
+            ) AS plan_hashes
+        ) AS plans
+        WHERE plans.plan_rank = 1
+    ) AS hashes
+    WHERE hashes.ranking <= @top
     OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
 
     IF @debug = 1
@@ -5737,6 +12645,349 @@ BEGIN
             @sql,
             @current_table;
     END;
+
+    /*
+    Counts that show why each of those query hashes has so many plans,
+    over every plan of the query hash that ran in the window.
+    The hash join reads each view once. With few query hashes, nested
+    loops read the in-memory parts of sys.query_store_query and
+    sys.query_store_plan again for every query of the hashes, and a
+    literal-text hash can have thousands of queries.
+    */
+    SELECT
+        @current_table = 'updating #plan_ids_with_query_hashes plan counts',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @sql += N'
+    UPDATE
+        hashes
+    SET
+        hashes.plan_id_count_for_query_hash = counts.plan_id_count,
+        hashes.query_id_count_for_query_hash = counts.query_id_count,
+        hashes.query_text_id_count_for_query_hash = counts.query_text_id_count,
+        hashes.batch_sql_handle_count_for_query_hash = counts.batch_sql_handle_count,
+        hashes.object_id_count_for_query_hash = counts.object_id_count,
+        hashes.compatibility_level_count_for_query_hash = counts.compatibility_level_count,
+        hashes.context_settings_count_for_query_hash = counts.context_settings_count,
+        hashes.context_settings_that_differ_for_query_hash = counts.context_settings_that_differ,
+        hashes.variant_query_count_for_query_hash = counts.variant_query_count
+    FROM #plan_ids_with_query_hashes AS hashes
+    JOIN
+    (
+        SELECT
+            p.query_hash,
+            plan_id_count =
+                COUNT_BIG(*),
+            query_id_count =
+                COUNT_BIG(DISTINCT p.query_id),
+            query_text_id_count =
+                COUNT_BIG(DISTINCT p.query_text_id),
+            /* Subtracting the flag takes the stand-in value back out, see below */
+            batch_sql_handle_count =
+                COUNT_BIG(DISTINCT p.batch_sql_handle) -
+                MAX(p.no_batch_sql_handle),
+            object_id_count =
+                COUNT_BIG(DISTINCT p.object_id) -
+                MAX(p.is_ad_hoc),
+            compatibility_level_count =
+                COUNT_BIG(DISTINCT p.compatibility_level),
+            context_settings_count =
+                COUNT_BIG(DISTINCT p.context_settings_id),
+            /* A setting differs when its lowest and highest values differ */
+            context_settings_that_differ =
+                STUFF
+                (
+                    CASE
+                        WHEN MIN(p.set_options & 1) < MAX(p.set_options & 1)
+                        THEN N'', ANSI_PADDING''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.set_options & 8) < MAX(p.set_options & 8)
+                        THEN N'', CONCAT_NULL_YIELDS_NULL''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.set_options & 16) < MAX(p.set_options & 16)
+                        THEN N'', ANSI_WARNINGS''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.set_options & 32) < MAX(p.set_options & 32)
+                        THEN N'', ANSI_NULLS''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.set_options & 64) < MAX(p.set_options & 64)
+                        THEN N'', QUOTED_IDENTIFIER''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.set_options & 4096) < MAX(p.set_options & 4096)
+                        THEN N'', ARITH_ABORT''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.set_options & 8192) < MAX(p.set_options & 8192)
+                        THEN N'', NUMERIC_ROUNDABORT''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.language_id) < MAX(p.language_id)
+                        THEN N'', LANGUAGE''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.date_format) < MAX(p.date_format)
+                        THEN N'', DATEFORMAT''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.date_first) < MAX(p.date_first)
+                        THEN N'', DATEFIRST''
+                        ELSE N''''
+                    END +
+                    CASE
+                        WHEN MIN(p.default_schema_id) < MAX(p.default_schema_id)
+                        THEN N'', default schema''
+                        ELSE N''''
+                    END,
+                    1,
+                    2,
+                    N''''
+                ),
+            variant_query_count =' +
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+                COUNT_BIG(DISTINCT p.variant_query_id) -
+                MAX(p.not_a_variant)'
+                ELSE N'
+                CONVERT(bigint, NULL)'
+            END + N'
+        FROM
+        (
+            /*
+            One row per plan of these query hashes that ran in the window.
+            0x and 0 stand in for NULL and for ad hoc, so no aggregate above
+            drops a NULL and prints a warning. No real batch_sql_handle,
+            module, or query_id has those values.
+            */
+            SELECT
+                qsq.query_hash,
+                qsq.query_id,
+                qsq.query_text_id,
+                batch_sql_handle =
+                    ISNULL(qsq.batch_sql_handle, 0x),
+                no_batch_sql_handle =
+                    CASE
+                        WHEN qsq.batch_sql_handle IS NULL
+                        THEN 1
+                        ELSE 0
+                    END,
+                object_id =
+                    ISNULL(qsq.object_id, 0),
+                is_ad_hoc =
+                    CASE
+                        WHEN ISNULL(qsq.object_id, 0) = 0
+                        THEN 1
+                        ELSE 0
+                    END,
+                qsp.compatibility_level,
+                qsq.context_settings_id,
+                set_options =
+                    CONVERT(integer, ISNULL(qcs.set_options, 0x)),
+                qcs.language_id,
+                qcs.date_format,
+                qcs.date_first,
+                qcs.default_schema_id' +
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N',
+                variant_query_id =
+                    ISNULL(qsqv.query_variant_query_id, 0),
+                not_a_variant =
+                    CASE
+                        WHEN qsqv.query_variant_query_id IS NULL
+                        THEN 1
+                        ELSE 0
+                    END'
+                ELSE N''
+            END + N'
+            FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+            JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+              ON qsp.query_id = qsq.query_id
+            JOIN ' + @database_name_quoted + N'.sys.query_context_settings AS qcs
+              ON qcs.context_settings_id = qsq.context_settings_id' +
+            CASE
+                WHEN @sql_2022_views = 1
+                THEN N'
+            LEFT JOIN ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+              ON qsqv.query_variant_query_id = qsq.query_id'
+                ELSE N''
+            END + N'
+            WHERE EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #plan_ids_with_query_hashes AS hashes
+                WHERE hashes.query_hash = qsq.query_hash
+                AND   hashes.database_id = @database_id
+            )
+            AND   EXISTS
+            (
+                SELECT
+                    1/0
+                FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+                WHERE qsrs.plan_id = qsp.plan_id
+                ' + @where_clause
+                  + N'
+            )
+        ) AS p
+        GROUP BY
+            p.query_hash
+    ) AS counts
+      ON counts.query_hash = hashes.query_hash
+    WHERE hashes.database_id = @database_id
+    OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    EXECUTE sys.sp_executesql
+        @sql,
+        @parameters,
+        @top,
+        @start_date,
+        @end_date,
+        @execution_count,
+        @duration_ms,
+        @execution_type_desc,
+        @database_id,
+        @queries_top,
+        @work_start_utc,
+        @work_end_utc,
+        @regression_baseline_start_date,
+        @regression_baseline_end_date;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+
+    /*
+    Put the counts into words, one sentence for each rule that applies.
+    When no rule applies, plan_count_reasons stays NULL.
+    */
+    UPDATE
+        hashes
+    SET
+        hashes.plan_count_reasons =
+            STUFF
+            (
+                /* Parameter Sensitive Plan variants have texts of their own, so they do not count as literal values */
+                CASE
+                    WHEN hashes.query_text_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0) > 1
+                    AND  (hashes.query_text_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0)) * 2 >=
+                         hashes.query_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0)
+                    THEN N' | ' +
+                         FORMAT(hashes.query_text_id_count_for_query_hash - ISNULL(hashes.variant_query_count_for_query_hash, 0), 'N0') +
+                         N' query texts differ only in literal values. Parameterize them, or use forced parameterization.'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN hashes.batch_sql_handle_count_for_query_hash > 1
+                    AND  hashes.batch_sql_handle_count_for_query_hash * 2 >= hashes.query_id_count_for_query_hash
+                    THEN N' | The statement uses a temporary table or table variable and ran in ' +
+                         FORMAT(hashes.batch_sql_handle_count_for_query_hash, 'N0') +
+                         N' different batches. Query Store gives it a new query_id in each batch. Send the batch with parameters, or move it into a stored procedure, so the batch text stays the same.'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN hashes.context_settings_count_for_query_hash > 1
+                    THEN N' | Compiled under ' +
+                         FORMAT(hashes.context_settings_count_for_query_hash, 'N0') +
+                         N' different sets of SET options' +
+                         CASE
+                             WHEN hashes.context_settings_that_differ_for_query_hash LIKE N'%,%'
+                             THEN N' (' + hashes.context_settings_that_differ_for_query_hash + N' differ)'
+                             WHEN hashes.context_settings_that_differ_for_query_hash IS NOT NULL
+                             THEN N' (' + hashes.context_settings_that_differ_for_query_hash + N' differs)'
+                             ELSE N''
+                         END +
+                         N'.'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN hashes.object_id_count_for_query_hash > 1
+                    THEN N' | The same statement is in ' +
+                         FORMAT(hashes.object_id_count_for_query_hash, 'N0') +
+                         N' modules.'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN hashes.plan_hash_count_for_query_hash > hashes.query_id_count_for_query_hash
+                    AND  hashes.query_id_count_for_query_hash = 1
+                    THEN N' | One query compiled ' +
+                         FORMAT(hashes.plan_hash_count_for_query_hash, 'N0') +
+                         N' different plan shapes. Look at recompiles, parameter sensitivity, and statistics changes.'
+                    WHEN hashes.plan_hash_count_for_query_hash > hashes.query_id_count_for_query_hash
+                    THEN N' | ' +
+                         FORMAT(hashes.query_id_count_for_query_hash, 'N0') +
+                         N' queries compiled ' +
+                         FORMAT(hashes.plan_hash_count_for_query_hash, 'N0') +
+                         N' different plan shapes. Look at recompiles, parameter sensitivity, and statistics changes.'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN hashes.variant_query_count_for_query_hash = 1
+                    THEN N' | Parameter Sensitive Plan optimization made 1 variant.'
+                    WHEN hashes.variant_query_count_for_query_hash > 1
+                    THEN N' | Parameter Sensitive Plan optimization made ' +
+                         FORMAT(hashes.variant_query_count_for_query_hash, 'N0') +
+                         N' variants.'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN hashes.compatibility_level_count_for_query_hash > 1
+                    THEN N' | Compiled under ' +
+                         FORMAT(hashes.compatibility_level_count_for_query_hash, 'N0') +
+                         N' compatibility levels.'
+                    ELSE N''
+                END,
+                1,
+                3,
+                N''
+            )
+    FROM #plan_ids_with_query_hashes AS hashes
+    WHERE hashes.database_id = @database_id
+    OPTION(RECOMPILE);
 END;
 IF @sort_order = 'total waits'
 BEGIN
@@ -5769,19 +13020,27 @@ BEGIN
         total_query_wait_time_ms =
             SUM(qsws.total_query_wait_time_ms)
     FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    /*
+    Joining on plan_id alone would sum waits across all of
+    Query Store history, multiplied by the number of in-window
+    runtime stats rows. Interval and execution type scope the
+    waits to the rows the WHERE clause qualifies.
+    */
     JOIN ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
-      ON qsrs.plan_id = qsws.plan_id
+      ON  qsrs.plan_id = qsws.plan_id
+      AND qsrs.runtime_stats_interval_id = qsws.runtime_stats_interval_id
+      AND qsrs.execution_type = qsws.execution_type
     WHERE 1 = 1
     '
    + CASE WHEN @regression_mode = 1
-      THEN N' AND ( 1 = 1
+      THEN N' AND ( ( 1 = 1
       ' + @regression_where_clause
       + N' )
 OR
       ( 1 = 1
       '
       + @where_clause
-      + N' ) '
+      + N' ) ) '
       ELSE @where_clause
       END
       + N'
@@ -5794,7 +13053,8 @@ OR
             ELSE ''Yes''
         END
     ORDER BY
-        SUM(qsws.total_query_wait_time_ms) DESC
+        SUM(qsws.total_query_wait_time_ms) DESC,
+        qsrs.plan_id
     OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
 
     IF @regression_mode = 1
@@ -5860,8 +13120,8 @@ OR
     END;
 END;
 /*
-'total waits' is special. It's a sum, not a max, so
-we cover it above rather than here.
+'total waits' is special. It sums every wait category,
+so we cover it above rather than here.
 */
 
 IF  @sort_order_is_a_wait = 1
@@ -5894,10 +13154,18 @@ BEGIN
                 ELSE ''Yes''
             END,
         total_query_wait_time_ms =
-            MAX(qsws.total_query_wait_time_ms)
+            SUM(qsws.total_query_wait_time_ms)
     FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+    /*
+    Joining on plan_id alone would sum waits across all of
+    Query Store history rather than the requested time window.
+    The sum covers every interval in the window, the same as
+    the total waits sort. A max would be one interval.
+    */
     JOIN ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
-      ON qsrs.plan_id = qsws.plan_id
+      ON  qsrs.plan_id = qsws.plan_id
+      AND qsrs.runtime_stats_interval_id = qsws.runtime_stats_interval_id
+      AND qsrs.execution_type = qsws.execution_type
     WHERE 1 = 1
     AND qsws.wait_category = '  +
     CASE @sort_order
@@ -5917,17 +13185,21 @@ BEGIN
          WHEN 'parallelism waits' THEN N'16'
          WHEN 'memory waits' THEN N'17'
     END
+      /*
+      The outer parentheses keep the wait_category filter above
+      on both time periods; AND binds tighter than OR
+      */
       + N'
       '
       + CASE WHEN @regression_mode = 1
-         THEN N' AND ( 1 = 1
+         THEN N' AND ( ( 1 = 1
          ' + @regression_where_clause
          + N' )
    OR
          ( 1 = 1
          '
          + @where_clause
-         + N' ) '
+         + N' ) ) '
          ELSE @where_clause
          END
       + N'
@@ -5940,7 +13212,8 @@ BEGIN
             ELSE ''Yes''
         END
     ORDER BY
-        MAX(qsws.total_query_wait_time_ms) DESC
+        SUM(qsws.total_query_wait_time_ms) DESC,
+        qsrs.plan_id
     OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
 
     IF @regression_mode = 1
@@ -6037,31 +13310,47 @@ BEGIN
         @sql += N'
     SELECT
         qsq.query_hash,
-        /* All of these but count_executions are already floats. */
+        /* All of these but count_executions are already floats.
+           qsrs.avg_* columns are themselves per-interval averages, so
+           AVG(avg_*) is an unweighted mean of means. Weight by
+           count_executions to get the true cross-interval average —
+           otherwise intervals with very few executions get the same
+           pull on the number as intervals with many, and regression
+           detection skews toward sparse outlier intervals. */
         regression_metric_average =
             CONVERT
             (
                 float,
                 ' +
                 CASE @sort_order
-                     WHEN 'cpu' THEN N'AVG(qsrs.avg_cpu_time)'
-                     WHEN 'logical reads' THEN N'AVG(qsrs.avg_logical_io_reads)'
-                     WHEN 'physical reads' THEN N'AVG(qsrs.avg_physical_io_reads)'
-                     WHEN 'writes' THEN N'AVG(qsrs.avg_logical_io_writes)'
-                     WHEN 'duration' THEN N'AVG(qsrs.avg_duration)'
-                     WHEN 'memory' THEN N'AVG(qsrs.avg_query_max_used_memory)'
-                     WHEN 'tempdb' THEN CASE WHEN @new = 1 THEN N'AVG(qsrs.avg_tempdb_space_used)' ELSE N'AVG(qsrs.avg_cpu_time)' END
-                     WHEN 'executions' THEN N'AVG(qsrs.count_executions)'
-                     WHEN 'rows' THEN N'AVG(qsrs.avg_rowcount)'
+                     WHEN 'cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'physical reads' THEN N'SUM(qsrs.avg_physical_io_reads * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'writes' THEN N'SUM(qsrs.avg_logical_io_writes * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'duration' THEN N'SUM(qsrs.avg_duration * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     /* count_executions per interval is meaningful as a plain mean — it''s a count, not an average-of-averages. */
+                     WHEN 'executions' THEN N'AVG(CONVERT(float, qsrs.count_executions))'
+                     WHEN 'rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'total cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)'
                      WHEN 'total logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions)'
                      WHEN 'total physical reads' THEN N'SUM(qsrs.avg_physical_io_reads * qsrs.count_executions)'
                      WHEN 'total writes' THEN N'SUM(qsrs.avg_logical_io_writes * qsrs.count_executions)'
                      WHEN 'total duration' THEN N'SUM(qsrs.avg_duration * qsrs.count_executions)'
                      WHEN 'total memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions)'
-                     WHEN 'total tempdb' THEN CASE WHEN @new = 1 THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)' END
+                     WHEN 'total log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions)'
+                     WHEN 'total tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)'
                      WHEN 'total rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions)'
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'AVG(waits.total_query_wait_time_ms)' ELSE N'AVG(qsrs.avg_cpu_time)' END
+                     /*
+                     Waits: waits.total_query_wait_time_ms is each plan's wait total over the
+                     whole period, summed across its intervals, and the join repeats it on
+                     every runtime stats row of the plan. So this is a mean of period totals,
+                     not of per-interval waits, and like the "total ..." sorts it grows with
+                     the length of the period. The fallback path mirrors cpu.
+                     */
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'AVG(CONVERT(float, waits.total_query_wait_time_ms))' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
@@ -6072,6 +13361,7 @@ BEGIN
       ON qsp.plan_id = qsrs.plan_id
     LEFT JOIN #plan_ids_with_total_waits AS waits
       ON  qsp.plan_id = waits.plan_id
+      AND waits.database_id = @database_id
       AND waits.from_regression_baseline = ''Yes''
     WHERE 1 = 1
     ' + @regression_where_clause
@@ -6149,31 +13439,36 @@ BEGIN
         @sql += N'
     SELECT
         qsq.query_hash,
-        /* All of these but count_executions are already floats. */
+        /* All of these but count_executions are already floats.
+           Weighted by count_executions so the current-window average
+           matches the baseline-window computation (see baseline block
+           above) and regression percentages compare like with like. */
         current_metric_average =
             CONVERT
             (
                 float,
                 ' +
                 CASE @sort_order
-                     WHEN 'cpu' THEN N'AVG(qsrs.avg_cpu_time)'
-                     WHEN 'logical reads' THEN N'AVG(qsrs.avg_logical_io_reads)'
-                     WHEN 'physical reads' THEN N'AVG(qsrs.avg_physical_io_reads)'
-                     WHEN 'writes' THEN N'AVG(qsrs.avg_logical_io_writes)'
-                     WHEN 'duration' THEN N'AVG(qsrs.avg_duration)'
-                     WHEN 'memory' THEN N'AVG(qsrs.avg_query_max_used_memory)'
-                     WHEN 'tempdb' THEN CASE WHEN @new = 1 THEN N'AVG(qsrs.avg_tempdb_space_used)' ELSE N'AVG(qsrs.avg_cpu_time)' END
-                     WHEN 'executions' THEN N'AVG(qsrs.count_executions)'
-                     WHEN 'rows' THEN N'AVG(qsrs.avg_rowcount)'
+                     WHEN 'cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'physical reads' THEN N'SUM(qsrs.avg_physical_io_reads * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'writes' THEN N'SUM(qsrs.avg_logical_io_writes * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'duration' THEN N'SUM(qsrs.avg_duration * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+                     WHEN 'executions' THEN N'AVG(CONVERT(float, qsrs.count_executions))'
+                     WHEN 'rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
                      WHEN 'total cpu' THEN N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)'
                      WHEN 'total logical reads' THEN N'SUM(qsrs.avg_logical_io_reads * qsrs.count_executions)'
                      WHEN 'total physical reads' THEN N'SUM(qsrs.avg_physical_io_reads * qsrs.count_executions)'
                      WHEN 'total writes' THEN N'SUM(qsrs.avg_logical_io_writes * qsrs.count_executions)'
                      WHEN 'total duration' THEN N'SUM(qsrs.avg_duration * qsrs.count_executions)'
                      WHEN 'total memory' THEN N'SUM(qsrs.avg_query_max_used_memory * qsrs.count_executions)'
-                     WHEN 'total tempdb' THEN CASE WHEN @new = 1 THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions)' END
+                     WHEN 'total log' THEN N'SUM(qsrs.avg_log_bytes_used * qsrs.count_executions)'
+                     WHEN 'total tempdb' THEN N'SUM(qsrs.avg_tempdb_space_used * qsrs.count_executions)'
                      WHEN 'total rows' THEN N'SUM(qsrs.avg_rowcount * qsrs.count_executions)'
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'AVG(waits.total_query_wait_time_ms)' ELSE N'AVG(qsrs.avg_cpu_time)' END
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'AVG(CONVERT(float, waits.total_query_wait_time_ms))' ELSE N'SUM(qsrs.avg_cpu_time * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)' END
                 END
                 + N'
             )
@@ -6184,6 +13479,7 @@ BEGIN
       ON qsp.plan_id = qsrs.plan_id
     LEFT JOIN #plan_ids_with_total_waits AS waits
       ON  qsp.plan_id = waits.plan_id
+      AND waits.database_id = @database_id
       AND waits.from_regression_baseline = ''No''
     WHERE 1 = 1
     AND EXISTS
@@ -6300,7 +13596,8 @@ BEGIN
                      WHEN 'writes' THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.'
                      WHEN 'duration' THEN N'hashes_with_changes.change_since_regression_time_period / 1000.'
                      WHEN 'memory' THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.'
-                     WHEN 'tempdb' THEN CASE WHEN @new = 1 THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.' ELSE N'hashes_with_changes.change_since_regression_time_period / 1000.' END
+                     WHEN 'log' THEN N'hashes_with_changes.change_since_regression_time_period / 1048576.'
+                     WHEN 'tempdb' THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.'
                      WHEN 'executions' THEN N'hashes_with_changes.change_since_regression_time_period'
                      WHEN 'rows' THEN N'hashes_with_changes.change_since_regression_time_period'
                      WHEN 'total cpu' THEN N'hashes_with_changes.change_since_regression_time_period / 1000.'
@@ -6309,9 +13606,11 @@ BEGIN
                      WHEN 'total writes' THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.'
                      WHEN 'total duration' THEN N'hashes_with_changes.change_since_regression_time_period / 1000.'
                      WHEN 'total memory' THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.'
-                     WHEN 'total tempdb' THEN CASE WHEN @new = 1 THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.' ELSE N'hashes_with_changes.change_since_regression_time_period / 1000.' END
+                     WHEN 'total log' THEN N'hashes_with_changes.change_since_regression_time_period / 1048576.'
+                     WHEN 'total tempdb' THEN N'(hashes_with_changes.change_since_regression_time_period * 8.) / 1024.'
                      WHEN 'total rows' THEN N'hashes_with_changes.change_since_regression_time_period'
-                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'hashes_with_changes.change_since_regression_time_period / 1000.' ELSE N'hashes_with_changes.change_since_regression_time_period / 1000.' END
+                     /* Wait times are already in milliseconds */
+                     ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'hashes_with_changes.change_since_regression_time_period' ELSE N'hashes_with_changes.change_since_regression_time_period / 1000.' END
                 END
             ELSE N'hashes_with_changes.change_since_regression_time_period' END
         + N'
@@ -6364,7 +13663,8 @@ BEGIN
                    WHEN 'magnitude' THEN N'ABS(change_since_regression_time_period)'
                    WHEN 'absolute' THEN N'ABS(change_since_regression_time_period)'
               END
-            + N' DESC
+            + N' DESC,
+            compared_stats.query_hash
     ) AS hashes_with_changes
     JOIN
     (
@@ -6509,7 +13809,21 @@ BEGIN
     GROUP BY
         qsrs.plan_id
     ORDER BY
-        MAX(' +
+        ' +
+    /*
+    Executions and totals add up across intervals, so rank by the sum.
+    The max of one interval misses plans that run steadily. Averages
+    rank by the average over the window, weighted by executions, which
+    is the number the results show.
+    */
+    CASE
+        WHEN @sort_order = 'executions'
+        OR   @sort_order LIKE 'total %'
+        THEN N'SUM('
+        WHEN @sort_order = 'recent'
+        THEN N'MAX('
+        ELSE N'SUM('
+    END +
     CASE @sort_order
          WHEN 'cpu' THEN N'qsrs.avg_cpu_time'
          WHEN 'logical reads' THEN N'qsrs.avg_logical_io_reads'
@@ -6517,7 +13831,8 @@ BEGIN
          WHEN 'writes' THEN N'qsrs.avg_logical_io_writes'
          WHEN 'duration' THEN N'qsrs.avg_duration'
          WHEN 'memory' THEN N'qsrs.avg_query_max_used_memory'
-         WHEN 'tempdb' THEN CASE WHEN @new = 1 THEN N'qsrs.avg_tempdb_space_used' ELSE N'qsrs.avg_cpu_time' END
+         WHEN 'log' THEN N'qsrs.avg_log_bytes_used'
+         WHEN 'tempdb' THEN N'qsrs.avg_tempdb_space_used'
          WHEN 'executions' THEN N'qsrs.count_executions'
          WHEN 'recent' THEN N'qsrs.last_execution_time'
          WHEN 'rows' THEN N'qsrs.avg_rowcount'
@@ -6527,11 +13842,21 @@ BEGIN
          WHEN 'total writes' THEN N'qsrs.avg_logical_io_writes * qsrs.count_executions'
          WHEN 'total duration' THEN N'qsrs.avg_duration * qsrs.count_executions'
          WHEN 'total memory' THEN N'qsrs.avg_query_max_used_memory * qsrs.count_executions'
-         WHEN 'total tempdb' THEN CASE WHEN @new = 1 THEN N'qsrs.avg_tempdb_space_used * qsrs.count_executions' ELSE N'qsrs.avg_cpu_time * qsrs.count_executions' END
+         WHEN 'total log' THEN N'qsrs.avg_log_bytes_used * qsrs.count_executions'
+         WHEN 'total tempdb' THEN N'qsrs.avg_tempdb_space_used * qsrs.count_executions'
          WHEN 'total rows' THEN N'qsrs.avg_rowcount * qsrs.count_executions'
          ELSE N'qsrs.avg_cpu_time'
     END +
-    N') DESC
+    CASE
+        WHEN @sort_order = 'executions'
+        OR   @sort_order LIKE 'total %'
+        OR   @sort_order = 'recent'
+        THEN N')'
+        ELSE N' * qsrs.count_executions) / NULLIF(SUM(CONVERT(float, qsrs.count_executions)), 0)'
+    END +
+    /* plan_id breaks ties, so a rerun keeps the same plans at the cut */
+    N' DESC,
+        qsrs.plan_id
     OPTION(RECOMPILE, OPTIMIZE FOR (@top = 9223372036854775807));' + @nc10;
 END;
 
@@ -6583,11 +13908,35 @@ END; /*End gathering plan ids*/
 
 /*
 This gets the runtime stats for the plans we care about.
-It is notably the last usage of @where_clause.
+The wait stats insert further down reuses @where_clause, so
+waits cover the same runtime stats rows.
+
+In regression mode, a plan's rows from both time periods
+go through the same LAST_VALUE windows, so each window is
+also partitioned by time period. Otherwise, the baseline
+row's last_ values would come from the current period.
+
+Query Store's avg_ columns are averages per interval, so the
+averages here are weighted by count_executions. A plain AVG
+gives an interval with one execution the same pull as an
+interval with thousands, and the total_ columns, which are
+avg_ * count_executions, would be wrong too.
 */
 SELECT
     @current_table = 'inserting #query_store_runtime_stats',
-    @sql = @isolation_level;
+    @sql = @isolation_level,
+    @regression_partition =
+        CASE
+            WHEN @regression_mode = 1
+            THEN N',
+                    CASE
+                        WHEN qsrs.last_execution_time >= @start_date
+                        AND  qsrs.last_execution_time < @end_date
+                        THEN ''No''
+                        ELSE ''Yes''
+                    END'
+            ELSE N''
+        END;
 
 IF @troubleshoot_performance = 1
 BEGIN
@@ -6606,42 +13955,51 @@ SELECT
     MAX(qsrs_with_lasts.runtime_stats_id),
     qsrs_with_lasts.plan_id,
     MAX(qsrs_with_lasts.runtime_stats_interval_id),
-    MAX(qsrs_with_lasts.execution_type_desc),
+    /* A plan can have regular, aborted, and exception rows, so list each type it has */
+    STUFF
+    (
+        MAX(CASE WHEN qsrs_with_lasts.execution_type = 0 THEN N'', '' + qsrs_with_lasts.execution_type_desc ELSE N'''' END) +
+        MAX(CASE WHEN qsrs_with_lasts.execution_type = 3 THEN N'', '' + qsrs_with_lasts.execution_type_desc ELSE N'''' END) +
+        MAX(CASE WHEN qsrs_with_lasts.execution_type = 4 THEN N'', '' + qsrs_with_lasts.execution_type_desc ELSE N'''' END),
+        1,
+        2,
+        N''''
+    ),
     MIN(qsrs_with_lasts.first_execution_time),
     MAX(qsrs_with_lasts.partitioned_last_execution_time),
     SUM(qsrs_with_lasts.count_executions),
-    AVG((qsrs_with_lasts.avg_duration / 1000.)),
+    (SUM(qsrs_with_lasts.avg_duration * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) / 1000.,
     MAX((qsrs_with_lasts.partitioned_last_duration / 1000.)),
     MIN((qsrs_with_lasts.min_duration / 1000.)),
     MAX((qsrs_with_lasts.max_duration / 1000.)),
-    AVG((qsrs_with_lasts.avg_cpu_time / 1000.)),
+    (SUM(qsrs_with_lasts.avg_cpu_time * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) / 1000.,
     MAX((qsrs_with_lasts.partitioned_last_cpu_time / 1000.)),
     MIN((qsrs_with_lasts.min_cpu_time / 1000.)),
     MAX((qsrs_with_lasts.max_cpu_time / 1000.)),
-    AVG(((qsrs_with_lasts.avg_logical_io_reads * 8.) / 1024.)),
+    ((SUM(qsrs_with_lasts.avg_logical_io_reads * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) * 8.) / 1024.,
     MAX(((qsrs_with_lasts.partitioned_last_logical_io_reads * 8.) / 1024.)),
     MIN(((qsrs_with_lasts.min_logical_io_reads * 8.) / 1024.)),
     MAX(((qsrs_with_lasts.max_logical_io_reads * 8.) / 1024.)),
-    AVG(((qsrs_with_lasts.avg_logical_io_writes * 8.) / 1024.)),
+    ((SUM(qsrs_with_lasts.avg_logical_io_writes * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) * 8.) / 1024.,
     MAX(((qsrs_with_lasts.partitioned_last_logical_io_writes * 8.) / 1024.)),
     MIN(((qsrs_with_lasts.min_logical_io_writes * 8.) / 1024.)),
     MAX(((qsrs_with_lasts.max_logical_io_writes * 8.) / 1024.)),
-    AVG(((qsrs_with_lasts.avg_physical_io_reads * 8.) / 1024.)),
+    ((SUM(qsrs_with_lasts.avg_physical_io_reads * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) * 8.) / 1024.,
     MAX(((qsrs_with_lasts.partitioned_last_physical_io_reads * 8.) / 1024.)),
     MIN(((qsrs_with_lasts.min_physical_io_reads * 8.) / 1024.)),
     MAX(((qsrs_with_lasts.max_physical_io_reads * 8.) / 1024.)),
-    AVG((qsrs_with_lasts.avg_clr_time / 1000.)),
+    (SUM(qsrs_with_lasts.avg_clr_time * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) / 1000.,
     MAX((qsrs_with_lasts.partitioned_last_clr_time / 1000.)),
     MIN((qsrs_with_lasts.min_clr_time / 1000.)),
     MAX((qsrs_with_lasts.max_clr_time / 1000.)),
     MAX(qsrs_with_lasts.partitioned_last_dop),
     MIN(qsrs_with_lasts.min_dop),
     MAX(qsrs_with_lasts.max_dop),
-    AVG(((qsrs_with_lasts.avg_query_max_used_memory * 8.) / 1024.)),
+    ((SUM(qsrs_with_lasts.avg_query_max_used_memory * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) * 8.) / 1024.,
     MAX(((qsrs_with_lasts.partitioned_last_query_max_used_memory * 8.) / 1024.)),
     MIN(((qsrs_with_lasts.min_query_max_used_memory * 8.) / 1024.)),
     MAX(((qsrs_with_lasts.max_query_max_used_memory * 8.) / 1024.)),
-    AVG(qsrs_with_lasts.avg_rowcount),
+    SUM(qsrs_with_lasts.avg_rowcount * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0),
     MAX(qsrs_with_lasts.partitioned_last_rowcount),
     MIN(qsrs_with_lasts.min_rowcount),
     MAX(qsrs_with_lasts.max_rowcount),';
@@ -6650,15 +14008,15 @@ IF @new = 1
 BEGIN
     SELECT
         @sql += N'
-    AVG(((qsrs_with_lasts.avg_num_physical_io_reads * 8.) / 1024.)),
-    MAX(((qsrs_with_lasts.partitioned_last_num_physical_io_reads * 8.) / 1024.)),
-    MIN(((qsrs_with_lasts.min_num_physical_io_reads * 8.) / 1024.)),
-    MAX(((qsrs_with_lasts.max_num_physical_io_reads * 8.) / 1024.)),
-    AVG((qsrs_with_lasts.avg_log_bytes_used / 1048576.)),
+    SUM(qsrs_with_lasts.avg_num_physical_io_reads * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0),
+    MAX(qsrs_with_lasts.partitioned_last_num_physical_io_reads),
+    MIN(qsrs_with_lasts.min_num_physical_io_reads),
+    MAX(qsrs_with_lasts.max_num_physical_io_reads),
+    (SUM(qsrs_with_lasts.avg_log_bytes_used * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) / 1048576.,
     MAX((qsrs_with_lasts.partitioned_last_log_bytes_used / 1048576.)),
     MIN((qsrs_with_lasts.min_log_bytes_used / 1048576.)),
     MAX((qsrs_with_lasts.max_log_bytes_used / 1048576.)),
-    AVG(((qsrs_with_lasts.avg_tempdb_space_used * 8) / 1024.)),
+    ((SUM(qsrs_with_lasts.avg_tempdb_space_used * qsrs_with_lasts.count_executions) / NULLIF(SUM(CONVERT(float, qsrs_with_lasts.count_executions)), 0)) * 8.) / 1024.,
     MAX(((qsrs_with_lasts.partitioned_last_tempdb_space_used * 8) / 1024.)),
     MIN(((qsrs_with_lasts.min_tempdb_space_used * 8) / 1024.)),
     MAX(((qsrs_with_lasts.max_tempdb_space_used * 8) / 1024.)),';
@@ -6718,14 +14076,22 @@ FROM
         If it were after GROUP BY, then we would be dealing with already aggregated data.
         If it were inside the CROSS APPLY, then we would be dealing with windows of size one.
         Both are very wrong, so we need this.
+
+        Last values come from the row with the latest last_execution_time,
+        whatever its execution type, so an aborted or timed out run does
+        not hide a newer regular run. The windows are not partitioned by
+        execution type, and a tie on last_execution_time goes to the later
+        interval. Every row of a plan, or of a plan and time period in
+        regression mode, carries the same value, so the MAX in the select
+        list only picks it up.
         */
         partitioned_last_execution_time =
             LAST_VALUE(qsrs.last_execution_time) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6733,9 +14099,9 @@ FROM
             LAST_VALUE(qsrs.last_duration) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6743,9 +14109,9 @@ FROM
             LAST_VALUE(qsrs.last_cpu_time) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6753,9 +14119,9 @@ FROM
             LAST_VALUE(qsrs.last_logical_io_reads) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6763,9 +14129,9 @@ FROM
             LAST_VALUE(qsrs.last_logical_io_writes) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6773,9 +14139,9 @@ FROM
             LAST_VALUE(qsrs.last_physical_io_reads) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6783,9 +14149,9 @@ FROM
             LAST_VALUE(qsrs.last_clr_time) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6793,9 +14159,9 @@ FROM
             LAST_VALUE(qsrs.last_dop) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6803,9 +14169,9 @@ FROM
             LAST_VALUE(qsrs.last_query_max_used_memory) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6813,9 +14179,9 @@ FROM
             LAST_VALUE(qsrs.last_rowcount) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),';
@@ -6828,9 +14194,9 @@ BEGIN
             LAST_VALUE(qsrs.last_num_physical_io_reads) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6838,9 +14204,9 @@ BEGIN
             LAST_VALUE(qsrs.last_log_bytes_used) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             ),
@@ -6848,9 +14214,9 @@ BEGIN
             LAST_VALUE(qsrs.last_tempdb_space_used) OVER
             (
                 PARTITION BY
-                    qsrs.plan_id,
-                    qsrs.execution_type
+                    qsrs.plan_id' + @regression_partition + N'
                 ORDER BY
+                    qsrs.last_execution_time ASC,
                     qsrs.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             )';
@@ -6906,6 +14272,14 @@ SELECT
          AND waits.database_id = @database_id';
         END;
 
+    /*
+    In regression mode, the two time periods are ORed, and the
+    OR needs its own outer parentheses. AND binds tighter than OR,
+    so without them the current time period's rows lose the plan_id
+    filter above, and every plan's rows repeat once per row in
+    #distinct_plans, which multiplies count_executions and every
+    total_ column.
+    */
     SELECT
         @sql += N'
         WHERE qsrs.plan_id = dp.plan_id
@@ -6913,14 +14287,14 @@ SELECT
         '
         + CASE
               WHEN @regression_mode = 1
-              THEN N' AND ( 1 = 1
+              THEN N' AND ( ( 1 = 1
           ' +
           @regression_where_clause
           + N' )
     OR
           ( 1 = 1
           ' + @where_clause
-          + N' ) '
+          + N' ) ) '
               ELSE @where_clause
           END
       + N'
@@ -6945,7 +14319,8 @@ SELECT
              WHEN 'writes' THEN N'qsrs.avg_logical_io_writes'
              WHEN 'duration' THEN N'qsrs.avg_duration'
              WHEN 'memory' THEN N'qsrs.avg_query_max_used_memory'
-             WHEN 'tempdb' THEN CASE WHEN @new = 1 THEN N'qsrs.avg_tempdb_space_used' ELSE N'qsrs.avg_cpu_time' END
+             WHEN 'log' THEN N'qsrs.avg_log_bytes_used'
+             WHEN 'tempdb' THEN N'qsrs.avg_tempdb_space_used'
              WHEN 'executions' THEN N'qsrs.count_executions'
              WHEN 'recent' THEN N'qsrs.last_execution_time'
              WHEN 'rows' THEN N'qsrs.avg_rowcount'
@@ -6955,7 +14330,8 @@ SELECT
              WHEN 'total writes' THEN N'qsrs.avg_logical_io_writes * qsrs.count_executions'
              WHEN 'total duration' THEN N'qsrs.avg_duration * qsrs.count_executions'
              WHEN 'total memory' THEN N'qsrs.avg_query_max_used_memory * qsrs.count_executions'
-             WHEN 'total tempdb' THEN CASE WHEN @new = 1 THEN N'qsrs.avg_tempdb_space_used * qsrs.count_executions' ELSE N'qsrs.avg_cpu_time * qsrs.count_executions' END
+             WHEN 'total log' THEN N'qsrs.avg_log_bytes_used * qsrs.count_executions'
+             WHEN 'total tempdb' THEN N'qsrs.avg_tempdb_space_used * qsrs.count_executions'
              WHEN 'total rows' THEN N'qsrs.avg_rowcount * qsrs.count_executions'
              WHEN 'plan count by hashes' THEN N'hashes.plan_hash_count_for_query_hash DESC,
                 hashes.query_hash'
@@ -7025,7 +14401,7 @@ WITH
     last_dop, min_dop, max_dop,
     avg_query_max_used_memory_mb, last_query_max_used_memory_mb, min_query_max_used_memory_mb, max_query_max_used_memory_mb,
     avg_rowcount, last_rowcount, min_rowcount, max_rowcount,
-    avg_num_physical_io_reads_mb, last_num_physical_io_reads_mb, min_num_physical_io_reads_mb, max_num_physical_io_reads_mb,
+    avg_num_physical_io_reads, last_num_physical_io_reads, min_num_physical_io_reads, max_num_physical_io_reads,
     avg_log_bytes_used_mb, last_log_bytes_used_mb, min_log_bytes_used_mb, max_log_bytes_used_mb,
     avg_tempdb_space_used_mb, last_tempdb_space_used_mb, min_tempdb_space_used_mb, max_tempdb_space_used_mb,
     from_regression_baseline,
@@ -7087,24 +14463,8 @@ SELECT
     @database_id,
     qsp.plan_id,
     qsp.query_id,
-    all_plan_ids =
-        STUFF
-        (
-            (
-                SELECT DISTINCT
-                    '', '' +
-                    RTRIM
-                        (qsp_plans.plan_id)
-                FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp_plans
-                WHERE qsp_plans.query_id = qsp.query_id
-                FOR XML
-                    PATH(''''),
-                    TYPE
-            ).value(''./text()[1]'', ''varchar(max)''),
-            1,
-            2,
-            ''''
-        ),
+    /* Filled in below, in one pass over sys.query_store_plan */
+    all_plan_ids = NULL,
     qsp.plan_group_id,
     qsp.engine_version,
     qsp.compatibility_level,
@@ -7174,21 +14534,29 @@ BEGIN
     qsp.plan_type_desc';
 END;
 
+/*
+In regression mode, #query_store_runtime_stats has a row per plan
+and time period, so take each plan once. Duplicate plan rows here
+multiply every row in the tables built from this one.
+
+plan_id is unique in sys.query_store_plan, so this is a plain join.
+The hash join reads the view once: an apply per plan read the
+in-memory part of the view again for every plan, about 14 ms each
+on a Query Store with 17,000 plans.
+*/
 SELECT
     @sql += N'
-FROM #query_store_runtime_stats AS qsrs
-CROSS APPLY
+FROM
 (
-    SELECT TOP (@plans_top)
-        qsp.*
-    FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
-    WHERE qsp.plan_id = qsrs.plan_id
-    AND   qsp.is_online_index_plan = 0
-    ORDER BY
-        qsp.last_execution_time DESC
-) AS qsp
-WHERE qsrs.database_id = @database_id
-OPTION(RECOMPILE, OPTIMIZE FOR (@plans_top = 9223372036854775807));' + @nc10;
+    SELECT DISTINCT
+        qsrs.plan_id
+    FROM #query_store_runtime_stats AS qsrs
+    WHERE qsrs.database_id = @database_id
+) AS qsrs
+JOIN ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+  ON qsp.plan_id = qsrs.plan_id
+WHERE qsp.is_online_index_plan = 0
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -7231,9 +14599,7 @@ WITH
 )
 EXECUTE sys.sp_executesql
     @sql,
-  N'@plans_top bigint,
-    @database_id int',
-    @plans_top,
+  N'@database_id integer',
     @database_id;
 
 IF @troubleshoot_performance = 1
@@ -7254,6 +14620,110 @@ BEGIN
 END; /*End getting query plans*/
 
 /*
+all_plan_ids lists every plan of each query. A subquery per plan
+in the insert above read sys.query_store_plan once per plan, about
+20 ms each on a big Query Store, so read it once here instead.
+The hash join keeps it to one read: with few plans in
+#query_store_plan, a nested loops join reads the in-memory part
+of sys.query_store_plan again for every plan it finds.
+*/
+SELECT
+    @current_table = 'inserting #all_plan_ids',
+    @sql = @isolation_level;
+
+IF @troubleshoot_performance = 1
+BEGIN
+    EXECUTE sys.sp_executesql
+        @troubleshoot_insert,
+      N'@current_table nvarchar(100)',
+        @current_table;
+
+    SET STATISTICS XML ON;
+END;
+
+SELECT
+    @sql += N'
+SELECT
+    qsp.query_id,
+    qsp.plan_id
+FROM ' + @database_name_quoted + N'.sys.query_store_plan AS qsp
+WHERE EXISTS
+(
+    SELECT
+        1/0
+    FROM #query_store_plan AS qsp2
+    WHERE qsp2.query_id = qsp.query_id
+    AND   qsp2.database_id = @database_id
+)
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
+
+IF @debug = 1
+BEGIN
+    PRINT LEN(@sql);
+    PRINT @sql;
+END;
+
+INSERT
+    #all_plan_ids
+WITH
+    (TABLOCK)
+(
+    query_id,
+    plan_id
+)
+EXECUTE sys.sp_executesql
+    @sql,
+  N'@database_id integer',
+    @database_id;
+
+IF @troubleshoot_performance = 1
+BEGIN
+    SET STATISTICS XML OFF;
+
+    EXECUTE sys.sp_executesql
+        @troubleshoot_update,
+      N'@current_table nvarchar(100)',
+        @current_table;
+
+    EXECUTE sys.sp_executesql
+        @troubleshoot_info,
+      N'@sql nvarchar(max),
+        @current_table nvarchar(100)',
+        @sql,
+        @current_table;
+END;
+
+SELECT
+    @current_table = 'updating #query_store_plan all_plan_ids';
+
+UPDATE
+    qsp
+SET
+    qsp.all_plan_ids =
+        STUFF
+        (
+            (
+                SELECT
+                    ', ' +
+                    RTRIM(ap.plan_id)
+                FROM #all_plan_ids AS ap
+                WHERE ap.query_id = qsp.query_id
+                ORDER BY
+                    ap.plan_id
+                FOR
+                    XML
+                    PATH(''),
+                    TYPE
+            ).value('./text()[1]', 'varchar(max)'),
+            1,
+            2,
+            ''
+        )
+FROM #query_store_plan AS qsp
+WHERE qsp.database_id = @database_id
+OPTION(RECOMPILE); /*End getting all plan ids*/
+
+/*
 This gets some query information
 */
 SELECT
@@ -7270,14 +14740,34 @@ BEGIN
     SET STATISTICS XML ON;
 END;
 
+/*
+Parameter Sensitive Plan variants have object_id 0, so they show
+the object of their parent query instead of Adhoc.
+
+Joins instead of an apply and a subquery per query, so the hash
+join reads each view once. Per query, nested loops read the
+in-memory part of sys.query_store_query again, about 14 ms each
+on a Query Store with 16,000 queries.
+*/
 SELECT
     @sql += N'
 SELECT
     @database_id,
     qsq.query_id,
     qsq.query_text_id,
-    qsq.context_settings_id,
-    qsq.object_id,
+    qsq.context_settings_id,' +
+    CASE
+        WHEN @sql_2022_views = 1
+        THEN N'
+    object_id =
+        ISNULL
+        (
+            qsqv.parent_object_id,
+            qsq.object_id
+        ),'
+        ELSE N'
+    qsq.object_id,'
+    END + N'
     qsq.batch_sql_handle,
     qsq.query_hash,
     qsq.is_internal_query,
@@ -7303,18 +14793,51 @@ SELECT
     (qsq.last_compile_memory_kb / 1024.),
     (qsq.max_compile_memory_kb / 1024.),
     qsq.is_clouddb_internal_query
-FROM #query_store_plan AS qsp
-CROSS APPLY
+FROM
 (
-    SELECT TOP (1)
-        qsq.*
-    FROM ' + @database_name_quoted + N'.sys.query_store_query AS qsq
-    WHERE qsq.query_id = qsp.query_id
-    ORDER BY
-        qsq.last_execution_time DESC
-) AS qsq
-WHERE qsp.database_id = @database_id
-OPTION(RECOMPILE);' + @nc10;
+    SELECT
+        qsq.*,
+        n =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY
+                    qsq.query_id
+                ORDER BY
+                    qsq.last_execution_time DESC
+            )
+    FROM
+    (
+        /*
+        A query with more than one plan would otherwise get a row per plan
+        */
+        SELECT DISTINCT
+            qsp.query_id
+        FROM #query_store_plan AS qsp
+        WHERE qsp.database_id = @database_id
+    ) AS qsp
+    JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq
+      ON qsq.query_id = qsp.query_id
+) AS qsq' +
+    CASE
+        WHEN @sql_2022_views = 1
+        THEN N'
+LEFT JOIN
+(
+    SELECT
+        qsqv.query_variant_query_id,
+        parent_object_id =
+            MAX(qsq_parent.object_id)
+    FROM ' + @database_name_quoted + N'.sys.query_store_query_variant AS qsqv
+    JOIN ' + @database_name_quoted + N'.sys.query_store_query AS qsq_parent
+      ON qsq_parent.query_id = qsqv.parent_query_id
+    GROUP BY
+        qsqv.query_variant_query_id
+) AS qsqv
+  ON qsqv.query_variant_query_id = qsq.query_id'
+        ELSE N''
+    END + N'
+WHERE qsq.n = 1
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
 IF @debug = 1
 BEGIN
@@ -7397,6 +14920,10 @@ BEGIN
         SET STATISTICS XML ON;
     END;
 
+    /*
+    The hash join reads sys.query_store_query once. Nested loops read
+    its in-memory part again for every matching query, about 14 ms each.
+    */
     SELECT
         @sql += N'
     SELECT
@@ -7415,7 +14942,7 @@ BEGIN
       @new
       WHEN 1
       THEN N',
-        SUM(qsrs.count_executions * (qsrs.avg_num_physical_io_reads * 8)) / 1024.,
+        SUM(qsrs.count_executions * qsrs.avg_num_physical_io_reads),
         SUM(qsrs.count_executions * qsrs.avg_log_bytes_used) / 1048576.,
         SUM(qsrs.count_executions * (qsrs.avg_tempdb_space_used * 8)) / 1024.'
       ELSE N',
@@ -7436,9 +14963,18 @@ BEGIN
         FROM #query_store_query AS qsq2
         WHERE qsq2.query_hash = qsq.query_hash
     )
+    /*
+    Without the date restriction these totals sum every runtime stats row
+    in Query Store history for the hash, which sits next to window-scoped
+    columns in the same output row and inflates by however long Query
+    Store retention is. Matches the date semantics of the main where
+    clause and the wait sort order joins.
+    */
+    AND qsrs.last_execution_time >= @start_date
+    AND qsrs.last_execution_time < @end_date
     GROUP BY
         qsq.query_hash
-    OPTION(RECOMPILE);
+    OPTION(RECOMPILE, HASH JOIN);
 ';
 
     IF @debug = 1
@@ -7469,8 +15005,12 @@ BEGIN
     )
     EXECUTE sys.sp_executesql
         @sql,
-      N'@database_id integer',
-        @database_id;
+      N'@database_id integer,
+        @start_date datetimeoffset(7),
+        @end_date datetimeoffset(7)',
+        @database_id,
+        @start_date,
+        @end_date;
 
     IF @troubleshoot_performance = 1
     BEGIN
@@ -7532,7 +15072,16 @@ SELECT
     qsqt.statement_sql_handle,
     qsqt.is_part_of_encrypted_module,
     qsqt.has_restricted_text
-FROM #query_store_query AS qsq
+FROM
+(
+    /*
+    Queries can share a query text, so take each text once
+    */
+    SELECT DISTINCT
+        qsq.query_text_id
+    FROM #query_store_query AS qsq
+    WHERE qsq.database_id = @database_id
+) AS qsq
 CROSS APPLY
 (
     SELECT TOP (1)
@@ -7540,7 +15089,6 @@ CROSS APPLY
     FROM ' + @database_name_quoted + N'.sys.query_store_query_text AS qsqt
     WHERE qsqt.query_text_id = qsq.query_text_id
 ) AS qsqt
-WHERE qsq.database_id = @database_id
 OPTION(RECOMPILE);' + @nc10;
 
 IF @debug = 1
@@ -7586,6 +15134,9 @@ END; /*End getting query text*/
 /*
 Here we try to get some data from the "plan cache"
 that isn't available in Query Store :(
+
+The hash join reads sys.dm_exec_query_stats once. With few query
+texts, nested loops read the whole plan cache again for every text.
 */
 SELECT
     @sql = N'',
@@ -7725,7 +15276,7 @@ FROM
 ) AS deqs_with_lasts
 GROUP BY
     deqs_with_lasts.statement_sql_handle
-OPTION(RECOMPILE);
+OPTION(RECOMPILE, HASH JOIN);
 
 SELECT
     @rc = ROWCOUNT_BIG();
@@ -7995,55 +15546,139 @@ SELECT
     qsws_with_lasts.wait_category_desc,
     total_query_wait_time_ms =
         SUM(qsws_with_lasts.total_query_wait_time_ms),
+    /*
+    Weighted like the runtime stats averages. Query Store computes
+    avg_query_wait_time_ms as the total of the interval divided by some number
+    of executions, so total / avg recovers the count Query Store itself
+    averaged over in that interval. That is not always all the
+    executions in the interval: it can be 1, or only the
+    executions that had this wait.
+    SUM(total) / SUM(total / avg) combines the averages Query Store computed.
+    AVG() of the interval averages gave a quiet interval the same weight
+    as a busy one.
+    */
     avg_query_wait_time_ms =
-        SUM(qsws_with_lasts.avg_query_wait_time_ms),
+        SUM(qsws_with_lasts.total_query_wait_time_ms) /
+        NULLIF
+        (
+            SUM(qsws_with_lasts.total_query_wait_time_ms / NULLIF(qsws_with_lasts.avg_query_wait_time_ms, 0)),
+            0
+        ),
     last_query_wait_time_ms =
         MAX(qsws_with_lasts.partitioned_last_query_wait_time_ms),
     min_query_wait_time_ms =
-        SUM(qsws_with_lasts.min_query_wait_time_ms),
+        MIN(qsws_with_lasts.min_query_wait_time_ms),
     max_query_wait_time_ms =
-        SUM(qsws_with_lasts.max_query_wait_time_ms)
+        MAX(qsws_with_lasts.max_query_wait_time_ms),
+    qsws_with_lasts.from_regression_baseline,
+    last_runtime_stats_interval_id =
+        MAX(qsws_with_lasts.runtime_stats_interval_id)
 FROM
 (
     SELECT
         qsws.*,
+        from_regression_baseline =
+            qsrs_plans.from_regression_baseline,
         /*
-        We need this here to make sure that PARTITION BY runs before GROUP BY but after CROSS APPLY.
+        We need this here to make sure that PARTITION BY runs before GROUP BY.
         If it were after GROUP BY, then we would be dealing with already aggregated data.
-        If it were inside the CROSS APPLY, then we would be dealing with windows of size one.
-        Both are very wrong, so we need this.
+        In regression mode, each time period gets its own last value.
+        The last value comes from the row whose runtime stats row has the
+        latest last_execution_time, whatever its execution type, as for
+        the runtime stats above. A tie goes to the later interval.
         */
         partitioned_last_query_wait_time_ms =
             LAST_VALUE(qsws.last_query_wait_time_ms) OVER
             (
                 PARTITION BY
                     qsws.plan_id,
-                    qsws.execution_type,
+                    qsrs_plans.from_regression_baseline,
                     qsws.wait_category_desc
                 ORDER BY
+                    qsws.runtime_last_execution_time ASC,
                     qsws.runtime_stats_interval_id ASC
                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
             )
-    FROM #query_store_runtime_stats AS qsrs
+    FROM #query_store_runtime_stats AS qsrs_plans
     CROSS APPLY
     (
-        SELECT TOP (5)
-            qsws.*
+        /*
+        Pull every wait category for the runtime stats rows that
+        #query_store_runtime_stats aggregated for this plan. The EXISTS
+        uses the same where clause, so waits cover the same time window,
+        execution types, and filters as every other metric, not just the
+        latest interval that the plan ran in. In regression mode, each
+        plan has one row per time period, and each row takes only its own
+        period''s waits. Waits with no time are skipped. Filtering on
+        min_query_wait_time_ms > 0 here used to drop real waits: Query
+        Store can report a minimum of 0 for a wait category that has wait
+        time in the interval. A TOP (5)
+        ORDER BY avg_query_wait_time_ms DESC here used to drop every wait
+        category past the fifth. Query Store keeps a small, fixed set of
+        wait categories, so pulling all of them does not blow up the
+        row count.
+        */';
+
+    /*
+    A separate statement, not + inside the literal above: the pieces of one
+    expression are each shorter than 4000 characters, so their sum would be
+    cut to nvarchar(4000) before it ever reached @sql.
+    */
+    SELECT
+        @sql += N'
+        SELECT
+            qsws.*,
+            runtime_last_execution_time =
+                (
+                    SELECT
+                        MAX(qsrs_last.last_execution_time)
+                    FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs_last
+                    WHERE qsrs_last.plan_id = qsws.plan_id
+                    AND   qsrs_last.runtime_stats_interval_id = qsws.runtime_stats_interval_id
+                    AND   qsrs_last.execution_type = qsws.execution_type
+                )
         FROM ' + @database_name_quoted + N'.sys.query_store_wait_stats AS qsws
-        WHERE qsws.runtime_stats_interval_id = qsrs.runtime_stats_interval_id
-        AND   qsws.plan_id = qsrs.plan_id
+        WHERE qsws.plan_id = qsrs_plans.plan_id
         AND   qsws.wait_category > 0
-        AND   qsws.min_query_wait_time_ms > 0
-        ORDER BY
-            qsws.avg_query_wait_time_ms DESC
+        AND   qsws.total_query_wait_time_ms > 0
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM ' + @database_name_quoted + N'.sys.query_store_runtime_stats AS qsrs
+                  WHERE qsrs.plan_id = qsws.plan_id
+                  AND   qsrs.runtime_stats_interval_id = qsws.runtime_stats_interval_id
+                  AND   qsrs.execution_type = qsws.execution_type
+                  ';
+
+    SELECT
+        @sql +=
+            CASE
+                WHEN @regression_mode = 1
+                THEN N'AND ( ( 1 = 1
+                  ' + @regression_where_clause + N' )
+                  OR
+                  ( 1 = 1
+                  ' + @where_clause + N' ) )
+                  AND   CASE
+                              WHEN qsrs.last_execution_time >= @start_date
+                              AND  qsrs.last_execution_time < @end_date
+                              THEN ''No''
+                              ELSE ''Yes''
+                          END = qsrs_plans.from_regression_baseline'
+                ELSE @where_clause
+            END;
+
+    SELECT
+        @sql += N'
+              )
     ) AS qsws
-    WHERE qsrs.database_id = @database_id
+    WHERE qsrs_plans.database_id = @database_id
 ) AS qsws_with_lasts
 GROUP BY
     qsws_with_lasts.plan_id,
-    qsws_with_lasts.wait_category_desc
-HAVING
-    SUM(qsws_with_lasts.min_query_wait_time_ms) > 0.
+    qsws_with_lasts.wait_category_desc,
+    qsws_with_lasts.from_regression_baseline
 OPTION(RECOMPILE);' + @nc10;
 
     IF @debug = 1
@@ -8064,7 +15699,160 @@ OPTION(RECOMPILE);' + @nc10;
         avg_query_wait_time_ms,
         last_query_wait_time_ms,
         min_query_wait_time_ms,
-        max_query_wait_time_ms
+        max_query_wait_time_ms,
+        from_regression_baseline,
+        last_runtime_stats_interval_id
+    )
+    EXECUTE sys.sp_executesql
+        @sql,
+        @parameters,
+        @top,
+        @start_date,
+        @end_date,
+        @execution_count,
+        @duration_ms,
+        @execution_type_desc,
+        @database_id,
+        @queries_top,
+        @work_start_utc,
+        @work_end_utc,
+        @regression_baseline_start_date,
+        @regression_baseline_end_date;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @sql,
+            @current_table;
+    END;
+END; /*End getting wait stats*/
+
+/*
+If tuning recommendations are available, we'll grab them here
+*/
+IF
+(
+    @new = 1
+AND @expert_mode = 1
+)
+BEGIN
+    SELECT
+        @current_table = 'inserting #tuning_recommendations',
+        @sql = @isolation_level;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    /* The OPENJSON query doesn't work on pre-2017 compatibility levels. */
+    SELECT
+        @sql += N'
+SELECT
+    @database_id,
+    plan_force_flat.score,
+    plan_force_flat.last_refresh,
+    plan_force_flat.regressed_plan_id,
+    plan_force_flat.recommended_plan_id
+FROM
+(
+    SELECT
+        plan_force_json.score,
+        plan_force_json.last_refresh,
+        regressed_plan_id =
+            TRY_CAST
+            (
+                LTRIM
+                (
+                    SUBSTRING
+                    (
+                        plan_force_json.detail,
+                        CHARINDEX(''regressedPlanId: '', plan_force_json.detail) + LEN(''regressedPlanId: ''),
+                        IIF
+                        (
+                            CHARINDEX('','', plan_force_json.detail, CHARINDEX(''regressedPlanId: '', plan_force_json.detail) + LEN('','')) = 0,
+                            LEN(plan_force_json.detail),
+                            CHARINDEX('','', plan_force_json.detail, CHARINDEX(''regressedPlanId: '', plan_force_json.detail) + LEN('',''))
+                        )
+                        - LEN(''regressedPlanId: '') - CHARINDEX(''regressedPlanId: '', plan_force_json.detail)
+                    )
+                ) AS bigint
+            ),
+        recommended_plan_id =
+            TRY_CAST
+            (
+                LTRIM
+                (
+                    SUBSTRING
+                    (
+                        plan_force_json.detail,
+                        CHARINDEX(''recommendedPlanId: '', plan_force_json.detail) + LEN(''recommendedPlanId: ''),
+                        IIF
+                        (
+                            CHARINDEX('','', plan_force_json.detail, CHARINDEX(''recommendedPlanId: '', plan_force_json.detail) + LEN('','')) = 0,
+                            LEN(plan_force_json.detail),
+                            CHARINDEX('','', plan_force_json.detail, CHARINDEX(''recommendedPlanId: '', plan_force_json.detail) + LEN('',''))
+                        )
+                        - LEN(''recommendedPlanId: '') - CHARINDEX(''recommendedPlanId: '', plan_force_json.detail)
+                    )
+                ) AS bigint
+            )
+    FROM
+    (
+        SELECT
+            tr.score,
+            tr.last_refresh,
+            detail =
+            (
+                SELECT
+                    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                        tr.details,
+                    ''{'', ''''), ''}'', ''''), ''"'', ''''), '':'', '': ''), ''planForceDetails: '', ''''), '','', '', '')
+            )
+        FROM ' + @database_name_quoted + N'.sys.dm_db_tuning_recommendations AS tr
+    ) AS plan_force_json
+) AS plan_force_flat
+WHERE EXISTS
+      (
+          SELECT
+              1/0
+          FROM #query_store_plan AS qsp
+          WHERE plan_force_flat.regressed_plan_id = qsp.plan_id
+          AND   qsp.database_id = @database_id
+      )
+OPTION(RECOMPILE);' + @nc10;
+
+    IF @debug = 1
+    BEGIN
+        PRINT LEN(@sql);
+        PRINT @sql;
+    END;
+
+    INSERT
+        #tuning_recommendations
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        score,
+        last_refresh,
+        regressed_plan_id,
+        recommended_plan_id
     )
     EXECUTE sys.sp_executesql
         @sql,
@@ -8087,7 +15875,7 @@ OPTION(RECOMPILE);' + @nc10;
             @sql,
             @current_table;
     END;
-END; /*End getting wait stats*/
+END; /*End getting tuning recommendations*/
 
 /*
 This gets context info and settings
@@ -8293,6 +16081,10 @@ BEGIN
         SET STATISTICS XML ON;
     END;
 
+    /*
+    The hash join reads the in-memory part of the view once. Nested
+    loops read it again for every feedback row, about 14 ms each.
+    */
     SELECT
         @sql += N'
 SELECT
@@ -8311,8 +16103,9 @@ WHERE EXISTS
               1/0
           FROM #query_store_plan AS qsp
           WHERE qspf.plan_id = qsp.plan_id
+          AND   qsp.database_id = @database_id
       )
-OPTION(RECOMPILE);' + @nc10;
+OPTION(RECOMPILE, HASH JOIN);' + @nc10;
 
     IF @debug = 1
     BEGIN
@@ -8385,6 +16178,7 @@ WHERE EXISTS
               1/0
           FROM #query_store_plan AS qsp
           WHERE qsqv.query_variant_query_id = qsp.query_id
+          AND   qsp.database_id = @database_id
       )
 OPTION(RECOMPILE);' + @nc10;
 
@@ -8458,6 +16252,7 @@ WHERE EXISTS
               1/0
           FROM #query_store_plan AS qsp
           WHERE qsqh.query_id = qsp.query_id
+          AND   qsp.database_id = @database_id
       )
 OPTION(RECOMPILE);' + @nc10;
 
@@ -8535,6 +16330,7 @@ WHERE EXISTS
           FROM #query_store_plan AS qsp
           WHERE qspfl.query_id = qsp.query_id
           AND   qspfl.plan_id = qsp.plan_id
+          AND   qsp.database_id = @database_id
       )
 OPTION(RECOMPILE);' + @nc10;
 
@@ -8606,6 +16402,7 @@ WHERE EXISTS
               1/0
           FROM #query_store_plan_forcing_locations AS qspfl
           WHERE qspfl.replica_group_id = qsr.replica_group_id
+          AND   qspfl.database_id = @database_id
       )
 OPTION(RECOMPILE);' + @nc10;
 
@@ -8685,6 +16482,7 @@ WHERE EXISTS
               1/0
           FROM #query_store_plan AS qsp
           WHERE TRY_CAST(datc.type_value AS bigint) = qsp.query_id
+          AND   qsp.database_id = @database_id
       )
 OPTION(RECOMPILE);' + @nc10;
 
@@ -8749,16 +16547,87 @@ BEGIN
         @sql = @isolation_level,
         @current_table = 'selecting final results';
 
+    /* Force raw numeric output when logging to tables */
+    IF @log_to_table = 1
+    BEGIN
+        SELECT
+            @format_output = 0,
+            @fo = 0;
+    END;
+
+    /* Build column list for INSERT when logging */
+    IF @log_to_table = 1
+    BEGIN
+        /* Build list of @ColumnDefinitions column names (excluding n) */
+        SELECT
+            @insert_column_list =
+            (
+                SELECT
+                    N', ' + cd.column_name
+                FROM @ColumnDefinitions AS cd
+                WHERE (@expert_mode = 1 OR cd.expert_only = 0)
+                AND
+                (
+                    cd.is_conditional = 0
+                    OR
+                    (
+                       cd.is_conditional = 1
+                       AND cd.condition_param IS NOT NULL
+                       AND CASE
+                               WHEN cd.condition_param = N'sql_2022_views'
+                               THEN @sql_2022_views
+                               WHEN cd.condition_param = N'new'
+                               THEN @new
+                               WHEN cd.condition_param = N'regression_mode'
+                               THEN @regression_mode
+                               WHEN cd.condition_param = N'include_query_hash_totals'
+                               THEN @include_query_hash_totals
+                               WHEN cd.condition_param = N'new_with_hash_totals'
+                               THEN CASE
+                                        WHEN @new = 1
+                                        AND  @include_query_hash_totals = 1
+                                        THEN 1
+                                        ELSE 0
+                                    END
+                               ELSE 0
+                           END = cd.condition_value
+                    )
+                )
+                AND cd.column_id <> 2000 /* exclude n */
+                ORDER BY
+                    cd.column_id
+                FOR XML
+                    PATH(''),
+                    TYPE
+            ).value('.', 'nvarchar(max)');
+
+        /* Build full column list: prefix columns + dynamic columns */
+        SET @insert_column_list =
+            N'source, database_name, query_id, plan_id, all_plan_ids, ' +
+            N'query_plan_hash, query_hash, statement_sql_handle, ' +
+            N'execution_type_desc, object_name, query_sql_text, query_plan, compatibility_level' +
+            @insert_column_list;
+    END;
+
     SELECT
         @sql +=
         CONVERT
         (
             nvarchar(max),
-        N'
+        CASE
+            WHEN @log_to_table = 1
+            THEN N'
+INSERT INTO ' + @log_table_runtime_stats + N' (' + @insert_column_list + N')
+SELECT
+    x.' + REPLACE(@insert_column_list, N', ', N', x.') + N'
+FROM
+('
+            ELSE N'
 SELECT
     x.*
 FROM
-(
+('
+        END + N'
     SELECT
         source = ''runtime_stats'',
         database_name = DB_NAME(qsrs.database_id),
@@ -8766,7 +16635,8 @@ FROM
         qsrs.plan_id,
         qsp.all_plan_ids,' +
         CASE
-            WHEN @include_plan_hashes IS NOT NULL
+            WHEN @log_to_table = 1
+            OR   @include_plan_hashes IS NOT NULL
             OR   @ignore_plan_hashes IS NOT NULL
             OR   @sort_order = 'plan count by hashes'
             OR   @expert_mode = 1
@@ -8775,7 +16645,8 @@ FROM
             ELSE N''
         END +
         CASE
-            WHEN @include_query_hashes IS NOT NULL
+            WHEN @log_to_table = 1
+            OR   @include_query_hashes IS NOT NULL
             OR   @ignore_query_hashes IS NOT NULL
             OR   @sort_order = 'plan count by hashes'
             OR   @include_query_hash_totals = 1
@@ -8784,7 +16655,8 @@ FROM
             ELSE N''
         END +
         CASE
-            WHEN @include_sql_handles IS NOT NULL
+            WHEN @log_to_table = 1
+            OR   @include_sql_handles IS NOT NULL
             OR   @ignore_sql_handles IS NOT NULL
             THEN N'
         qsqt.statement_sql_handle,'
@@ -8798,9 +16670,9 @@ FROM
         sql_plan_file = CAST(NULL AS NVARCHAR(30)),
         query_plan =
              CASE
-                 WHEN TRY_CAST(qsp.query_plan AS xml) IS NOT NULL
-                 THEN TRY_CAST(qsp.query_plan AS xml)
-                 WHEN TRY_CAST(qsp.query_plan AS xml) IS NULL
+                 WHEN qpx.query_plan_xml IS NOT NULL
+                 THEN qpx.query_plan_xml
+                 WHEN qpx.query_plan_xml IS NULL
                  THEN
                      (
                          SELECT
@@ -8995,6 +16867,13 @@ SELECT
     ) AS qsp
     CROSS APPLY
     (
+        /* One xml conversion per plan; the query_plan CASE reuses it, not a TRY_CAST in each branch */
+        SELECT
+            query_plan_xml =
+                TRY_CAST(qsp.query_plan AS xml)
+    ) AS qpx
+    CROSS APPLY
+    (
         SELECT TOP (1)
             qsqt.*
         FROM #query_store_query AS qsq
@@ -9019,7 +16898,7 @@ SELECT
     );
 
     /*
-    Get wait stats if we can
+    Get wait stats and tuning recommendations if we can
     */
     IF
     (
@@ -9075,11 +16954,18 @@ SELECT
                             END + N' '' ms)''
                        FROM #query_store_wait_stats AS qsws
                        WHERE qsws.plan_id = qsrs.plan_id
-                       AND   qsws.database_id = qsrs.database_id
+                       AND   qsws.database_id = qsrs.database_id' +
+                            CASE
+                                WHEN @regression_mode = 1
+                                THEN N'
+                       AND   qsws.from_regression_baseline = qsrs.from_regression_baseline'
+                                ELSE N''
+                            END + N'
                        GROUP BY
                            qsws.wait_category_desc
                        ORDER BY
-                           SUM(qsws.avg_query_wait_time_ms) DESC
+                           SUM(qsws.avg_query_wait_time_ms) DESC,
+                           qsws.wait_category_desc
                        FOR XML
                            PATH(''''),
                            TYPE
@@ -9091,6 +16977,39 @@ SELECT
     ) AS w'
     );
     END; /*End wait stats query*/
+
+    /*
+    Get tuning recommendations if we can
+    */
+    IF
+    (
+        @new = 1
+    AND @expert_mode = 1
+    )
+    BEGIN
+        SELECT
+            @sql +=
+        CONVERT
+        (
+            nvarchar(max),
+            N'
+    OUTER APPLY
+    (
+        SELECT TOP (1)
+            plan_force_recommendation_status =
+                N''Considered regressed from plan_id '' +
+                CONVERT(nvarchar(20), qstr.recommended_plan_id) +
+                N''. That plan may not be the best plan, but it is scored '' +
+                CONVERT(nvarchar(20), qstr.score) +
+                N'' out of 100 for being better than this plan.''
+        FROM #tuning_recommendations AS qstr
+        WHERE qstr.regressed_plan_id = qsrs.plan_id
+        AND   qstr.database_id = qsrs.database_id
+        ORDER BY
+            qstr.last_refresh DESC
+    ) AS tr'
+        );
+    END; /*End tuning recommendations query*/
 
     /*Strap on the query hash totals table*/
     IF @include_query_hash_totals = 1
@@ -9139,7 +17058,8 @@ ORDER BY
                   WHEN 'writes' THEN N'x.avg_logical_io_writes_mb'
                   WHEN 'duration' THEN N'x.avg_duration_ms'
                   WHEN 'memory' THEN N'x.avg_query_max_used_memory_mb'
-                  WHEN 'tempdb' THEN CASE WHEN @new = 1 THEN N'x.avg_tempdb_space_used_mb' ELSE N'x.avg_cpu_time_ms' END
+                  WHEN 'log' THEN N'x.avg_log_bytes_used_mb'
+                  WHEN 'tempdb' THEN N'x.avg_tempdb_space_used_mb'
                   WHEN 'executions' THEN N'x.count_executions'
                   WHEN 'recent' THEN N'x.last_execution_time'
                   WHEN 'rows' THEN N'x.avg_rowcount'
@@ -9149,7 +17069,8 @@ ORDER BY
                   WHEN 'total writes' THEN N'x.total_logical_io_writes_mb'
                   WHEN 'total duration' THEN N'x.total_duration_ms'
                   WHEN 'total memory' THEN N'x.total_query_max_used_memory_mb'
-                  WHEN 'total tempdb' THEN CASE WHEN @new = 1 THEN N'x.total_tempdb_space_used_mb' ELSE N'x.total_cpu_time_ms' END
+                  WHEN 'total log' THEN N'x.total_log_bytes_used_mb'
+                  WHEN 'total tempdb' THEN N'x.total_tempdb_space_used_mb'
                   WHEN 'total rows' THEN N'x.total_rowcount'
                   WHEN 'plan count by hashes' THEN N'x.plan_hash_count_for_query_hash DESC,
     x.query_hash_from_hash_counting'
@@ -9184,7 +17105,8 @@ ORDER BY
                   WHEN 'writes' THEN N'TRY_PARSE(x.avg_logical_io_writes_mb AS decimal(19,2))'
                   WHEN 'duration' THEN N'TRY_PARSE(x.avg_duration_ms AS decimal(19,2))'
                   WHEN 'memory' THEN N'TRY_PARSE(x.avg_query_max_used_memory_mb AS decimal(19,2))'
-                  WHEN 'tempdb' THEN CASE WHEN @new = 1 THEN N'TRY_PARSE(x.avg_tempdb_space_used_mb AS decimal(19,2))' ELSE N'TRY_PARSE(x.avg_cpu_time_ms AS decimal(19,2))' END
+                  WHEN 'log' THEN N'TRY_PARSE(x.avg_log_bytes_used_mb AS decimal(19,2))'
+                  WHEN 'tempdb' THEN N'TRY_PARSE(x.avg_tempdb_space_used_mb AS decimal(19,2))'
                   WHEN 'executions' THEN N'TRY_PARSE(x.count_executions AS decimal(19,2))'
                   WHEN 'recent' THEN N'x.last_execution_time'
                   WHEN 'rows' THEN N'TRY_PARSE(x.avg_rowcount AS decimal(19,2))'
@@ -9194,24 +17116,38 @@ ORDER BY
                   WHEN 'total writes' THEN N'TRY_PARSE(x.total_logical_io_writes_mb AS decimal(19,2))'
                   WHEN 'total duration' THEN N'TRY_PARSE(x.total_duration_ms AS decimal(19,2))'
                   WHEN 'total memory' THEN N'TRY_PARSE(x.total_query_max_used_memory_mb AS decimal(19,2))'
-                  WHEN 'total tempdb' THEN CASE WHEN @new = 1 THEN N'TRY_PARSE(x.total_tempdb_space_used_mb AS decimal(19,2))' ELSE N'TRY_PARSE(x.total_cpu_time_ms AS decimal(19,2))' END
+                  WHEN 'total log' THEN N'TRY_PARSE(x.total_log_bytes_used_mb AS decimal(19,2))'
+                  WHEN 'total tempdb' THEN N'TRY_PARSE(x.total_tempdb_space_used_mb AS decimal(19,2))'
                   WHEN 'total rows' THEN N'TRY_PARSE(x.total_rowcount AS decimal(19,2))'
                   WHEN 'plan count by hashes' THEN N'TRY_PARSE(x.plan_hash_count_for_query_hash AS decimal(19,2)) DESC,
     x.query_hash_from_hash_counting'
                   ELSE CASE WHEN @sort_order_is_a_wait = 1 THEN N'TRY_PARSE(x.total_wait_time_from_sort_order_ms AS decimal(19,2))' ELSE N'TRY_PARSE(x.avg_cpu_time_ms AS decimal(19,2))' END
              END END
     END
-             + N' DESC
+             /* database_name and plan_id break ties, so a rerun returns the same order */
+             + N' DESC,
+    x.database_name,
+    x.plan_id
 OPTION(RECOMPILE);' + @nc10
     );
 
     IF @debug = 1
     BEGIN
+        /*
+        PRINT truncates at 4000 chars for nvarchar/8000 for varchar, so
+        long @sql needs to be chunked. SUBSTRING's third argument is
+        length, not end-position — the previous calls had 4001/8000,
+        8001/12000, 12001/16000 which tiled *lengths* against *starts*
+        and produced massively overlapping windows (each chunk dumped
+        8k/12k/16k chars from its start, not the intended 4k). The
+        first chunk also started at 0, which SUBSTRING treats as "one
+        before position 1" — only 3,999 chars came out. Fixed both.
+        */
         PRINT LEN(@sql);
-        PRINT SUBSTRING(@sql, 0, 4000);
-        PRINT SUBSTRING(@sql, 4001, 8000);
-        PRINT SUBSTRING(@sql, 8001, 12000);
-        PRINT SUBSTRING(@sql, 12001, 16000);
+        PRINT SUBSTRING(@sql,     1, 4000);
+        PRINT SUBSTRING(@sql,  4001, 4000);
+        PRINT SUBSTRING(@sql,  8001, 4000);
+        PRINT SUBSTRING(@sql, 12001, 4000);
     END;
 
     EXECUTE sys.sp_executesql
@@ -9220,12 +17156,16 @@ OPTION(RECOMPILE);' + @nc10
         @timezone sysname',
         @utc_offset_string,
         @timezone;
+
 END; /*End runtime stats main query*/
 ELSE
 BEGIN
-    SELECT
-        result =
-            '#query_store_runtime_stats is empty';
+    IF @log_to_table = 0
+    BEGIN
+        SELECT
+            result =
+                '#query_store_runtime_stats is empty';
+    END;
 END;
 
 /*
@@ -9236,6 +17176,7 @@ Format numeric values based on @format_output
 IF
 (
     @expert_mode = 1
+  OR @log_to_table = 1 /* logging must populate every secondary table regardless of expert mode; each section's display and empty-message paths below are guarded by @log_to_table = 0, so opening these gates during a logging run emits no result sets */
   OR
   (
        @only_queries_with_hints = 1
@@ -9254,6 +17195,7 @@ BEGIN
         */
         IF @expert_mode = 1
         OR @only_queries_with_feedback = 1
+        OR @log_to_table = 1
         BEGIN
             IF EXISTS
                (
@@ -9311,7 +17253,9 @@ BEGIN
                         qspf.last_updated_time
                 FROM #query_store_plan_feedback AS qspf
                 ORDER BY
-                    qspf.plan_id
+                    qspf.plan_id,
+                    qspf.plan_feedback_id,
+                    qspf.database_id
                 OPTION(RECOMPILE);' + @nc10;
 
                 IF @debug = 1
@@ -9320,12 +17264,35 @@ BEGIN
                     PRINT @sql;
                 END;
 
-                EXECUTE sys.sp_executesql
-                    @sql,
-                  N'@timezone sysname, @utc_offset_string nvarchar(6)',
-                    @timezone, @utc_offset_string;
+                IF @log_to_table = 1
+                BEGIN
+                    SET @insert_sql =
+                        @isolation_level +
+                        N'INSERT INTO ' + @log_table_plan_feedback +
+                        N' (database_name, plan_feedback_id, plan_id, feature_desc, feedback_data, state_desc, create_time, create_time_utc, last_updated_time, last_updated_time_utc) ' +
+                        STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+                    IF @debug = 1
+                    BEGIN
+                        PRINT @insert_sql;
+                    END;
+
+                    EXECUTE sys.sp_executesql
+                        @insert_sql,
+                      N'@timezone sysname, @utc_offset_string nvarchar(6)',
+                        @timezone, @utc_offset_string;
+                END;
+
+                IF @log_to_table = 0
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @sql,
+                      N'@timezone sysname, @utc_offset_string nvarchar(6)',
+                        @timezone, @utc_offset_string;
+                END;
             END;
             ELSE IF @only_queries_with_feedback = 1
+            AND @log_to_table = 0
             BEGIN
                 SELECT
                     result = '#query_store_plan_feedback is empty';
@@ -9334,6 +17301,7 @@ BEGIN
 
         IF @expert_mode = 1
         OR @only_queries_with_hints = 1
+        OR @log_to_table = 1
         BEGIN
             IF EXISTS
                (
@@ -9371,7 +17339,9 @@ BEGIN
                     qsqh.source_desc
                 FROM #query_store_query_hints AS qsqh
                 ORDER BY
-                    qsqh.query_id
+                    qsqh.query_id,
+                    qsqh.query_hint_id,
+                    qsqh.database_id
                 OPTION(RECOMPILE);' + @nc10;
 
                 IF @debug = 1
@@ -9380,10 +17350,31 @@ BEGIN
                     PRINT @sql;
                 END;
 
-                EXECUTE sys.sp_executesql
-                    @sql;
+                IF @log_to_table = 1
+                BEGIN
+                    SET @insert_sql =
+                        @isolation_level +
+                        N'INSERT INTO ' + @log_table_query_hints +
+                        N' (database_name, query_hint_id, query_id, query_hint_text, remove_hint, last_query_hint_failure_reason_desc, query_hint_failure_count, source_desc) ' +
+                        STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+                    IF @debug = 1
+                    BEGIN
+                        PRINT @insert_sql;
+                    END;
+
+                    EXECUTE sys.sp_executesql
+                        @insert_sql;
+                END;
+
+                IF @log_to_table = 0
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @sql;
+                END;
             END;
             ELSE IF @only_queries_with_hints = 1
+            AND @log_to_table = 0
             BEGIN
                 SELECT
                     result = '#query_store_query_hints is empty';
@@ -9392,6 +17383,7 @@ BEGIN
 
         IF @expert_mode = 1
         OR @only_queries_with_variants = 1
+        OR @log_to_table = 1
         BEGIN
             IF EXISTS
                (
@@ -9419,7 +17411,9 @@ BEGIN
                     qsqv.dispatcher_plan_id
                 FROM #query_store_query_variant AS qsqv
                 ORDER BY
-                    qsqv.parent_query_id
+                    qsqv.parent_query_id,
+                    qsqv.query_variant_query_id,
+                    qsqv.database_id
                 OPTION(RECOMPILE);' + @nc10;
 
                 IF @debug = 1
@@ -9428,10 +17422,31 @@ BEGIN
                     PRINT @sql;
                 END;
 
-                EXECUTE sys.sp_executesql
-                    @sql;
+                IF @log_to_table = 1
+                BEGIN
+                    SET @insert_sql =
+                        @isolation_level +
+                        N'INSERT INTO ' + @log_table_query_variants +
+                        N' (database_name, query_variant_query_id, parent_query_id, dispatcher_plan_id) ' +
+                        STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+                    IF @debug = 1
+                    BEGIN
+                        PRINT @insert_sql;
+                    END;
+
+                    EXECUTE sys.sp_executesql
+                        @insert_sql;
+                END;
+
+                IF @log_to_table = 0
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @sql;
+                END;
             END;
             ELSE IF @only_queries_with_variants = 1
+            AND @log_to_table = 0
             BEGIN
                 SELECT
                     result = '#query_store_query_variant is empty';
@@ -9471,7 +17486,8 @@ BEGIN
                         qspfl.replica_group_id
                     FROM #query_store_replicas AS qsr
                     JOIN #query_store_plan_forcing_locations AS qspfl
-                      ON qsr.replica_group_id = qspfl.replica_group_id
+                      ON  qsr.replica_group_id = qspfl.replica_group_id
+                      AND qsr.database_id = qspfl.database_id
                     ORDER BY
                         qsr.replica_group_id
                     OPTION(RECOMPILE);
@@ -9514,6 +17530,7 @@ BEGIN
     END; /*End 2022 views*/
 
     IF @expert_mode = 1
+    OR @log_to_table = 1
     BEGIN
         IF EXISTS
            (
@@ -9534,7 +17551,24 @@ BEGIN
             SELECT
                 @sql += N'
             SELECT
-                x.*
+                ' +
+            CASE
+                WHEN @log_to_table = 1
+                THEN N'x.source, x.database_name, x.query_id, x.object_name, x.query_text_id,' +
+                     N' x.query_parameterization_type_desc,' +
+                     N' x.initial_compile_start_time, x.initial_compile_start_time_utc,' +
+                     N' x.last_compile_start_time, x.last_compile_start_time_utc,' +
+                     N' x.last_execution_time, x.last_execution_time_utc,' +
+                     N' x.count_compiles, x.avg_compile_duration_ms, x.total_compile_duration_ms, x.last_compile_duration_ms,' +
+                     N' x.avg_bind_duration_ms, x.total_bind_duration_ms, x.last_bind_duration_ms,' +
+                     N' x.avg_bind_cpu_time_ms, x.total_bind_cpu_time_ms, x.last_bind_cpu_time_ms,' +
+                     N' x.avg_optimize_duration_ms, x.total_optimize_duration_ms, x.last_optimize_duration_ms,' +
+                     N' x.avg_optimize_cpu_time_ms, x.total_optimize_cpu_time_ms, x.last_optimize_cpu_time_ms,' +
+                     N' x.avg_compile_memory_mb, x.total_compile_memory_mb, x.last_compile_memory_mb, x.max_compile_memory_mb,' +
+                     N' x.query_hash, x.batch_sql_handle, x.statement_sql_handle,' +
+                     N' x.last_compile_batch_sql_handle, x.last_compile_batch_offset_start, x.last_compile_batch_offset_end'
+                ELSE N'x.*'
+            END + N'
             FROM
             (
                 SELECT
@@ -9721,6 +17755,7 @@ BEGIN
                     ROW_NUMBER() OVER
                     (
                         PARTITION BY
+                            qsq.database_id,
                             qsq.query_id,
                             qsq.query_text_id
                         ORDER BY
@@ -9747,17 +17782,54 @@ BEGIN
                 PRINT @sql;
             END;
 
-            EXECUTE sys.sp_executesql
-                @sql,
-              N'@timezone sysname, @utc_offset_string nvarchar(6)',
-                @timezone, @utc_offset_string;
+            IF @log_to_table = 1
+            BEGIN
+                SET @insert_sql =
+                    @isolation_level +
+                    N'INSERT INTO ' + @log_table_compilation_stats +
+                    N' (source, database_name, query_id, object_name, query_text_id,' +
+                    N' query_parameterization_type_desc,' +
+                    N' initial_compile_start_time, initial_compile_start_time_utc,' +
+                    N' last_compile_start_time, last_compile_start_time_utc,' +
+                    N' last_execution_time, last_execution_time_utc,' +
+                    N' count_compiles, avg_compile_duration_ms, total_compile_duration_ms, last_compile_duration_ms,' +
+                    N' avg_bind_duration_ms, total_bind_duration_ms, last_bind_duration_ms,' +
+                    N' avg_bind_cpu_time_ms, total_bind_cpu_time_ms, last_bind_cpu_time_ms,' +
+                    N' avg_optimize_duration_ms, total_optimize_duration_ms, last_optimize_duration_ms,' +
+                    N' avg_optimize_cpu_time_ms, total_optimize_cpu_time_ms, last_optimize_cpu_time_ms,' +
+                    N' avg_compile_memory_mb, total_compile_memory_mb, last_compile_memory_mb, max_compile_memory_mb,' +
+                    N' query_hash, batch_sql_handle, statement_sql_handle,' +
+                    N' last_compile_batch_sql_handle, last_compile_batch_offset_start, last_compile_batch_offset_end) ' +
+                    STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+                IF @debug = 1
+                BEGIN
+                    PRINT @insert_sql;
+                END;
+
+                EXECUTE sys.sp_executesql
+                    @insert_sql,
+                  N'@timezone sysname, @utc_offset_string nvarchar(6)',
+                    @timezone, @utc_offset_string;
+            END;
+
+            IF @log_to_table = 0
+            BEGIN
+                EXECUTE sys.sp_executesql
+                    @sql,
+                  N'@timezone sysname, @utc_offset_string nvarchar(6)',
+                    @timezone, @utc_offset_string;
+            END;
 
         END; /*End compilation query section*/
         ELSE
         BEGIN
-            SELECT
-                result =
-                    '#query_store_query is empty';
+            IF @log_to_table = 0
+            BEGIN
+                SELECT
+                    result =
+                        '#query_store_query is empty';
+            END;
         END;
     END; /*compilation stats*/
 
@@ -9963,20 +18035,49 @@ BEGIN
             PRINT @sql;
         END;
 
-        EXECUTE sys.sp_executesql
-            @sql;
+        IF @log_to_table = 1
+        BEGIN
+            SET @insert_sql =
+                @isolation_level +
+                N'INSERT INTO ' + @log_table_resource_stats +
+                N' (source, database_name, query_id, object_name,' +
+                N' total_grant_mb, last_grant_mb, min_grant_mb, max_grant_mb,' +
+                N' total_used_grant_mb, last_used_grant_mb, min_used_grant_mb, max_used_grant_mb,' +
+                N' total_ideal_grant_mb, last_ideal_grant_mb, min_ideal_grant_mb, max_ideal_grant_mb,' +
+                N' total_reserved_threads, last_reserved_threads, min_reserved_threads, max_reserved_threads,' +
+                N' total_used_threads, last_used_threads, min_used_threads, max_used_threads) ' +
+                STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+            IF @debug = 1
+            BEGIN
+                PRINT @insert_sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @insert_sql;
+        END;
+
+        IF @log_to_table = 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @sql;
+        END;
 
     END; /*End resource stats query*/
     ELSE
     BEGIN
-        SELECT
-            result =
-                '#dm_exec_query_stats is empty';
+        IF @log_to_table = 0
+        BEGIN
+            SELECT
+                result =
+                    '#dm_exec_query_stats is empty';
+        END;
     END;
 
     IF @new = 1
     BEGIN
         IF @expert_mode = 1
+        OR @log_to_table = 1
         BEGIN
             IF EXISTS
             (
@@ -10003,7 +18104,19 @@ BEGIN
                         ''query_store_wait_stats_by_query'',
                     database_name =
                         DB_NAME(qsws.database_id),
-                    qsws.plan_id,
+                    qsws.plan_id,' +
+                    /*
+                    In regression mode, each plan has a row per time period.
+                    The logging insert below names this column in the same
+                    place, under the same condition.
+                    */
+                    CASE
+                        WHEN @regression_mode = 1
+                        THEN N'
+                    from_regression_baseline_time_period =
+                        qsws.from_regression_baseline,'
+                        ELSE N''
+                    END + N'
                     x.object_name,
                     qsws.wait_category_desc,
                     total_query_wait_time_ms = '
@@ -10107,7 +18220,13 @@ BEGIN
                       ON  qsp.query_id = qsq.query_id
                       AND qsp.database_id = qsq.database_id
                     WHERE qsws.plan_id = qsrs.plan_id
-                    AND   qsws.database_id = qsrs.database_id
+                    AND   qsws.database_id = qsrs.database_id' +
+                    CASE
+                        WHEN @regression_mode = 1
+                        THEN N'
+                    AND   qsws.from_regression_baseline = qsrs.from_regression_baseline'
+                        ELSE N''
+                    END + N'
                 ) AS x
                 ORDER BY
                     qsws.plan_id,
@@ -10121,8 +18240,39 @@ BEGIN
                     PRINT @sql;
                 END;
 
-                EXECUTE sys.sp_executesql
-                    @sql;
+                IF @log_to_table = 1
+                BEGIN
+                    SET @insert_sql =
+                        @isolation_level +
+                        N'INSERT INTO ' + @log_table_wait_stats_by_query +
+                        N' (source, database_name, plan_id,' +
+                        CASE
+                            WHEN @regression_mode = 1
+                            THEN N' from_regression_baseline_time_period,'
+                            ELSE N''
+                        END +
+                        N' object_name, wait_category_desc,' +
+                        N' total_query_wait_time_ms, total_query_duration_ms,' +
+                        N' avg_query_wait_time_ms, avg_query_duration_ms,' +
+                        N' last_query_wait_time_ms, last_query_duration_ms,' +
+                        N' min_query_wait_time_ms, min_query_duration_ms,' +
+                        N' max_query_wait_time_ms, max_query_duration_ms) ' +
+                        STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+                    IF @debug = 1
+                    BEGIN
+                        PRINT @insert_sql;
+                    END;
+
+                    EXECUTE sys.sp_executesql
+                        @insert_sql;
+                END;
+
+                IF @log_to_table = 0
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @sql;
+                END;
 
                 /*
                 Wait stats in total
@@ -10141,8 +18291,20 @@ BEGIN
                     source =
                         ''query_store_wait_stats_total'',
                     database_name =
-                        DB_NAME(qsws.database_id),
-                    qsws.wait_category_desc,
+                        DB_NAME(w.database_id),' +
+                    /*
+                    In regression mode, each time period gets its own totals.
+                    The logging insert below names this column in the same
+                    place, under the same condition.
+                    */
+                    CASE
+                        WHEN @regression_mode = 1
+                        THEN N'
+                    from_regression_baseline_time_period =
+                        w.from_regression_baseline,'
+                        ELSE N''
+                    END + N'
+                    w.wait_category_desc,
                     total_query_wait_time_ms = '
                     +
                     CONVERT
@@ -10150,106 +18312,188 @@ BEGIN
                         nvarchar(max),
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(qsws.total_query_wait_time_ms), ''N0'')'
-                        ELSE N'SUM(qsws.total_query_wait_time_ms)'
+                        THEN N'FORMAT(SUM(w.total_query_wait_time_ms), ''N0'')'
+                        ELSE N'SUM(w.total_query_wait_time_ms)'
                     END
                     + N',
                     total_query_duration_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(x.total_duration_ms), ''N0'')'
-                        ELSE N'SUM(x.total_duration_ms)'
+                        THEN N'FORMAT(SUM(w.total_duration_ms), ''N0'')'
+                        ELSE N'SUM(w.total_duration_ms)'
                     END
                     + N',
                     avg_query_wait_time_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(qsws.avg_query_wait_time_ms), ''N0'')'
-                        ELSE N'SUM(qsws.avg_query_wait_time_ms)'
+                        THEN N'FORMAT(SUM(w.total_query_wait_time_ms) / NULLIF(SUM(w.total_query_wait_time_ms / NULLIF(w.avg_query_wait_time_ms, 0)), 0), ''N0'')'
+                        ELSE N'SUM(w.total_query_wait_time_ms) / NULLIF(SUM(w.total_query_wait_time_ms / NULLIF(w.avg_query_wait_time_ms, 0)), 0)'
                     END
                     + N',
                     avg_query_duration_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(x.avg_duration_ms), ''N0'')'
-                        ELSE N'SUM(x.avg_duration_ms)'
+                        THEN N'FORMAT(SUM(w.total_duration_ms) / NULLIF(SUM(w.count_executions), 0), ''N0'')'
+                        ELSE N'SUM(w.total_duration_ms) / NULLIF(SUM(w.count_executions), 0)'
                     END
                     + N',
                     last_query_wait_time_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(qsws.last_query_wait_time_ms), ''N0'')'
-                        ELSE N'SUM(qsws.last_query_wait_time_ms)'
+                        THEN N'FORMAT(MAX(w.latest_last_query_wait_time_ms), ''N0'')'
+                        ELSE N'MAX(w.latest_last_query_wait_time_ms)'
                     END
                     + N',
                     last_query_duration_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(x.last_duration_ms), ''N0'')'
-                        ELSE N'SUM(x.last_duration_ms)'
+                        THEN N'FORMAT(MAX(w.latest_last_duration_ms), ''N0'')'
+                        ELSE N'MAX(w.latest_last_duration_ms)'
                     END
                     + N',
                     min_query_wait_time_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(qsws.min_query_wait_time_ms), ''N0'')'
-                        ELSE N'SUM(qsws.min_query_wait_time_ms)'
+                        THEN N'FORMAT(MIN(w.min_query_wait_time_ms), ''N0'')'
+                        ELSE N'MIN(w.min_query_wait_time_ms)'
                     END
                     + N',
                     min_query_duration_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(x.min_duration_ms), ''N0'')'
-                        ELSE N'SUM(x.min_duration_ms)'
+                        THEN N'FORMAT(MIN(w.min_duration_ms), ''N0'')'
+                        ELSE N'MIN(w.min_duration_ms)'
                     END
                     + N',
                     max_query_wait_time_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(qsws.max_query_wait_time_ms), ''N0'')'
-                        ELSE N'SUM(qsws.max_query_wait_time_ms)'
+                        THEN N'FORMAT(MAX(w.max_query_wait_time_ms), ''N0'')'
+                        ELSE N'MAX(w.max_query_wait_time_ms)'
                     END
                     + N',
                     max_query_duration_ms = '
                     +
                     CASE
                         WHEN @format_output = 1
-                        THEN N'FORMAT(SUM(x.max_duration_ms), ''N0'')'
-                        ELSE N'SUM(x.max_duration_ms)'
+                        THEN N'FORMAT(MAX(w.max_duration_ms), ''N0'')'
+                        ELSE N'MAX(w.max_duration_ms)'
                     END
                     ) + N'
-                FROM #query_store_wait_stats AS qsws
-                CROSS APPLY
+                FROM
                 (
+                    /*
+                    One row per plan and wait category, with the plan''s
+                    runtime stats. Totals add up, and averages are weighted
+                    by executions: the wait average is total wait divided by
+                    the executions behind it (total / avg, since the average
+                    wait is the total over an execution count), and the
+                    duration average is total duration divided by
+                    executions. Minimums and maximums take the lowest and
+                    highest.
+                    Last values come from the plan with the latest wait
+                    in the category. The windows run before GROUP BY,
+                    so they see each plan''s row.
+                    */
                     SELECT
-                        qsrs.avg_duration_ms,
-                        qsrs.last_duration_ms,
-                        qsrs.min_duration_ms,
-                        qsrs.max_duration_ms,
-                        qsrs.total_duration_ms,
-                        qsq.object_name
-                    FROM #query_store_runtime_stats AS qsrs
-                    JOIN #query_store_plan AS qsp
-                      ON  qsrs.plan_id = qsp.plan_id
-                      AND qsrs.database_id = qsp.database_id
-                    JOIN #query_store_query AS qsq
-                      ON  qsp.query_id = qsq.query_id
-                      AND qsp.database_id = qsq.database_id
-                    WHERE qsws.plan_id = qsrs.plan_id
-                ) AS x
+                        qsws.database_id,
+                        qsws.wait_category_desc,
+                        qsws.from_regression_baseline,
+                        qsws.total_query_wait_time_ms,
+                        qsws.avg_query_wait_time_ms,
+                        qsws.min_query_wait_time_ms,
+                        qsws.max_query_wait_time_ms,
+                        x.total_duration_ms,
+                        x.count_executions,
+                        x.min_duration_ms,
+                        x.max_duration_ms,
+                        latest_last_query_wait_time_ms =
+                            LAST_VALUE(qsws.last_query_wait_time_ms) OVER
+                            (
+                                PARTITION BY
+                                    qsws.database_id,
+                                    qsws.wait_category_desc' +
+                                    CASE
+                                        WHEN @regression_mode = 1
+                                        THEN N',
+                                    qsws.from_regression_baseline'
+                                        ELSE N''
+                                    END + N'
+                                ORDER BY
+                                    qsws.last_runtime_stats_interval_id ASC,
+                                    x.last_execution_time ASC,
+                                    qsws.plan_id ASC
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                            ),
+                        latest_last_duration_ms =
+                            LAST_VALUE(x.last_duration_ms) OVER
+                            (
+                                PARTITION BY
+                                    qsws.database_id,
+                                    qsws.wait_category_desc' +
+                                    CASE
+                                        WHEN @regression_mode = 1
+                                        THEN N',
+                                    qsws.from_regression_baseline'
+                                        ELSE N''
+                                    END + N'
+                                ORDER BY
+                                    qsws.last_runtime_stats_interval_id ASC,
+                                    x.last_execution_time ASC,
+                                    qsws.plan_id ASC
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                            )
+                    FROM #query_store_wait_stats AS qsws
+                    CROSS APPLY
+                    (
+                        /*
+                        The same joins as wait stats by query, so the
+                        totals cover the same rows that it shows
+                        */
+                        SELECT
+                            qsrs.avg_duration_ms,
+                            qsrs.last_duration_ms,
+                            qsrs.min_duration_ms,
+                            qsrs.max_duration_ms,
+                            qsrs.total_duration_ms,
+                            qsrs.count_executions,
+                            qsrs.last_execution_time
+                        FROM #query_store_runtime_stats AS qsrs
+                        JOIN #query_store_plan AS qsp
+                          ON  qsrs.plan_id = qsp.plan_id
+                          AND qsrs.database_id = qsp.database_id
+                        JOIN #query_store_query AS qsq
+                          ON  qsp.query_id = qsq.query_id
+                          AND qsp.database_id = qsq.database_id
+                        WHERE qsws.plan_id = qsrs.plan_id
+                        AND   qsws.database_id = qsrs.database_id' +
+                        CASE
+                            WHEN @regression_mode = 1
+                            THEN N'
+                        AND   qsws.from_regression_baseline = qsrs.from_regression_baseline'
+                            ELSE N''
+                        END + N'
+                    ) AS x
+                ) AS w
                 GROUP BY
-                    qsws.wait_category_desc,
-                    qsws.database_id
+                    w.database_id,
+                    w.wait_category_desc' +
+                    CASE
+                        WHEN @regression_mode = 1
+                        THEN N',
+                    w.from_regression_baseline'
+                        ELSE N''
+                    END + N'
                 ORDER BY
-                    SUM(qsws.total_query_wait_time_ms) DESC
+                    SUM(w.total_query_wait_time_ms) DESC
                 OPTION(RECOMPILE);' + @nc10
                 );
 
@@ -10259,11 +18503,44 @@ BEGIN
                     PRINT @sql;
                 END;
 
-                EXECUTE sys.sp_executesql
-                    @sql;
+                IF @log_to_table = 1
+                BEGIN
+                    SET @insert_sql =
+                        @isolation_level +
+                        N'INSERT INTO ' + @log_table_wait_stats_total +
+                        N' (source, database_name,' +
+                        CASE
+                            WHEN @regression_mode = 1
+                            THEN N' from_regression_baseline_time_period,'
+                            ELSE N''
+                        END +
+                        N' wait_category_desc,' +
+                        N' total_query_wait_time_ms, total_query_duration_ms,' +
+                        N' avg_query_wait_time_ms, avg_query_duration_ms,' +
+                        N' last_query_wait_time_ms, last_query_duration_ms,' +
+                        N' min_query_wait_time_ms, min_query_duration_ms,' +
+                        N' max_query_wait_time_ms, max_query_duration_ms) ' +
+                        STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+                    IF @debug = 1
+                    BEGIN
+                        PRINT @insert_sql;
+                    END;
+
+                    EXECUTE sys.sp_executesql
+                        @insert_sql;
+                END;
+
+                IF @log_to_table = 0
+                BEGIN
+                    EXECUTE sys.sp_executesql
+                        @sql;
+                END;
             END;
             ELSE
             BEGIN
+                IF @log_to_table = 0
+                BEGIN
                 SELECT
                     result =
                         '#query_store_wait_stats is empty' +
@@ -10299,11 +18576,13 @@ BEGIN
                             THEN ' because we ignore wait stats if you have disabled capturing them in your Query Store options'
                             ELSE ' for the queries in the results'
                         END;
+                END;
             END;
         END;
     END; /*End wait stats queries*/
 
     IF @expert_mode = 1
+    OR @log_to_table = 1
     BEGIN
         SELECT
             @current_table = 'selecting query store options',
@@ -10374,12 +18653,4877 @@ BEGIN
             PRINT @sql;
         END;
 
-        EXECUTE sys.sp_executesql
-            @sql;
+        IF @log_to_table = 1
+        BEGIN
+            /* Build column list matching the SELECT */
+            SET @insert_column_list =
+                N'source, database_name, desired_state_desc, actual_state_desc,' +
+                N' readonly_reason, current_storage_size_mb, flush_interval_seconds,' +
+                N' interval_length_minutes, max_storage_size_mb, stale_query_threshold_days,' +
+                N' max_plans_per_query, query_capture_mode_desc,' +
+                CASE
+                    WHEN @azure = 1 OR @product_version > 13
+                    THEN N' wait_stats_capture_mode_desc,'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN @azure = 1 OR @product_version > 14
+                    THEN N' capture_policy_execution_count, capture_policy_total_compile_cpu_time_ms,' +
+                         N' capture_policy_total_execution_cpu_time_ms, capture_policy_stale_threshold_hours,'
+                    ELSE N''
+                END +
+                N' size_based_cleanup_mode_desc';
+
+            SET @insert_sql =
+                @isolation_level +
+                N'INSERT INTO ' + @log_table_query_store_options +
+                N' (' + @insert_column_list + N') ' +
+                STUFF(@sql, 1, LEN(@isolation_level), N'');
+
+            IF @debug = 1
+            BEGIN
+                PRINT @insert_sql;
+            END;
+
+            EXECUTE sys.sp_executesql
+                @insert_sql;
+        END;
+
+        IF @log_to_table = 0
+        BEGIN
+            EXECUTE sys.sp_executesql
+                @sql;
+        END;
     END;
 END; /*End Expert Mode*/
 
-IF @query_store_trouble = 1
+/*
+Plan parsing: convert each plan once, shred it once, then run the
+rules as plain T-SQL over the shredded rows. Nothing here runs unless
+@plan_parsing = 1. The thresholds are starting values, change them here.
+
+The inserts into the plan parsing temp tables below use WITH (TABLOCK), as the style guide
+requires, and MAXDOP 1. TABLOCK lets an insert go parallel, and for these small inserts the
+parallel startup alone cost about 200 ms per statement (measured), which was most of the cost of
+the passes that return few or no rows. MAXDOP 1 in the query hint keeps them serial.
+(The INSERT ... EXECUTE for the database scoped MAXDOP has no query hint, so it only has TABLOCK.)
+*/
+IF  @plan_parsing = 1
+AND @log_to_table = 0
+BEGIN
+    DECLARE
+        @pp_cpu_ms float = 1000, /*rules 2 and 7: average CPU (ms) a plan must reach*/
+        @pp_duration_ms float = 1000, /*rule 7: average duration (ms) a plan must reach*/
+        @pp_execs_per_day float = 1000, /*rule 7: executions per day a plan must reach*/
+        @pp_min_window_minutes integer = 1440, /*rule 7: shortest window (minutes) used to turn executions into executions per day*/
+        @pp_scan_rows float = 1000000, /*rules 9 and 18: table rows a scan must cover*/
+        @pp_wide_dml_indexes integer = 5, /*rule 16: indexes one statement must maintain*/
+        @pp_compile_ms float = 1000, /*rule 19: average compile duration (ms)*/
+        @pp_mi_max_keys integer = 4, /*rule 7: key columns past which the request is flagged*/
+        @pp_mi_max_includes integer = 5, /*rule 7: included columns past which the request is flagged*/
+        @pp_text_chars integer = 300, /*predicate text is cut to this many characters in findings*/
+        @pp_node_ids_shown integer = 3, /*node ids listed before "and N more"*/
+        @pp_findings_shown integer = 3, /*findings and object names joined into one row before "and N more"*/
+        @pp_window_minutes integer,
+        @pp_workdays bigint = 0,
+        @pp_engine_edition integer = CONVERT(integer, SERVERPROPERTY('EngineEdition')),
+        @pp_server_maxdop integer,
+        @pp_rg_maxdop_1 bit = 0,
+        @pp_has_anti_join bit = 0,
+        @pp_has_lasj bit = 0,
+        @pp_has_merge_join bit = 0,
+        @pp_has_top bit = 0,
+        @pp_has_lookup bit = 0,
+        @pp_has_eager_index_spool bit = 0,
+        @pp_has_nested_loops bit = 0,
+        @pp_has_expr_filter bit = 0,
+        @pp_troubleshoot_sql nvarchar(max) = N'(static statements of the plan parsing section, no dynamic SQL)',
+        @pp_sql nvarchar(max) = N'',
+        @pp_print_start integer = 1;
+
+    /*
+    With @workdays = 1 the runtime stats only cover weekdays, Monday to Friday in server local time
+    (the same test the @workdays filter uses), so rule 7 divides by the weekdays in the window:
+    executions per work day. The window is @start_date up to, not including, @end_date.
+    */
+    IF @workdays = 1
+    BEGIN
+        SELECT
+            @pp_workdays =
+                (wd.days_total / 7) * 5 +
+                (
+                    SELECT
+                        COUNT_BIG(*)
+                    FROM
+                    (
+                        VALUES
+                            (0),
+                            (1),
+                            (2),
+                            (3),
+                            (4),
+                            (5)
+                    ) AS k (n)
+                    WHERE k.n < wd.days_total % 7
+                    AND   (wd.first_weekday + k.n) % 7 < 5
+                )
+        FROM
+        (
+            SELECT
+                days_total =
+                    DATEDIFF(DAY, ld.first_day, ld.last_day) + 1,
+                first_weekday =
+                    DATEDIFF(DAY, 0, ld.first_day) % 7
+            FROM
+            (
+                SELECT
+                    first_day =
+                        CONVERT(date, DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @start_date))),
+                    last_day =
+                        CONVERT(date, DATEADD(MICROSECOND, -1, DATEADD(MINUTE, -@utc_minutes_difference, CONVERT(datetime2(7), @end_date))))
+            ) AS ld
+        ) AS wd;
+    END;
+
+    SELECT
+        @current_table = 'plan parsing: converting plans to xml',
+        @pp_window_minutes =
+            CASE
+                WHEN @workdays = 1
+                AND  @pp_workdays * 1440 < @pp_min_window_minutes
+                THEN @pp_min_window_minutes
+                WHEN @workdays = 1
+                THEN @pp_workdays * 1440
+                WHEN DATEDIFF(MINUTE, @start_date, @end_date) < @pp_min_window_minutes
+                THEN @pp_min_window_minutes
+                ELSE DATEDIFF(MINUTE, @start_date, @end_date)
+            END;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    /*
+    Convert each plan to xml once. A plan that has no text, and a plan that will not
+    convert (more than 128 levels of nesting), are told apart so rule 0 can say which
+    */
+    INSERT
+        #plan_parsing_xml
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        plan_xml,
+        plan_state
+    )
+    SELECT
+        qsp.database_id,
+        qsp.plan_id,
+        px.plan_xml,
+        plan_state =
+            CASE
+                WHEN qsp.query_plan IS NULL
+                THEN 1
+                WHEN px.plan_xml IS NULL
+                THEN 2
+                ELSE 0
+            END
+    FROM #query_store_plan AS qsp
+    CROSS APPLY
+    (
+        SELECT
+            plan_xml = TRY_CAST(qsp.query_plan AS xml)
+    ) AS px
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+    /*
+    One row per plan with the Query Store numbers the rules use.
+    Averages are weighted by executions across the runtime stats rows.
+    The one hint flag reads the Query Store hints table, which holds only the hint option itself.
+    */
+    SELECT
+        @current_table = 'plan parsing: collecting plan facts';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    INSERT
+        #plan_facts
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        plan_state,
+        compatibility_level,
+        avg_compile_duration_ms,
+        count_executions,
+        avg_cpu_ms,
+        avg_duration_ms,
+        max_dop,
+        executions_per_day,
+        qs_hint_maxdop_2,
+        not_in_text
+    )
+    SELECT
+        ppx.database_id,
+        ppx.plan_id,
+        qsp.query_id,
+        ppx.plan_state,
+        qsp.compatibility_level,
+        qsp.avg_compile_duration_ms,
+        rs.count_executions,
+        rs.avg_cpu_ms,
+        rs.avg_duration_ms,
+        rs.max_dop,
+        executions_per_day =
+            rs.count_executions * 1440.0 / @pp_window_minutes,
+        qs_hint_maxdop_2 =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #query_store_query_hints AS qsqh
+                         WHERE qsqh.database_id = qsp.database_id
+                         AND   qsqh.query_id = qsp.query_id
+                         AND   UPPER(qsqh.query_hint_text) + N' ' LIKE N'%MAXDOP 2[^0-9]%'
+                     )
+                THEN 1
+                ELSE 0
+            END,
+        not_in_text =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #query_store_query AS qsq
+                         JOIN #query_store_query_text AS qsqt
+                           ON  qsqt.database_id = qsq.database_id
+                           AND qsqt.query_text_id = qsq.query_text_id
+                         CROSS APPLY
+                         (
+                             SELECT
+                                 query_text =
+                                     CONVERT(nvarchar(max), qsqt.query_sql_text) COLLATE Latin1_General_100_CI_AS
+                         ) AS qt
+                         WHERE qsq.database_id = qsp.database_id
+                         AND   qsq.query_id = qsp.query_id
+                         AND
+                         (
+                              qt.query_text LIKE N'%NOT[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']IN[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N'(]%'
+                           OR qt.query_text LIKE N'%NOT[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N'][ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']IN[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N'(]%'
+                           OR qt.query_text LIKE N'%<>[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']ALL%'
+                           OR qt.query_text LIKE N'%!=[ ' + NCHAR(9) + NCHAR(10) + NCHAR(13) + N']ALL%'
+                         )
+                     )
+                THEN 1
+                ELSE 0
+            END
+    FROM #plan_parsing_xml AS ppx
+    JOIN #query_store_plan AS qsp
+      ON  qsp.database_id = ppx.database_id
+      AND qsp.plan_id = ppx.plan_id
+    LEFT JOIN
+    (
+        SELECT
+            qsrs.database_id,
+            qsrs.plan_id,
+            count_executions =
+                SUM(qsrs.count_executions),
+            avg_cpu_ms =
+                SUM(qsrs.avg_cpu_time_ms * qsrs.count_executions) /
+                    NULLIF(SUM(qsrs.count_executions), 0),
+            avg_duration_ms =
+                SUM(qsrs.avg_duration_ms * qsrs.count_executions) /
+                    NULLIF(SUM(qsrs.count_executions), 0),
+            max_dop =
+                MAX(qsrs.max_dop)
+        FROM #query_store_runtime_stats AS qsrs
+        GROUP BY
+            qsrs.database_id,
+            qsrs.plan_id
+    ) AS rs
+      ON  rs.database_id = qsp.database_id
+      AND rs.plan_id = qsp.plan_id
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+    /*
+    Shred the statements: one row per QueryPlan. A StmtSimple has one, a StmtCursor has one per phase
+    (populate, fetch, refresh), and the IF condition of a StmtCond has one. Rule 0 only fires for a
+    plan that has none. qp_id counts the QueryPlans of a statement; each is copied out on its own
+    so the passes below read one QueryPlan at a time.
+    The statement kind comes from local-name() and each kind reads only its own path to its QueryPlans:
+    a self:: test on every statement, the three paths on every statement and a trip up to the parent
+    for OperationType each read the whole plan again.
+    */
+    SELECT
+        @current_table = 'plan parsing: shredding statements';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_statements
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        stmt_type,
+        plan_guide_name,
+        operation_type,
+        non_parallel_reason,
+        qp_xml
+    )
+    SELECT
+        ppx.database_id,
+        ppx.plan_id,
+        stmt_id =
+            ISNULL(sv.stmt_id, 0),
+        qp_id =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY
+                    ppx.database_id,
+                    ppx.plan_id,
+                    ISNULL(sv.stmt_id, 0)
+                ORDER BY
+                    qv.operation_type
+            ),
+        sv.stmt_type,
+        sv.plan_guide_name,
+        qv.operation_type,
+        qv.non_parallel_reason,
+        qv.qp_xml
+    FROM #plan_parsing_xml AS ppx
+    CROSS APPLY ppx.plan_xml.nodes(N'//Statements/*') AS s (stmt)
+    CROSS APPLY
+    (
+        /* Read each attribute once; each .value() call is its own XML reader */
+        SELECT
+            stmt_kind =
+                s.stmt.value(N'local-name(.)', N'nvarchar(60)'),
+            stmt_id =
+                s.stmt.value(N'(@StatementId)[1]', N'integer'),
+            stmt_type =
+                s.stmt.value(N'(@StatementType)[1]', N'nvarchar(60)'),
+            plan_guide_name =
+                s.stmt.value(N'(@PlanGuideName)[1]', N'nvarchar(400)')
+    ) AS sv
+    CROSS APPLY
+    (
+        SELECT
+            operation_type =
+                CONVERT(nvarchar(60), NULL),
+            non_parallel_reason =
+                q.qp.value(N'(@NonParallelPlanReason)[1]', N'nvarchar(200)'),
+            qp_xml =
+                q.qp.query(N'.')
+        FROM s.stmt.nodes(N'QueryPlan') AS q (qp)
+        WHERE sv.stmt_kind = N'StmtSimple'
+
+        UNION ALL
+
+        SELECT
+            operation_type =
+                CONVERT(nvarchar(60), NULL),
+            non_parallel_reason =
+                q.qp.value(N'(@NonParallelPlanReason)[1]', N'nvarchar(200)'),
+            qp_xml =
+                q.qp.query(N'.')
+        FROM s.stmt.nodes(N'Condition/QueryPlan') AS q (qp)
+        WHERE sv.stmt_kind = N'StmtCond'
+
+        UNION ALL
+
+        SELECT
+            operation_type =
+                o.op.value(N'(@OperationType)[1]', N'nvarchar(60)'),
+            non_parallel_reason =
+                q.qp.value(N'(@NonParallelPlanReason)[1]', N'nvarchar(200)'),
+            qp_xml =
+                q.qp.query(N'.')
+        FROM s.stmt.nodes(N'CursorPlan/Operation') AS o (op)
+        CROSS APPLY o.op.nodes(N'QueryPlan') AS q (qp)
+        WHERE sv.stmt_kind = N'StmtCursor'
+    ) AS qv
+    WHERE ppx.plan_state = 0
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+    /*
+    Shred the operators. Reading every property of every operator is slow
+    (a child path or a trip up to the parent costs far more than an attribute),
+    so the first pass reads only attributes. The properties that need a path are read in
+    small passes that only visit the operators they are about.
+    */
+    SELECT
+        @current_table = 'plan parsing: shredding operators';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_operators
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id,
+        physical_op,
+        logical_op,
+        est_rows,
+        table_cardinality,
+        exec_mode
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        ov.node_id,
+        ov.physical_op,
+        ov.logical_op,
+        ov.est_rows,
+        tc.table_cardinality,
+        ov.exec_mode
+    FROM #plan_statements AS ps
+    CROSS APPLY ps.qp_xml.nodes(N'.//RelOp') AS r (rel)
+    CROSS APPLY
+    (
+        /* Read each attribute once; each .value() call is its own XML reader */
+        SELECT
+            node_id =
+                r.rel.value(N'(@NodeId)[1]', N'integer'),
+            physical_op =
+                r.rel.value(N'(@PhysicalOp)[1]', N'nvarchar(60)'),
+            logical_op =
+                r.rel.value(N'(@LogicalOp)[1]', N'nvarchar(60)'),
+            est_rows =
+                r.rel.value(N'(@EstimateRows)[1]', N'float'),
+            exec_mode =
+                r.rel.value(N'(@EstimatedExecutionMode)[1]', N'nvarchar(10)')
+    ) AS ov
+    /*
+    An attribute the operator does not have makes .value() read the operator's whole subtree,
+    so TableCardinality is only read from the scans, seeks and lookups that carry it
+    */
+    OUTER APPLY
+    (
+        SELECT
+            table_cardinality =
+                r.rel.value(N'(@TableCardinality)[1]', N'float')
+        WHERE ov.physical_op LIKE N'%Scan%'
+        OR    ov.physical_op LIKE N'%Seek%'
+        OR    ov.physical_op LIKE N'%Lookup%'
+    ) AS tc
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    CREATE CLUSTERED INDEX
+        c
+    ON #plan_operators
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id
+    );
+
+    /*
+    Objects: one row per object under an operator (a wide DML operator lists one per index).
+    The objects are read from their operator, not the other way round: a trip up to the
+    parent (../../@NodeId) from every Object cost more than the rest of this pass.
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_objects
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id,
+        obj_database,
+        obj_schema,
+        obj_table,
+        obj_index,
+        obj_storage
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        rv.node_id,
+        obv.obj_database,
+        obv.obj_schema,
+        obv.obj_table,
+        obv.obj_index,
+        obv.obj_storage
+    FROM #plan_statements AS ps
+    CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[*/Object]') AS r (rel)
+    CROSS APPLY
+    (
+        SELECT
+            node_id =
+                r.rel.value(N'(@NodeId)[1]', N'integer')
+    ) AS rv
+    CROSS APPLY r.rel.nodes(N'*/Object') AS ob (obj)
+    CROSS APPLY
+    (
+        SELECT
+            obj_database =
+                ob.obj.value(N'(@Database)[1]', N'nvarchar(258)'),
+            obj_schema =
+                ob.obj.value(N'(@Schema)[1]', N'nvarchar(258)'),
+            obj_table =
+                ob.obj.value(N'(@Table)[1]', N'nvarchar(258)'),
+            obj_index =
+                ob.obj.value(N'(@Index)[1]', N'nvarchar(258)'),
+            obj_storage =
+                ob.obj.value(N'(@Storage)[1]', N'nvarchar(60)')
+    ) AS obv
+    WHERE rv.node_id IS NOT NULL
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Give each operator the first object it touches
+    */
+    UPDATE
+        po
+    SET
+        po.obj_database = po2.obj_database,
+        po.obj_schema = po2.obj_schema,
+        po.obj_table = po2.obj_table,
+        po.obj_index = po2.obj_index,
+        po.obj_storage = po2.obj_storage
+    FROM #plan_operators AS po
+    CROSS APPLY
+    (
+        SELECT TOP (1)
+            pob.*
+        FROM #plan_objects AS pob
+        WHERE pob.database_id = po.database_id
+        AND   pob.plan_id = po.plan_id
+        AND   pob.stmt_id = po.stmt_id
+        AND   pob.qp_id = po.qp_id
+        AND   pob.node_id = po.node_id
+        ORDER BY
+            pob.obj_index
+    ) AS po2
+    OPTION(RECOMPILE);
+
+    /*
+    Mark the scans: row store scans only, not columnstore, and not the system objects in schema sys
+    */
+    UPDATE
+        po
+    SET
+        po.is_scan = 1
+    FROM #plan_operators AS po
+    WHERE po.physical_op IN (N'Clustered Index Scan', N'Index Scan', N'Table Scan')
+    AND   ISNULL(po.obj_storage, N'') <> N'ColumnStore'
+    AND   ISNULL(po.obj_schema, N'') <> N'[sys]'
+    OPTION(RECOMPILE);
+
+    /*
+    Which operators the plans have at all. The procedure is WITH RECOMPILE, so every statement
+    below compiles on every call, and the xml statements take 20 to 120 ms each to compile.
+    A pass or a rule that reads an operator no plan has cannot return a row, so it is skipped.
+    */
+    SELECT
+        @pp_has_anti_join =
+            ISNULL(MAX(CASE WHEN po.logical_op IN (N'Left Anti Semi Join', N'Right Anti Semi Join') THEN 1 ELSE 0 END), 0),
+        @pp_has_lasj =
+            ISNULL(MAX(CASE WHEN po.logical_op = N'Left Anti Semi Join' THEN 1 ELSE 0 END), 0),
+        @pp_has_merge_join =
+            ISNULL(MAX(CASE WHEN po.physical_op = N'Merge Join' THEN 1 ELSE 0 END), 0),
+        @pp_has_top =
+            ISNULL(MAX(CASE WHEN po.physical_op = N'Top' OR po.logical_op = N'TopN Sort' THEN 1 ELSE 0 END), 0),
+        @pp_has_eager_index_spool =
+            ISNULL(MAX(CASE WHEN po.physical_op = N'Index Spool' AND po.logical_op = N'Eager Spool' THEN 1 ELSE 0 END), 0),
+        @pp_has_nested_loops =
+            ISNULL(MAX(CASE WHEN po.physical_op = N'Nested Loops' THEN 1 ELSE 0 END), 0)
+    FROM #plan_operators AS po
+    OPTION(RECOMPILE);
+
+    /*
+    Parents and children: one row per operator under an operator.
+    The first child has child_ordinal 1 (NodeIds count up in plan order, so the children sort by NodeId).
+    Listing the children of an operator reads its whole subtree, so this is the most expensive pass.
+    Only the statements a rule reads edges for are opened: a Top or TopN Sort (rule 12), an anti semi
+    join (rule 5), a table variable scan estimated at one row (rule 14), and a large scan in a plan
+    with a Nested Loops join (rule 18). A new rule that reads #plan_edges has to be added here.
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_edges
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        parent_node_id,
+        child_node_id,
+        child_ordinal
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        pv.parent_node_id,
+        cv.child_node_id,
+        child_ordinal =
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY
+                    ps.database_id,
+                    ps.plan_id,
+                    ps.stmt_id,
+                    ps.qp_id,
+                    pv.parent_node_id
+                ORDER BY
+                    cv.child_node_id
+            )
+    FROM
+    (
+        SELECT
+            ps0.*
+        FROM #plan_statements AS ps0
+        WHERE EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_operators AS eo
+                  WHERE eo.database_id = ps0.database_id
+                  AND   eo.plan_id = ps0.plan_id
+                  AND   eo.stmt_id = ps0.stmt_id
+                  AND   eo.qp_id = ps0.qp_id
+                  AND
+                  (
+                       eo.physical_op = N'Top'
+                    OR eo.logical_op IN (N'TopN Sort', N'Left Anti Semi Join')
+                    OR
+                      (
+                          eo.is_scan = 1
+                      AND LEFT(eo.obj_table, 2) = N'[@'
+                      AND eo.est_rows = 1
+                      )
+                  )
+              )
+        OR
+        (
+            EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #plan_operators AS eo
+                WHERE eo.database_id = ps0.database_id
+                AND   eo.plan_id = ps0.plan_id
+                AND   eo.stmt_id = ps0.stmt_id
+                AND   eo.qp_id = ps0.qp_id
+                AND   eo.is_scan = 1
+                AND   eo.table_cardinality >= @pp_scan_rows
+            )
+        AND EXISTS
+            (
+                SELECT
+                    1/0
+                FROM #plan_operators AS eo
+                WHERE eo.database_id = ps0.database_id
+                AND   eo.plan_id = ps0.plan_id
+                AND   eo.stmt_id = ps0.stmt_id
+                AND   eo.qp_id = ps0.qp_id
+                AND   eo.physical_op = N'Nested Loops'
+            )
+        )
+    ) AS ps
+    CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[*/RelOp]') AS p (rel)
+    CROSS APPLY
+    (
+        SELECT
+            parent_node_id =
+                p.rel.value(N'(@NodeId)[1]', N'integer')
+    ) AS pv
+    CROSS APPLY p.rel.nodes(N'*/RelOp') AS c (rel)
+    CROSS APPLY
+    (
+        SELECT
+            child_node_id =
+                c.rel.value(N'(@NodeId)[1]', N'integer')
+    ) AS cv
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    CREATE CLUSTERED INDEX
+        c
+    ON #plan_edges
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        parent_node_id,
+        child_node_id
+    );
+
+    /*
+    Predicates: only for the operators the rules look at (scans, filters, anti semi joins) that have one.
+    The operator is picked with attribute tests, which are cheap. Each predicate is copied out once into
+    a small xml column; the text and the flags are then read from that copy, not from the whole plan.
+    Two things cost more than the rest of the pass, so they are not done here: a test for the predicate
+    in the path (the copy is made anyway, and an empty copy is dropped instead), and a read of
+    StartupExpression from operators that are not a Filter (a missing attribute reads the whole subtree).
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_predicates
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id,
+        startup_expr,
+        pred_xml
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        pv.node_id,
+        su.startup_expr,
+        pq.pred_xml
+    FROM #plan_statements AS ps
+    CROSS APPLY ps.qp_xml.nodes
+    (
+        N'.//RelOp[@PhysicalOp = ("Clustered Index Scan", "Index Scan", "Table Scan", "Filter") or @LogicalOp = "Left Anti Semi Join"]'
+    ) AS r (rel)
+    CROSS APPLY
+    (
+        SELECT
+            node_id =
+                r.rel.value(N'(@NodeId)[1]', N'integer'),
+            physical_op =
+                r.rel.value(N'(@PhysicalOp)[1]', N'nvarchar(60)')
+    ) AS pv
+    CROSS APPLY
+    (
+        SELECT
+            pred_xml =
+                r.rel.query(N'*/*[self::Predicate or self::ProbeResidual]')
+    ) AS pq
+    OUTER APPLY
+    (
+        SELECT
+            startup_expr =
+                r.rel.value(N'(Filter/@StartupExpression)[1]', N'bit')
+        WHERE pv.physical_op = N'Filter'
+    ) AS su
+    WHERE pq.pred_xml.exist(N'*') = 1
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    The flags look for a function, an implicit conversion, a CASE or COALESCE around a column,
+    or a LIKE that starts with a wildcard. Only columns of a real table count: a column
+    reference with no database (a system view) or in schema sys is left out. A table variable
+    column has no database either, but it is a real table, so a table name that starts with @ counts.
+    pred_expr_col marks a predicate that reads a column another operator computed (an Expr, not a
+    parameter or variable, and not the bitmap a PROBE reads): a Filter on it cannot move down to a scan.
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    UPDATE
+        pp
+    SET
+        pp.pred_text =
+            pp.pred_xml.value(N'(*/ScalarOperator/@ScalarString)[1]', N'nvarchar(4000)'),
+        pp.pred_intrinsic =
+            pp.pred_xml.exist(N'Predicate//Intrinsic[lower-case(@FunctionName) != "like"][lower-case(@FunctionName) != "probe"][.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+        pp.pred_convert =
+            pp.pred_xml.exist(N'Predicate//Convert[@Implicit = "1"][.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+        pp.pred_if =
+            pp.pred_xml.exist(N'Predicate//IF[.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]]'),
+        pp.pred_like_lead =
+            pp.pred_xml.exist(N'Predicate//Intrinsic[@FunctionName = "like"][ScalarOperator[2]/Const[substring(@ConstValue, 1, 3) = "N''%" or substring(@ConstValue, 1, 2) = "''%"]]'),
+        pp.pred_base_col =
+            pp.pred_xml.exist(N'Predicate//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'),
+        pp.pred_expr_col =
+            pp.pred_xml.exist(N'Predicate//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]')
+    FROM #plan_predicates AS pp
+    OPTION(RECOMPILE);
+
+    UPDATE
+        po
+    SET
+        po.startup_expr = ISNULL(pp.startup_expr, 0),
+        po.pred_text = pp.pred_text,
+        po.pred_intrinsic = pp.pred_intrinsic,
+        po.pred_convert = pp.pred_convert,
+        po.pred_if = pp.pred_if,
+        po.pred_like_lead = pp.pred_like_lead,
+        po.pred_base_col = pp.pred_base_col,
+        po.pred_expr_col = pp.pred_expr_col
+    FROM #plan_operators AS po
+    JOIN #plan_predicates AS pp
+      ON  pp.database_id = po.database_id
+      AND pp.plan_id = po.plan_id
+      AND pp.stmt_id = po.stmt_id
+      AND pp.qp_id = po.qp_id
+      AND pp.node_id = po.node_id
+    WHERE pp.pred_text IS NOT NULL
+    OPTION(RECOMPILE);
+
+    /*
+    Rule 8 traces the computed values (Exprs) a Filter reads. Only the statements with a Filter whose
+    predicate reads one are opened. Each part of the predicate (a condition of a top level AND, or the
+    whole predicate) is read from the predicate copy, with the Exprs it reads. Each Expr the statement
+    defines is read with where it comes from: an Aggregate (Stream Aggregate, Hash Match aggregate,
+    Window Aggregate) or a Sequence (Sequence Project) in its definition, a table column in it, and the
+    Exprs it is built from, so a Compute Scalar chain can be followed to its source.
+    */
+    SELECT
+        @pp_has_expr_filter =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #plan_operators AS po
+                         WHERE po.physical_op = N'Filter'
+                         AND   po.startup_expr = 0
+                         AND   po.pred_expr_col = 1
+                     )
+                THEN 1
+                ELSE 0
+            END;
+
+    IF @pp_has_expr_filter = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_filter_parts
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            part_ord,
+            part_base_col,
+            part_xml
+        )
+        SELECT
+            pp.database_id,
+            pp.plan_id,
+            pp.stmt_id,
+            pp.qp_id,
+            pp.node_id,
+            part_ord =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        pp.database_id,
+                        pp.plan_id,
+                        pp.stmt_id,
+                        pp.qp_id,
+                        pp.node_id
+                    ORDER BY
+                        (SELECT NULL)
+                ),
+            part_base_col =
+                pt.part.exist(N'.//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]'),
+            part_xml =
+                pt.part.query(N'.')
+        FROM #plan_predicates AS pp
+        JOIN #plan_operators AS po
+          ON  po.database_id = pp.database_id
+          AND po.plan_id = pp.plan_id
+          AND po.stmt_id = pp.stmt_id
+          AND po.qp_id = pp.qp_id
+          AND po.node_id = pp.node_id
+        CROSS APPLY pp.pred_xml.nodes
+        (
+            N'(Predicate/ScalarOperator[Logical/@Operation = "AND"]/Logical/ScalarOperator, Predicate/ScalarOperator[not(Logical/@Operation = "AND")])'
+        ) AS pt (part)
+        WHERE po.physical_op = N'Filter'
+        AND   po.startup_expr = 0
+        AND   po.pred_expr_col = 1
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_filter_part_exprs
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            part_ord,
+            expr_name
+        )
+        SELECT DISTINCT
+            fp.database_id,
+            fp.plan_id,
+            fp.stmt_id,
+            fp.qp_id,
+            fp.node_id,
+            fp.part_ord,
+            expr_name =
+                c.col.value(N'(@Column)[1]', N'sysname')
+        FROM #plan_filter_parts AS fp
+        CROSS APPLY fp.part_xml.nodes(N'.//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]') AS c (col)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_expr_defs
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            expr_name,
+            is_agg,
+            has_base,
+            def_xml
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            expr_name = NULL,
+            is_agg = 0,
+            has_base = 0,
+            def_xml = d.def.query(N'.')
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_filter_parts AS fp
+                      WHERE fp.database_id = ps0.database_id
+                      AND   fp.plan_id = ps0.plan_id
+                      AND   fp.stmt_id = ps0.stmt_id
+                      AND   fp.qp_id = ps0.qp_id
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//DefinedValue[ScalarOperator]') AS d (def)
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /*
+        The name and the flags are read from the small copies: the same reads on the plans cost several times as much
+        */
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        UPDATE
+            xd
+        SET
+            xd.expr_name =
+                xd.def_xml.value(N'(DefinedValue/ColumnReference/@Column)[1]', N'sysname'),
+            xd.is_agg =
+                xd.def_xml.exist(N'(DefinedValue/ScalarOperator/Aggregate, DefinedValue/ScalarOperator/Sequence)'),
+            xd.has_base =
+                xd.def_xml.exist(N'DefinedValue/ScalarOperator//ColumnReference[@Table][@Database or substring(@Table, 1, 1) = "@" or substring(@Table, 1, 2) = "[@"][not(@Schema = "[sys]")]')
+        FROM #plan_expr_defs AS xd
+        OPTION(RECOMPILE);
+
+        DELETE
+            xd
+        FROM #plan_expr_defs AS xd
+        WHERE xd.expr_name IS NULL
+        OPTION(RECOMPILE);
+
+        /*
+        A join can output an Expr that no DefinedValue defines: the probe result of a semi join (Nested Loops
+        names it in ProbeColumn and an empty DefinedValue; Merge Join only lists it in its OutputList).
+        A batch mode Window Aggregate does the same for COUNT_BIG(*) OVER (...): its DefinedValues are empty.
+        Only that operator can make such an Expr, so it counts as a result of the operator, like an aggregate:
+        a Filter on it cannot run earlier.
+        An Expr that an input RelOp also outputs is only passed through (a Constant Scan or Concatenation
+        outputs the UnionNNNN columns of VALUES and UNION ALL without a DefinedValue), so it does not count.
+        */
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_expr_defs
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            expr_name,
+            is_agg,
+            has_base,
+            def_xml
+        )
+        SELECT DISTINCT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            cn.expr_name,
+            is_agg = 1,
+            has_base = 0,
+            def_xml = NULL
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_filter_parts AS fp
+                      WHERE fp.database_id = ps0.database_id
+                      AND   fp.plan_id = ps0.plan_id
+                      AND   fp.stmt_id = ps0.stmt_id
+                      AND   fp.qp_id = ps0.qp_id
+                  )
+            AND   EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS jo
+                      WHERE jo.database_id = ps0.database_id
+                      AND   jo.plan_id = ps0.plan_id
+                      AND   jo.stmt_id = ps0.stmt_id
+                      AND   jo.qp_id = ps0.qp_id
+                      AND   jo.physical_op IN (N'Nested Loops', N'Merge Join', N'Hash Match', N'Adaptive Join', N'Window Aggregate')
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Nested Loops" or @PhysicalOp = "Merge Join" or @PhysicalOp = "Hash Match" or @PhysicalOp = "Adaptive Join" or @PhysicalOp = "Window Aggregate"]') AS r (rel)
+        CROSS APPLY r.rel.nodes(N'OutputList/ColumnReference[not(@Table)]') AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                expr_name =
+                    c.col.value(N'(@Column)[1]', N'sysname')
+        ) AS cn
+        WHERE NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_expr_defs AS xd
+                  WHERE xd.database_id = ps.database_id
+                  AND   xd.plan_id = ps.plan_id
+                  AND   xd.stmt_id = ps.stmt_id
+                  AND   xd.qp_id = ps.qp_id
+                  AND   xd.expr_name = cn.expr_name
+              )
+        AND   r.rel.exist(N'*/RelOp/OutputList/ColumnReference[not(@Table)][@Column = sql:column("cn.expr_name")]') = 0
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_expr_refs
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            expr_name,
+            ref_name
+        )
+        SELECT DISTINCT
+            xd.database_id,
+            xd.plan_id,
+            xd.stmt_id,
+            xd.qp_id,
+            xd.expr_name,
+            ref_name =
+                c.col.value(N'(@Column)[1]', N'sysname')
+        FROM #plan_expr_defs AS xd
+        CROSS APPLY xd.def_xml.nodes(N'DefinedValue/ScalarOperator//ColumnReference[not(@Table)][not(substring(@Column, 1, 1) = "@")][not(substring(@Column, 1, 10) = "Opt_Bitmap")]') AS c (col)
+        /* an operator can pass an Expr on as itself ([Expr1018] = [Expr1018]); that is not a source */
+        WHERE c.col.value(N'(@Column)[1]', N'sysname') <> xd.expr_name
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        /*
+        Follow the chains: an Expr built from an aggregate or window Expr is one too, and an Expr built
+        from a table column (or from such an Expr) is a base Expr. The depth stops a runaway chain.
+        */
+        WITH
+            chain
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            expr_name,
+            expr_source,
+            depth
+        ) AS
+        (
+            SELECT DISTINCT
+                xd.database_id,
+                xd.plan_id,
+                xd.stmt_id,
+                xd.qp_id,
+                xd.expr_name,
+                expr_source =
+                    CONVERT(varchar(4), 'agg'),
+                depth = 0
+            FROM #plan_expr_defs AS xd
+            WHERE xd.is_agg = 1
+
+            UNION ALL
+
+            SELECT DISTINCT
+                xd.database_id,
+                xd.plan_id,
+                xd.stmt_id,
+                xd.qp_id,
+                xd.expr_name,
+                expr_source =
+                    CONVERT(varchar(4), 'base'),
+                depth = 0
+            FROM #plan_expr_defs AS xd
+            WHERE xd.has_base = 1
+
+            UNION ALL
+
+            SELECT
+                er.database_id,
+                er.plan_id,
+                er.stmt_id,
+                er.qp_id,
+                er.expr_name,
+                c.expr_source,
+                depth = c.depth + 1
+            FROM chain AS c
+            JOIN #plan_expr_refs AS er
+              ON  er.database_id = c.database_id
+              AND er.plan_id = c.plan_id
+              AND er.stmt_id = c.stmt_id
+              AND er.qp_id = c.qp_id
+              AND er.ref_name = c.expr_name
+            WHERE c.depth < 32
+        )
+        INSERT
+            #plan_expr_class
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            expr_name,
+            expr_source
+        )
+        SELECT DISTINCT
+            c.database_id,
+            c.plan_id,
+            c.stmt_id,
+            c.qp_id,
+            c.expr_name,
+            c.expr_source
+        FROM chain AS c
+        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1);
+
+        /*
+        A part reads an aggregate or window result when one of its Exprs is an agg Expr: it can only be
+        checked after that operator. Any other part that reads a table column, directly or through
+        an Expr, could have been checked earlier, so rule 8 counts it.
+        */
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        UPDATE
+            fp
+        SET
+            fp.part_agg =
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #plan_filter_part_exprs AS fe
+                             JOIN #plan_expr_class AS ec
+                               ON  ec.database_id = fe.database_id
+                               AND ec.plan_id = fe.plan_id
+                               AND ec.stmt_id = fe.stmt_id
+                               AND ec.qp_id = fe.qp_id
+                               AND ec.expr_name = fe.expr_name
+                               AND ec.expr_source = 'agg'
+                             WHERE fe.database_id = fp.database_id
+                             AND   fe.plan_id = fp.plan_id
+                             AND   fe.stmt_id = fp.stmt_id
+                             AND   fe.qp_id = fp.qp_id
+                             AND   fe.node_id = fp.node_id
+                             AND   fe.part_ord = fp.part_ord
+                         )
+                    THEN 1
+                    ELSE 0
+                END,
+            fp.part_flag =
+                CASE
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #plan_filter_part_exprs AS fe
+                             JOIN #plan_expr_class AS ec
+                               ON  ec.database_id = fe.database_id
+                               AND ec.plan_id = fe.plan_id
+                               AND ec.stmt_id = fe.stmt_id
+                               AND ec.qp_id = fe.qp_id
+                               AND ec.expr_name = fe.expr_name
+                               AND ec.expr_source = 'agg'
+                             WHERE fe.database_id = fp.database_id
+                             AND   fe.plan_id = fp.plan_id
+                             AND   fe.stmt_id = fp.stmt_id
+                             AND   fe.qp_id = fp.qp_id
+                             AND   fe.node_id = fp.node_id
+                             AND   fe.part_ord = fp.part_ord
+                         )
+                    THEN 0
+                    /* a bitmap probe is the optimizer's own filter, as in the PROBE-only test */
+                    WHEN fp.part_xml.exist(N'ScalarOperator/Intrinsic[@FunctionName = "PROBE"]') = 1
+                    THEN 0
+                    WHEN fp.part_base_col = 1
+                    THEN 1
+                    WHEN EXISTS
+                         (
+                             SELECT
+                                 1/0
+                             FROM #plan_filter_part_exprs AS fe
+                             JOIN #plan_expr_class AS ec
+                               ON  ec.database_id = fe.database_id
+                               AND ec.plan_id = fe.plan_id
+                               AND ec.stmt_id = fe.stmt_id
+                               AND ec.qp_id = fe.qp_id
+                               AND ec.expr_name = fe.expr_name
+                               AND ec.expr_source = 'base'
+                             WHERE fe.database_id = fp.database_id
+                             AND   fe.plan_id = fp.plan_id
+                             AND   fe.stmt_id = fp.stmt_id
+                             AND   fe.qp_id = fp.qp_id
+                             AND   fe.node_id = fp.node_id
+                             AND   fe.part_ord = fp.part_ord
+                         )
+                    THEN 1
+                    ELSE 0
+                END
+        FROM #plan_filter_parts AS fp
+        OPTION(RECOMPILE);
+
+        /*
+        A wide (per index) UPDATE or MERGE plan has a Filter the optimizer adds to test whether the index key
+        changed (an Expr built from the old and the new value). It reads the rows a Split makes: the Split itself,
+        a Table Spool over the Split, or the second Table Spool that reads that spool (its PrimaryNodeId).
+        That check has no earlier place, so it does not count. Only the statements with a Split are opened.
+        */
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        UPDATE
+            fp
+        SET
+            fp.part_flag = 0
+        FROM #plan_filter_parts AS fp
+        JOIN #plan_statements AS ps
+          ON  ps.database_id = fp.database_id
+          AND ps.plan_id = fp.plan_id
+          AND ps.stmt_id = fp.stmt_id
+          AND ps.qp_id = fp.qp_id
+        WHERE fp.part_flag = 1
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_operators AS so
+                  WHERE so.database_id = fp.database_id
+                  AND   so.plan_id = fp.plan_id
+                  AND   so.stmt_id = fp.stmt_id
+                  AND   so.qp_id = fp.qp_id
+                  AND   so.physical_op = N'Split'
+              )
+        AND   ps.qp_xml.exist
+              (
+                  N'.//RelOp[@PhysicalOp = "Filter"][@NodeId = sql:column("fp.node_id")]/Filter/RelOp
+                      [
+                          @PhysicalOp = "Split"
+                       or (
+                              @PhysicalOp = "Table Spool"
+                          and (
+                                  Spool/RelOp/@PhysicalOp = "Split"
+                               or Spool/@PrimaryNodeId = //RelOp[@PhysicalOp = "Table Spool"][Spool/RelOp/@PhysicalOp = "Split"]/@NodeId
+                              )
+                          )
+                      ]'
+              ) = 1
+        OPTION(RECOMPILE);
+    END;
+
+    /*
+    The NOT IN rule. A column that an operator tests with IS NULL, read from the predicate copies
+    that mention IS NULL; and the columns the anti semi joins compare for equality (hash keys,
+    merge join columns, or an equality in the predicate). The equality pass only opens the
+    statements that have an anti semi join.
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_anti_cols
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id,
+        col_kind,
+        col_ref
+    )
+    SELECT
+        pp.database_id,
+        pp.plan_id,
+        pp.stmt_id,
+        pp.qp_id,
+        pp.node_id,
+        col_kind = 'isnull',
+        cv.col_ref
+    FROM #plan_predicates AS pp
+    CROSS APPLY pp.pred_xml.nodes(N'*//Compare[@CompareOp = "IS"][ScalarOperator[2]/Const[@ConstValue = "NULL"]]/ScalarOperator[1]/Identifier/ColumnReference[@Column]') AS c (col)
+    CROSS APPLY
+    (
+        SELECT
+            col_ref =
+                ISNULL(c.col.value(N'(@Database)[1]', N'nvarchar(258)') + N'.', N'') +
+                ISNULL(c.col.value(N'(@Schema)[1]', N'nvarchar(258)') + N'.', N'') +
+                ISNULL(c.col.value(N'(@Table)[1]', N'nvarchar(258)') + N'.', N'') +
+                QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
+    ) AS cv
+    WHERE pp.pred_text LIKE N'%IS NULL%'
+    AND   cv.col_ref IS NOT NULL
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @pp_has_anti_join = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_anti_cols
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_kind,
+            col_ref
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            av.node_id,
+            col_kind = 'eq',
+            cv.col_ref
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS aj
+                      WHERE aj.database_id = ps0.database_id
+                      AND   aj.plan_id = ps0.plan_id
+                      AND   aj.stmt_id = ps0.stmt_id
+                      AND   aj.qp_id = ps0.qp_id
+                      AND   aj.logical_op IN (N'Left Anti Semi Join', N'Right Anti Semi Join')
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@LogicalOp = "Left Anti Semi Join" or @LogicalOp = "Right Anti Semi Join"]') AS r (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    r.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS av
+        CROSS APPLY r.rel.nodes
+        (
+            N'(*/*[self::HashKeysBuild or self::HashKeysProbe or self::InnerSideJoinColumns or self::OuterSideJoinColumns]//ColumnReference[@Column],
+               */*[self::Predicate or self::ProbeResidual or self::Residual]//Compare[@CompareOp = "EQ"]/ScalarOperator//ColumnReference[@Column])'
+        ) AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_ref =
+                    ISNULL(c.col.value(N'(@Database)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Schema)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Table)[1]', N'nvarchar(258)') + N'.', N'') +
+                    QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
+        ) AS cv
+        WHERE cv.col_ref IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    The IS NULL test of a NOT IN is often an index seek: the seek's residual Predicate, or a seek key
+    on the column with the value NULL. A merge join anti semi join keeps its test in Residual. The
+    equality of a correlated NOT IN can also sit in a seek's Predicate. Only plans with an anti semi
+    join are read, so most plans are never opened for this.
+    */
+    IF @pp_has_lasj = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_anti_cols
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_kind,
+            col_ref
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            sv.node_id,
+            col_kind = 'isnull',
+            cv.col_ref
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS aj
+                      WHERE aj.database_id = ps0.database_id
+                      AND   aj.plan_id = ps0.plan_id
+                      AND   aj.stmt_id = ps0.stmt_id
+                      AND   aj.qp_id = ps0.qp_id
+                      AND   aj.logical_op = N'Left Anti Semi Join'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Index Seek" or @PhysicalOp = "Clustered Index Seek" or @LogicalOp = "Left Anti Semi Join"]') AS r (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    r.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS sv
+        CROSS APPLY r.rel.nodes
+        (
+            N'(*/*[self::Predicate or self::Residual]//Compare[@CompareOp = "IS"][ScalarOperator[2]/Const[@ConstValue = "NULL"]]/ScalarOperator[1]/Identifier/ColumnReference[@Column],
+               */SeekPredicates//Prefix[@ScanType = "EQ"][RangeExpressions/ScalarOperator[1]/Const[@ConstValue = "NULL"]]/RangeColumns/ColumnReference[1][@Column],
+               */SeekPredicates//Prefix[@ScanType = "EQ"][RangeExpressions/ScalarOperator[2]/Const[@ConstValue = "NULL"]]/RangeColumns/ColumnReference[2][@Column])'
+        ) AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_ref =
+                    ISNULL(c.col.value(N'(@Database)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Schema)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Table)[1]', N'nvarchar(258)') + N'.', N'') +
+                    QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
+        ) AS cv
+        WHERE cv.col_ref IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    IF @pp_has_lasj = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_anti_cols
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_kind,
+            col_ref
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            sv.node_id,
+            col_kind = 'eq',
+            cv.col_ref
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS aj
+                      WHERE aj.database_id = ps0.database_id
+                      AND   aj.plan_id = ps0.plan_id
+                      AND   aj.stmt_id = ps0.stmt_id
+                      AND   aj.qp_id = ps0.qp_id
+                      AND   aj.logical_op = N'Left Anti Semi Join'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Index Seek" or @PhysicalOp = "Clustered Index Seek"][*/Predicate]') AS r (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    r.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS sv
+        CROSS APPLY r.rel.nodes
+        (
+            N'*/Predicate//Compare[@CompareOp = "EQ"]/ScalarOperator//ColumnReference[@Column]'
+        ) AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_ref =
+                    ISNULL(c.col.value(N'(@Database)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Schema)[1]', N'nvarchar(258)') + N'.', N'') +
+                    ISNULL(c.col.value(N'(@Table)[1]', N'nvarchar(258)') + N'.', N'') +
+                    QUOTENAME(c.col.value(N'(@Column)[1]', N'sysname'))
+        ) AS cv
+        WHERE cv.col_ref IS NOT NULL
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    Lookups, many-to-many merge joins, Top (1) operators and eager index spools:
+    found by the operator element or an attribute, so only the operators that matter are read.
+    Every pass reads the whole of each plan it opens, so the merge join and Top passes only open
+    the statements that have that operator in #plan_operators.
+    */
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_specials
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id,
+        special,
+        pred_text,
+        fetch_xml,
+        pred_xml,
+        obj_alias
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        lv.node_id,
+        special = 'lookup',
+        lv.pred_text,
+        lv.fetch_xml,
+        lv.pred_xml,
+        lv.obj_alias
+    FROM #plan_statements AS ps
+    CROSS APPLY ps.qp_xml.nodes(N'.//IndexScan[@Lookup = "1"]') AS l (lk)
+    CROSS APPLY
+    (
+        SELECT
+            node_id =
+                l.lk.value(N'(../@NodeId)[1]', N'integer'),
+            pred_text =
+                l.lk.value(N'(Predicate/ScalarOperator/@ScalarString)[1]', N'nvarchar(4000)'),
+            fetch_xml =
+                l.lk.query(N'DefinedValues'),
+            pred_xml =
+                l.lk.query(N'Predicate'),
+            obj_alias =
+                l.lk.value(N'(Object/@Alias)[1]', N'nvarchar(258)')
+    ) AS lv
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    SELECT
+        @pp_has_lookup =
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #plan_specials AS psp
+                         WHERE psp.special = 'lookup'
+                     )
+                THEN 1
+                ELSE 0
+            END;
+
+    IF @pp_has_merge_join = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_specials
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            special
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            mv.node_id,
+            special = 'm2m'
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS mj
+                      WHERE mj.database_id = ps0.database_id
+                      AND   mj.plan_id = ps0.plan_id
+                      AND   mj.stmt_id = ps0.stmt_id
+                      AND   mj.qp_id = ps0.qp_id
+                      AND   mj.physical_op = N'Merge Join'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//Merge[@ManyToMany = "1"]') AS m (mg)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    m.mg.value(N'(../@NodeId)[1]', N'integer')
+        ) AS mv
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    IF @pp_has_top = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_specials
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            special
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            tv.node_id,
+            special = 'top1'
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS tp
+                      WHERE tp.database_id = ps0.database_id
+                      AND   tp.plan_id = ps0.plan_id
+                      AND   tp.stmt_id = ps0.stmt_id
+                      AND   tp.qp_id = ps0.qp_id
+                      AND   tp.physical_op = N'Top'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Top"][Top/TopExpression/ScalarOperator/Const[@ConstValue = "(1)" or @ConstValue = "1"]]') AS t (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    t.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS tv
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    Columns, one row each, so the lists are built from rows and not from the text of an xml value:
+    the columns a lookup fetches and the columns its own predicate reads, and the seek and output
+    columns of an eager index spool. The order of the rows (col_ord) is the order in the plan.
+    The lookup columns are read from the small copies the lookup pass kept, not from the plans.
+    The spool passes only open the statements that have an eager index spool.
+    */
+    IF @pp_has_lookup = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_columns
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_role,
+            is_equality,
+            col_ord,
+            col_database,
+            col_schema,
+            col_table,
+            col_name
+        )
+        SELECT
+            psp.database_id,
+            psp.plan_id,
+            psp.stmt_id,
+            psp.qp_id,
+            psp.node_id,
+            col_role = 'fetch',
+            is_equality = 0,
+            col_ord =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        psp.database_id,
+                        psp.plan_id,
+                        psp.stmt_id,
+                        psp.qp_id,
+                        psp.node_id
+                    ORDER BY
+                        (SELECT NULL)
+                ),
+            cv.col_database,
+            cv.col_schema,
+            cv.col_table,
+            cv.col_name
+        FROM #plan_specials AS psp
+        CROSS APPLY psp.fetch_xml.nodes(N'DefinedValues/DefinedValue/ColumnReference[@Table][@Column]') AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_database =
+                    c.col.value(N'(@Database)[1]', N'nvarchar(258)'),
+                col_schema =
+                    c.col.value(N'(@Schema)[1]', N'nvarchar(258)'),
+                col_table =
+                    c.col.value(N'(@Table)[1]', N'nvarchar(258)'),
+                col_name =
+                    c.col.value(N'(@Column)[1]', N'sysname')
+        ) AS cv
+        WHERE psp.special = 'lookup'
+        OPTION(RECOMPILE, MAXDOP 1);
+
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_columns
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_role,
+            is_equality,
+            col_ord,
+            col_database,
+            col_schema,
+            col_table,
+            col_name
+        )
+        SELECT
+            psp.database_id,
+            psp.plan_id,
+            psp.stmt_id,
+            psp.qp_id,
+            psp.node_id,
+            col_role = 'lkpred',
+            is_equality = 0,
+            col_ord =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        psp.database_id,
+                        psp.plan_id,
+                        psp.stmt_id,
+                        psp.qp_id,
+                        psp.node_id
+                    ORDER BY
+                        (SELECT NULL)
+                ),
+            cv.col_database,
+            cv.col_schema,
+            cv.col_table,
+            cv.col_name
+        FROM #plan_specials AS psp
+        CROSS APPLY psp.pred_xml.nodes(N'Predicate//ColumnReference[@Table][@Column]') AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_database =
+                    c.col.value(N'(@Database)[1]', N'nvarchar(258)'),
+                col_schema =
+                    c.col.value(N'(@Schema)[1]', N'nvarchar(258)'),
+                col_table =
+                    c.col.value(N'(@Table)[1]', N'nvarchar(258)'),
+                col_name =
+                    c.col.value(N'(@Column)[1]', N'sysname'),
+                col_alias =
+                    c.col.value(N'(@Alias)[1]', N'nvarchar(258)')
+        ) AS cv
+        WHERE psp.special = 'lookup'
+        AND   ISNULL(cv.col_alias, N'') = ISNULL(psp.obj_alias, N'')
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    IF @pp_has_eager_index_spool = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_columns
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_role,
+            is_equality,
+            col_ord,
+            col_database,
+            col_schema,
+            col_table,
+            col_name
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            sv.node_id,
+            col_role = 'seek',
+            is_equality =
+                c.col.exist(N'../../self::Prefix'),
+            col_ord =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        ps.database_id,
+                        ps.plan_id,
+                        ps.stmt_id,
+                        ps.qp_id,
+                        sv.node_id
+                    ORDER BY
+                        (SELECT NULL)
+                ),
+            cv.col_database,
+            cv.col_schema,
+            cv.col_table,
+            cv.col_name
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS sp
+                      WHERE sp.database_id = ps0.database_id
+                      AND   sp.plan_id = ps0.plan_id
+                      AND   sp.stmt_id = ps0.stmt_id
+                      AND   sp.qp_id = ps0.qp_id
+                      AND   sp.physical_op = N'Index Spool'
+                      AND   sp.logical_op = N'Eager Spool'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Index Spool"][@LogicalOp = "Eager Spool"]') AS r (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    r.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS sv
+        CROSS APPLY r.rel.nodes(N'Spool/SeekPredicateNew/SeekKeys/*/RangeColumns/ColumnReference[@Table][@Column]') AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_database =
+                    c.col.value(N'(@Database)[1]', N'nvarchar(258)'),
+                col_schema =
+                    c.col.value(N'(@Schema)[1]', N'nvarchar(258)'),
+                col_table =
+                    c.col.value(N'(@Table)[1]', N'nvarchar(258)'),
+                col_name =
+                    c.col.value(N'(@Column)[1]', N'sysname')
+        ) AS cv
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    IF @pp_has_eager_index_spool = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_columns
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_role,
+            is_equality,
+            col_ord,
+            col_database,
+            col_schema,
+            col_table,
+            col_name
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            sv.node_id,
+            col_role = 'output',
+            is_equality = 0,
+            col_ord =
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        ps.database_id,
+                        ps.plan_id,
+                        ps.stmt_id,
+                        ps.qp_id,
+                        sv.node_id
+                    ORDER BY
+                        (SELECT NULL)
+                ),
+            cv.col_database,
+            cv.col_schema,
+            cv.col_table,
+            cv.col_name
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS sp
+                      WHERE sp.database_id = ps0.database_id
+                      AND   sp.plan_id = ps0.plan_id
+                      AND   sp.stmt_id = ps0.stmt_id
+                      AND   sp.qp_id = ps0.qp_id
+                      AND   sp.physical_op = N'Index Spool'
+                      AND   sp.logical_op = N'Eager Spool'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Index Spool"][@LogicalOp = "Eager Spool"]') AS r (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    r.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS sv
+        CROSS APPLY r.rel.nodes(N'OutputList/ColumnReference[@Table][@Column]') AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_database =
+                    c.col.value(N'(@Database)[1]', N'nvarchar(258)'),
+                col_schema =
+                    c.col.value(N'(@Schema)[1]', N'nvarchar(258)'),
+                col_table =
+                    c.col.value(N'(@Table)[1]', N'nvarchar(258)'),
+                col_name =
+                    c.col.value(N'(@Column)[1]', N'sysname')
+        ) AS cv
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    A computed column in the spool's output (Expr1004 = LEN(w)) has no table. The columns it is computed
+    from are read below the spool, so the index covers them. They are listed after the plain output columns.
+    */
+    IF @pp_has_eager_index_spool = 1
+    BEGIN
+        WITH XMLNAMESPACES
+        (
+            DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+        )
+        INSERT
+            #plan_columns
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            stmt_id,
+            qp_id,
+            node_id,
+            col_role,
+            is_equality,
+            col_ord,
+            col_database,
+            col_schema,
+            col_table,
+            col_name
+        )
+        SELECT
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            sv.node_id,
+            col_role = 'output',
+            is_equality = 0,
+            col_ord =
+                1000 +
+                ROW_NUMBER() OVER
+                (
+                    PARTITION BY
+                        ps.database_id,
+                        ps.plan_id,
+                        ps.stmt_id,
+                        ps.qp_id,
+                        sv.node_id
+                    ORDER BY
+                        (SELECT NULL)
+                ),
+            cv.col_database,
+            cv.col_schema,
+            cv.col_table,
+            cv.col_name
+        FROM
+        (
+            SELECT
+                ps0.*
+            FROM #plan_statements AS ps0
+            WHERE EXISTS
+                  (
+                      SELECT
+                          1/0
+                      FROM #plan_operators AS sp
+                      WHERE sp.database_id = ps0.database_id
+                      AND   sp.plan_id = ps0.plan_id
+                      AND   sp.stmt_id = ps0.stmt_id
+                      AND   sp.qp_id = ps0.qp_id
+                      AND   sp.physical_op = N'Index Spool'
+                      AND   sp.logical_op = N'Eager Spool'
+                  )
+        ) AS ps
+        CROSS APPLY ps.qp_xml.nodes(N'.//RelOp[@PhysicalOp = "Index Spool"][@LogicalOp = "Eager Spool"][OutputList/ColumnReference[not(@Table)]]') AS r (rel)
+        CROSS APPLY
+        (
+            SELECT
+                node_id =
+                    r.rel.value(N'(@NodeId)[1]', N'integer')
+        ) AS sv
+        CROSS APPLY r.rel.nodes(N'.//RelOp[@PhysicalOp = "Compute Scalar"]/ComputeScalar/DefinedValues/DefinedValue/ScalarOperator//ColumnReference[@Table][@Column]') AS c (col)
+        CROSS APPLY
+        (
+            SELECT
+                col_database =
+                    c.col.value(N'(@Database)[1]', N'nvarchar(258)'),
+                col_schema =
+                    c.col.value(N'(@Schema)[1]', N'nvarchar(258)'),
+                col_table =
+                    c.col.value(N'(@Table)[1]', N'nvarchar(258)'),
+                col_name =
+                    c.col.value(N'(@Column)[1]', N'sysname')
+        ) AS cv
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    UPDATE
+        po
+    SET
+        po.is_lookup = 1,
+        po.pred_text = psp.pred_text
+    FROM #plan_operators AS po
+    JOIN #plan_specials AS psp
+      ON  psp.database_id = po.database_id
+      AND psp.plan_id = po.plan_id
+      AND psp.stmt_id = po.stmt_id
+      AND psp.qp_id = po.qp_id
+      AND psp.node_id = po.node_id
+      AND psp.special = 'lookup'
+    OPTION(RECOMPILE);
+
+    UPDATE
+        po
+    SET
+        po.many_to_many = 1
+    FROM #plan_operators AS po
+    JOIN #plan_specials AS psp
+      ON  psp.database_id = po.database_id
+      AND psp.plan_id = po.plan_id
+      AND psp.stmt_id = po.stmt_id
+      AND psp.qp_id = po.qp_id
+      AND psp.node_id = po.node_id
+      AND psp.special = 'm2m'
+    OPTION(RECOMPILE);
+
+    UPDATE
+        po
+    SET
+        po.top_one = 1
+    FROM #plan_operators AS po
+    JOIN #plan_specials AS psp
+      ON  psp.database_id = po.database_id
+      AND psp.plan_id = po.plan_id
+      AND psp.stmt_id = po.stmt_id
+      AND psp.qp_id = po.qp_id
+      AND psp.node_id = po.node_id
+      AND psp.special = 'top1'
+    OPTION(RECOMPILE);
+
+    /*
+    Relations: where a scan sits (its parent and its grandparent)
+    and what sits under a Top or TopN Sort. Only the scans and Top operators the rules can use
+    are listed, and the parents and children come from the edges.
+    */
+    INSERT
+        #plan_relations
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        node_id,
+        parent_node_id,
+        parent_op,
+        gp_node_id,
+        gp_op,
+        child_1_id,
+        child_1_op,
+        gchild_1_id
+    )
+    SELECT
+        po.database_id,
+        po.plan_id,
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        parent_node_id = e1.parent_node_id,
+        parent_op = pa.physical_op,
+        gp_node_id = e3.parent_node_id,
+        gp_op = gp.physical_op,
+        child_1_id = c1.child_node_id,
+        child_1_op = co.physical_op,
+        gchild_1_id = g1.child_node_id
+    FROM #plan_operators AS po
+    LEFT JOIN #plan_edges AS e1
+      ON  e1.database_id = po.database_id
+      AND e1.plan_id = po.plan_id
+      AND e1.stmt_id = po.stmt_id
+      AND e1.qp_id = po.qp_id
+      AND e1.child_node_id = po.node_id
+    LEFT JOIN #plan_operators AS pa
+      ON  pa.database_id = e1.database_id
+      AND pa.plan_id = e1.plan_id
+      AND pa.stmt_id = e1.stmt_id
+      AND pa.qp_id = e1.qp_id
+      AND pa.node_id = e1.parent_node_id
+    LEFT JOIN #plan_edges AS e3
+      ON  e3.database_id = e1.database_id
+      AND e3.plan_id = e1.plan_id
+      AND e3.stmt_id = e1.stmt_id
+      AND e3.qp_id = e1.qp_id
+      AND e3.child_node_id = e1.parent_node_id
+    LEFT JOIN #plan_operators AS gp
+      ON  gp.database_id = e3.database_id
+      AND gp.plan_id = e3.plan_id
+      AND gp.stmt_id = e3.stmt_id
+      AND gp.qp_id = e3.qp_id
+      AND gp.node_id = e3.parent_node_id
+    LEFT JOIN #plan_edges AS c1
+      ON  c1.database_id = po.database_id
+      AND c1.plan_id = po.plan_id
+      AND c1.stmt_id = po.stmt_id
+      AND c1.qp_id = po.qp_id
+      AND c1.parent_node_id = po.node_id
+      AND c1.child_ordinal = 1
+    LEFT JOIN #plan_operators AS co
+      ON  co.database_id = c1.database_id
+      AND co.plan_id = c1.plan_id
+      AND co.stmt_id = c1.stmt_id
+      AND co.qp_id = c1.qp_id
+      AND co.node_id = c1.child_node_id
+    LEFT JOIN #plan_edges AS g1
+      ON  g1.database_id = c1.database_id
+      AND g1.plan_id = c1.plan_id
+      AND g1.stmt_id = c1.stmt_id
+      AND g1.qp_id = c1.qp_id
+      AND g1.parent_node_id = c1.child_node_id
+      AND g1.child_ordinal = 1
+    WHERE
+    (
+        po.is_scan = 1
+    AND
+        (
+             po.table_cardinality >= @pp_scan_rows
+          OR (LEFT(po.obj_table, 2) = N'[@' AND po.est_rows = 1)
+        )
+    )
+    OR    po.physical_op = N'Top'
+    OR    po.logical_op = N'TopN Sort'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+    /*
+    Shred the warnings and the scalar functions the plan calls.
+    The convert warning belongs to the statement, so it has no node id.
+    */
+    SELECT
+        @current_table = 'plan parsing: shredding warnings';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_warnings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        warning_type,
+        detail
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        warning_type = 'convert',
+        detail =
+            w.warn.value(N'(@Expression)[1]', N'nvarchar(4000)')
+    FROM #plan_statements AS ps
+    CROSS APPLY ps.qp_xml.nodes(N'.//PlanAffectingConvert[@ConvertIssue = "Seek Plan"]') AS w (warn)
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_warnings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        warning_type,
+        detail
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        warning_type = 'udf',
+        detail =
+            uv.function_name +
+            CASE
+                WHEN uv.is_clr = 1
+                THEN N' (CLR)'
+                ELSE N''
+            END
+    FROM #plan_statements AS ps
+    CROSS APPLY ps.qp_xml.nodes(N'.//UserDefinedFunction') AS u (udf)
+    CROSS APPLY
+    (
+        SELECT
+            function_name =
+                u.udf.value(N'(@FunctionName)[1]', N'nvarchar(776)'),
+            is_clr =
+                u.udf.value(N'(@IsClrFunction)[1]', N'bit')
+    ) AS uv
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+    /*
+    Shred the missing index requests: one row per request, columns as lists
+    */
+    SELECT
+        @current_table = 'plan parsing: shredding missing indexes';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    WITH XMLNAMESPACES
+    (
+        DEFAULT N'http://schemas.microsoft.com/sqlserver/2004/07/showplan'
+    )
+    INSERT
+        #plan_missing_indexes
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        qp_id,
+        impact,
+        mi_database,
+        mi_schema,
+        mi_table,
+        equality_cols,
+        inequality_cols,
+        include_cols,
+        n_equality,
+        n_inequality,
+        n_include
+    )
+    SELECT
+        ps.database_id,
+        ps.plan_id,
+        ps.stmt_id,
+        ps.qp_id,
+        mv.impact,
+        mv.mi_database,
+        mv.mi_schema,
+        mv.mi_table,
+        mv.equality_cols,
+        mv.inequality_cols,
+        mv.include_cols,
+        mv.n_equality,
+        mv.n_inequality,
+        mv.n_include
+    FROM #plan_statements AS ps
+    CROSS APPLY ps.qp_xml.nodes(N'QueryPlan/MissingIndexes/MissingIndexGroup') AS g (grp)
+    CROSS APPLY g.grp.nodes(N'MissingIndex') AS m (mi)
+    CROSS APPLY
+    (
+        SELECT
+            impact =
+                g.grp.value(N'(@Impact)[1]', N'float'),
+            mi_database =
+                m.mi.value(N'(@Database)[1]', N'nvarchar(258)'),
+            mi_schema =
+                m.mi.value(N'(@Schema)[1]', N'nvarchar(258)'),
+            mi_table =
+                m.mi.value(N'(@Table)[1]', N'nvarchar(258)'),
+            equality_cols =
+                CONVERT(nvarchar(max), m.mi.query(N'data(ColumnGroup[@Usage = "EQUALITY"]/Column/@Name)')),
+            inequality_cols =
+                CONVERT(nvarchar(max), m.mi.query(N'data(ColumnGroup[@Usage = "INEQUALITY"]/Column/@Name)')),
+            include_cols =
+                CONVERT(nvarchar(max), m.mi.query(N'data(ColumnGroup[@Usage = "INCLUDE"]/Column/@Name)')),
+            n_equality =
+                m.mi.value(N'count(ColumnGroup[@Usage = "EQUALITY"]/Column)', N'integer'),
+            n_inequality =
+                m.mi.value(N'count(ColumnGroup[@Usage = "INEQUALITY"]/Column)', N'integer'),
+            n_include =
+                m.mi.value(N'count(ColumnGroup[@Usage = "INCLUDE"]/Column)', N'integer')
+    ) AS mv
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    The missing index column names are bracketed and come out of the xml separated by single spaces:
+    put commas between them
+    */
+    UPDATE
+        pmi
+    SET
+        pmi.equality_cols = REPLACE(pmi.equality_cols, N'] [', N'], ['),
+        pmi.inequality_cols = REPLACE(pmi.inequality_cols, N'] [', N'], ['),
+        pmi.include_cols = REPLACE(pmi.include_cols, N'] [', N'], [')
+    FROM #plan_missing_indexes AS pmi
+    OPTION(RECOMPILE);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+    /*
+    The MAXDOP settings. A plan that is serial because of MaxDOPSetToOne, and a plan that ran at DOP 2,
+    are only the plan's own doing when the server and database settings do not explain them.
+    Resource Governor can also set a MAXDOP for a workload group: when it is on and a group has
+    max_dop 1, there is no way to tell which group the query ran in, so the serial plan rule skips MaxDOPSetToOne.
+    */
+    SELECT
+        @current_table = 'plan parsing: reading MAXDOP settings';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    SELECT
+        @pp_server_maxdop = CONVERT(integer, c.value_in_use)
+    FROM sys.configurations AS c
+    WHERE c.name = N'max degree of parallelism';
+
+    IF @pp_engine_edition <> 5
+    BEGIN
+        BEGIN TRY
+            EXECUTE sys.sp_executesql
+                N'
+                SELECT
+                    @rg_maxdop_1 =
+                        CASE
+                            WHEN EXISTS
+                                 (
+                                     SELECT
+                                         1/0
+                                     FROM sys.resource_governor_configuration AS rgc
+                                     WHERE rgc.is_enabled = 1
+                                 )
+                            AND  EXISTS
+                                 (
+                                     SELECT
+                                         1/0
+                                     FROM sys.resource_governor_workload_groups AS wg
+                                     WHERE wg.max_dop = 1
+                                 )
+                            THEN 1
+                            ELSE 0
+                        END;
+                ',
+                N'@rg_maxdop_1 bit OUTPUT',
+                @rg_maxdop_1 = @pp_rg_maxdop_1 OUTPUT;
+        END TRY
+        BEGIN CATCH
+            /* Not allowed to read it: treat it as off */
+            SELECT
+                @pp_rg_maxdop_1 = 0;
+        END CATCH;
+    END;
+
+    SELECT
+        @pp_sql =
+            STUFF
+            (
+                (
+                    SELECT
+                        N' UNION ALL SELECT database_id = ' + CONVERT(nvarchar(20), cd.database_id) +
+                        N', maxdop = CONVERT(integer, dsc.value) FROM ' + QUOTENAME(DB_NAME(cd.database_id)) +
+                        N'.sys.database_scoped_configurations AS dsc WHERE dsc.name = N''MAXDOP'''
+                    FROM
+                    (
+                        SELECT DISTINCT
+                            pf.database_id
+                        FROM #plan_facts AS pf
+                        WHERE EXISTS
+                              (
+                                  SELECT
+                                      1/0
+                                  FROM #plan_statements AS ps
+                                  WHERE ps.database_id = pf.database_id
+                                  AND   ps.plan_id = pf.plan_id
+                                  AND   ps.non_parallel_reason = N'MaxDOPSetToOne'
+                              )
+                        OR
+                        (
+                            @pp_engine_edition = 2
+                        AND pf.max_dop = 2
+                        )
+                    ) AS cd
+                    FOR
+                        XML
+                        PATH(N''),
+                        TYPE
+                ).value(N'./text()[1]', N'nvarchar(max)'),
+                1,
+                11,
+                N''
+            );
+
+    IF  @debug = 1
+    AND @pp_sql IS NOT NULL
+    BEGIN
+        /*
+        PRINT cuts off at 4,000 characters for nvarchar, so a long @pp_sql is printed in chunks.
+        SUBSTRING's third argument is a length, not an end position.
+        */
+        PRINT LEN(@pp_sql);
+
+        WHILE @pp_print_start <= LEN(@pp_sql)
+        BEGIN
+            PRINT SUBSTRING(@pp_sql, @pp_print_start, 4000);
+
+            SELECT
+                @pp_print_start += 4000;
+        END;
+    END;
+
+    IF @pp_sql IS NOT NULL
+    BEGIN
+        INSERT
+            #plan_database_maxdop
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            maxdop
+        )
+        EXECUTE sys.sp_executesql
+            @pp_sql;
+    END;
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_sql,
+            @current_table;
+    END;
+
+    /*
+    The rules. Each one is an INSERT into #plan_findings, one row per plan and operator
+    (or one per plan for plan level rules); the output step folds them to one row per plan and rule.
+    */
+    SELECT
+        @current_table = 'plan parsing: running the rules';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    /*
+    Rule 0: plan not checked
+    No plan text, a plan that would not convert to xml, or a plan with no QueryPlan the checks read
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 0,
+        rule_name = 'plan not checked',
+        finding =
+            CASE pf.plan_state
+                WHEN 1
+                THEN N'Query Store has no plan text for this plan, so no plan checks ran.'
+                WHEN 2
+                THEN N'The plan text would not convert to xml (plans nested more than 128 levels deep will not), so no plan checks ran.'
+                ELSE N'The plan converted to xml but has no QueryPlan in it, so no plan checks ran.'
+            END
+    FROM #plan_facts AS pf
+    WHERE pf.plan_state <> 0
+    OR    NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #plan_statements AS ps
+              WHERE ps.database_id = pf.database_id
+              AND   ps.plan_id = pf.plan_id
+          )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 1: eager index spool
+    The finding is the index the spool is building on the fly, scripted.
+    The key is the spool's seek columns (equality first, each column once) and the
+    INCLUDE is its other output columns of the same table; computed columns are left out.
+    */
+    IF @pp_has_eager_index_spool = 1
+    BEGIN
+        INSERT
+            #plan_findings
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            query_id,
+            rule_id,
+            rule_name,
+            stmt_id,
+            qp_id,
+            node_id,
+            object_name,
+            finding
+        )
+        SELECT
+            pf.database_id,
+            pf.plan_id,
+            pf.query_id,
+            rule_id = 1,
+            rule_name = 'eager index spool',
+            po.stmt_id,
+            po.qp_id,
+            po.node_id,
+            object_name = st.table_name,
+            finding =
+                CASE
+                    /*
+                    A table variable cannot take CREATE INDEX: the index goes in its DECLARE.
+                    Before SQL Server 2019 the inline index cannot take INCLUDE (Msg 102), and the include
+                    columns cannot go in the key (a max column fails with Msg 1919, a long one fails on
+                    insert with Msg 1946). So there the inline index lists the seek columns only, and the
+                    temp table alternative is a separate CREATE INDEX ... INCLUDE. A table-valued parameter
+                    looks the same in the plan, and its index goes in its table type.
+                    */
+                    WHEN LEFT(sk.col_table, 1) = N'@'
+                    OR   LEFT(sk.col_table, 2) = N'[@'
+                    THEN
+                        N'The optimizer builds a temporary index on the table variable ' + st.table_name +
+                        N' every time this runs. A table variable cannot take CREATE INDEX: declare it with the index, INDEX ' +
+                        QUOTENAME(N'ix_' + REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') + N'_spool') +
+                        N' (' + ISNULL(kl.key_list, N'<seek columns>') + N')' +
+                        CASE
+                            WHEN il.include_list IS NOT NULL
+                            AND  NOT (@product_version < 15 AND @azure = 0)
+                            THEN N' INCLUDE (' + il.include_list + N')'
+                            ELSE N''
+                        END +
+                        N' in its DECLARE (or in its table type, for a table-valued parameter)' +
+                        CASE
+                            WHEN il.include_list IS NOT NULL
+                            AND  @product_version < 15
+                            AND  @azure = 0
+                            THEN
+                                N'. That index covers the seek columns only, because an inline index cannot INCLUDE before SQL Server 2019. To cover the other columns, use a temp table and CREATE INDEX ' +
+                                QUOTENAME(N'ix_' + REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'') + N'_spool') +
+                                N' ON ' + QUOTENAME(N'#' + REPLACE(REPLACE(REPLACE(sk.col_table, N'[', N''), N']', N''), N'@', N'')) +
+                                N' (' + ISNULL(kl.key_list, N'<seek columns>') + N') INCLUDE (' + il.include_list + N');'
+                            ELSE N', or use a temp table with that index.'
+                        END
+                    ELSE
+                        N'The optimizer builds a temporary index on ' + ISNULL(st.table_name, N'a table') +
+                        N' every time this runs. Create the index instead: CREATE INDEX ' +
+                        QUOTENAME(N'ix_' + REPLACE(REPLACE(ISNULL(sk.col_table, N'[table]'), N'[', N''), N']', N'') + N'_spool') +
+                        N' ON ' + ISNULL(st.table_name, N'<table>') + N' (' + ISNULL(kl.key_list, N'<seek columns>') + N')' +
+                        CASE
+                            WHEN il.include_list IS NOT NULL
+                            THEN N' INCLUDE (' + il.include_list + N')'
+                            ELSE N''
+                        END + N';'
+                END
+        FROM #plan_operators AS po
+        JOIN #plan_facts AS pf
+          ON  pf.database_id = po.database_id
+          AND pf.plan_id = po.plan_id
+        OUTER APPLY
+        (
+            SELECT TOP (1)
+                pc.col_database,
+                pc.col_schema,
+                pc.col_table
+            FROM #plan_columns AS pc
+            WHERE pc.database_id = po.database_id
+            AND   pc.plan_id = po.plan_id
+            AND   pc.stmt_id = po.stmt_id
+            AND   pc.qp_id = po.qp_id
+            AND   pc.node_id = po.node_id
+            AND   pc.col_role = 'seek'
+            ORDER BY
+                pc.col_ord
+        ) AS sk
+        CROSS APPLY
+        (
+            SELECT
+                table_name =
+                    ISNULL(sk.col_database + N'.', N'') +
+                    ISNULL(sk.col_schema + N'.', N'') +
+                    sk.col_table
+        ) AS st
+        CROSS APPLY
+        (
+            SELECT
+                key_list =
+                    STUFF
+                    (
+                        (
+                            SELECT
+                                N', ' + QUOTENAME(k.col_name)
+                            FROM
+                            (
+                                SELECT
+                                    pc.col_name,
+                                    key_rank =
+                                        MIN
+                                        (
+                                            CASE
+                                                WHEN pc.is_equality = 1
+                                                THEN 0
+                                                ELSE 1
+                                            END
+                                        ),
+                                    key_ord =
+                                        MIN(pc.col_ord)
+                                FROM #plan_columns AS pc
+                                WHERE pc.database_id = po.database_id
+                                AND   pc.plan_id = po.plan_id
+                                AND   pc.stmt_id = po.stmt_id
+                                AND   pc.qp_id = po.qp_id
+                                AND   pc.node_id = po.node_id
+                                AND   pc.col_role = 'seek'
+                                GROUP BY
+                                    pc.col_name
+                            ) AS k
+                            ORDER BY
+                                k.key_rank,
+                                k.key_ord
+                            FOR
+                                XML
+                                PATH(N''),
+                                TYPE
+                        ).value(N'./text()[1]', N'nvarchar(max)'),
+                        1,
+                        2,
+                        N''
+                    )
+        ) AS kl
+        CROSS APPLY
+        (
+            SELECT
+                include_list =
+                    STUFF
+                    (
+                        (
+                            SELECT
+                                N', ' + QUOTENAME(i.col_name)
+                            FROM
+                            (
+                                SELECT
+                                    pc.col_name,
+                                    include_ord =
+                                        MIN(pc.col_ord)
+                                FROM #plan_columns AS pc
+                                WHERE pc.database_id = po.database_id
+                                AND   pc.plan_id = po.plan_id
+                                AND   pc.stmt_id = po.stmt_id
+                                AND   pc.qp_id = po.qp_id
+                                AND   pc.node_id = po.node_id
+                                AND   pc.col_role = 'output'
+                                AND   pc.col_table = sk.col_table
+                                AND   ISNULL(pc.col_schema, N'') = ISNULL(sk.col_schema, N'')
+                                AND   NOT EXISTS
+                                      (
+                                          SELECT
+                                              1/0
+                                          FROM #plan_columns AS pk
+                                          WHERE pk.database_id = pc.database_id
+                                          AND   pk.plan_id = pc.plan_id
+                                          AND   pk.stmt_id = pc.stmt_id
+                                          AND   pk.qp_id = pc.qp_id
+                                          AND   pk.node_id = pc.node_id
+                                          AND   pk.col_role = 'seek'
+                                          AND   pk.col_name = pc.col_name
+                                      )
+                                GROUP BY
+                                    pc.col_name
+                            ) AS i
+                            ORDER BY
+                                i.include_ord
+                            FOR
+                                XML
+                                PATH(N''),
+                                TYPE
+                        ).value(N'./text()[1]', N'nvarchar(max)'),
+                        1,
+                        2,
+                        N''
+                    )
+        ) AS il
+        WHERE po.physical_op = N'Index Spool'
+        AND   po.logical_op = N'Eager Spool'
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    Rule 2: serial plan
+    The reasons that cannot be acted on are left out. A plan that calls a T-SQL scalar UDF is left to rule 3,
+    whatever reason it gives (SQL Server 2019 and earlier say CouldNotGenerateValidParallelPlan for it). CLR scalar
+    functions do not force a serial plan, so they do not send the plan to rule 3.
+    A cursor has a QueryPlan for each phase. Its fetch and refresh steps always say
+    NonParallelizableIntrinsicFunction (the cursor's own machinery), so only the populate step is read.
+    MaxDOPSetToOne only counts when neither the server nor the database MAXDOP is 1 (and no Resource Governor
+    workload group has max_dop 1): then the MAXDOP 1 came from the query, a Query Store hint or a plan guide,
+    unless a setting was 1 when the plan compiled. The plan does not say, so the finding says so.
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 2,
+        rule_name = 'serial plan',
+        finding =
+            N'The plan is serial (NonParallelPlanReason: ' + ps.non_parallel_reason +
+            N') and averages ' + FORMAT(pf.avg_cpu_ms, 'N0') + N' ms of CPU. ' +
+            CASE ps.non_parallel_reason
+                WHEN N'MaxDOPSetToOne'
+                THEN N'The server and database MAXDOP are not 1 now, so unless MAXDOP was 1 when the plan compiled, MAXDOP 1 was asked for in the query, a Query Store hint or a plan guide.'
+                WHEN N'NonParallelizableIntrinsicFunction'
+                THEN N'The query uses an intrinsic function that cannot run in parallel.'
+                WHEN N'CouldNotGenerateValidParallelPlan'
+                THEN N'SQL Server could not build a valid parallel plan for this query.'
+                ELSE N'Look at what the reason names and whether it can be changed.'
+            END
+    FROM #plan_statements AS ps
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = ps.database_id
+      AND pf.plan_id = ps.plan_id
+    LEFT JOIN #plan_database_maxdop AS dm
+      ON dm.database_id = ps.database_id
+    WHERE ps.non_parallel_reason IS NOT NULL
+    AND   (ps.operation_type IS NULL OR ps.operation_type = N'PopulateQuery')
+    AND   ps.non_parallel_reason NOT IN
+          (
+              N'EstimatedDOPIsOne',
+              N'NoParallelPlansInDesktopOrExpressEdition',
+              N'NoParallelCreateIndexInNonEnterpriseEdition',
+              N'TSQLUserDefinedFunctionsNotParallelizable'
+          )
+    AND   pf.avg_cpu_ms >= @pp_cpu_ms
+    AND   NOT EXISTS
+          (
+              SELECT
+                  1/0
+              FROM #plan_warnings AS pw
+              WHERE pw.database_id = ps.database_id
+              AND   pw.plan_id = ps.plan_id
+              AND   pw.warning_type = 'udf'
+              AND   pw.detail NOT LIKE N'% (CLR)'
+          )
+    AND
+    (
+         ps.non_parallel_reason <> N'MaxDOPSetToOne'
+      OR
+        (
+            ISNULL(@pp_server_maxdop, 0) <> 1
+        AND ISNULL(dm.maxdop, 0) <> 1
+        AND @pp_rg_maxdop_1 = 0
+        )
+    )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 3: scalar UDF
+    Inlined functions do not appear in the plan, so what shows here was not inlined.
+    The finding only says the functions force a serial plan when the plan gives the UDF reason:
+    TSQLUserDefinedFunctionsNotParallelizable, or CouldNotGenerateValidParallelPlan on SQL Server 2019
+    and earlier, which is what those versions report for a T-SQL scalar UDF.
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 3,
+        rule_name = 'scalar UDF',
+        finding =
+            N'The plan calls ' + fn.function_names +
+            N'. These run once per row' +
+            CASE
+                WHEN EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #plan_statements AS ps
+                         WHERE ps.database_id = pf.database_id
+                         AND   ps.plan_id = pf.plan_id
+                         AND   (ps.operation_type IS NULL OR ps.operation_type = N'PopulateQuery')
+                         AND
+                         (
+                              ps.non_parallel_reason = N'TSQLUserDefinedFunctionsNotParallelizable'
+                           OR
+                             (
+                                 ps.non_parallel_reason = N'CouldNotGenerateValidParallelPlan'
+                             AND @product_version < 16
+                             AND @azure = 0
+                             )
+                         )
+                     )
+                AND  EXISTS
+                     (
+                         SELECT
+                             1/0
+                         FROM #plan_warnings AS pw
+                         WHERE pw.database_id = pf.database_id
+                         AND   pw.plan_id = pf.plan_id
+                         AND   pw.warning_type = 'udf'
+                         AND   pw.detail NOT LIKE N'% (CLR)'
+                     )
+                THEN N' and force a serial plan (the plan gives that as its NonParallelPlanReason).'
+                ELSE N'.'
+            END
+    FROM #plan_facts AS pf
+    CROSS APPLY
+    (
+        SELECT
+            function_names =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' + pw.detail
+                        FROM #plan_warnings AS pw
+                        WHERE pw.database_id = pf.database_id
+                        AND   pw.plan_id = pf.plan_id
+                        AND   pw.warning_type = 'udf'
+                        GROUP BY
+                            pw.detail
+                        ORDER BY
+                            pw.detail
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS fn
+    WHERE fn.function_names IS NOT NULL
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 4: lookup with predicate
+    The columns to add are the ones the lookup fetches and the ones of its own table that its predicate reads:
+    with both in the index, the seek needs no lookup. In a self-join the predicate can also read the other
+    alias of the same table, which is an outer row value, so the predicate columns are matched on the alias too. Lookups into system tables (schema sys) are left out.
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 4,
+        rule_name = 'lookup with predicate',
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        object_name = tn.table_name,
+        finding =
+            N'The lookup into ' + ISNULL(tn.table_name, N'a table') + N' applies its own predicate: ' +
+            LEFT(po.pred_text, @pp_text_chars) +
+            CASE
+                WHEN LEN(po.pred_text) > @pp_text_chars
+                THEN N'...'
+                ELSE N''
+            END +
+            N'. Rows are fetched before they are filtered. ' +
+            CASE
+                WHEN fl.fetch_list IS NOT NULL
+                AND  pl.pred_list IS NOT NULL
+                THEN N'It fetches ' + fl.fetch_list + N' and filters on ' + pl.pred_list
+                WHEN fl.fetch_list IS NOT NULL
+                THEN N'It fetches ' + fl.fetch_list
+                WHEN pl.pred_list IS NOT NULL
+                THEN N'It fetches no other columns and filters on ' + pl.pred_list
+                ELSE N'It fetches <columns not listed>'
+            END +
+            N': add them to the index the seek uses as INCLUDE (or key) columns. The number of lookups swings with the parameter values, so this is also a parameter sensitivity risk.'
+    FROM #plan_operators AS po
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = po.database_id
+      AND pf.plan_id = po.plan_id
+    CROSS APPLY
+    (
+        SELECT
+            table_name =
+                ISNULL(po.obj_database + N'.', N'') +
+                ISNULL(po.obj_schema + N'.', N'') +
+                po.obj_table
+    ) AS tn
+    CROSS APPLY
+    (
+        SELECT
+            fetch_list =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' + QUOTENAME(f.col_name)
+                        FROM
+                        (
+                            SELECT
+                                pc.col_name,
+                                fetch_ord =
+                                    MIN(pc.col_ord)
+                            FROM #plan_columns AS pc
+                            WHERE pc.database_id = po.database_id
+                            AND   pc.plan_id = po.plan_id
+                            AND   pc.stmt_id = po.stmt_id
+                            AND   pc.qp_id = po.qp_id
+                            AND   pc.node_id = po.node_id
+                            AND   pc.col_role = 'fetch'
+                            GROUP BY
+                                pc.col_name
+                        ) AS f
+                        ORDER BY
+                            f.fetch_ord
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS fl
+    CROSS APPLY
+    (
+        SELECT
+            pred_list =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' + QUOTENAME(k.col_name)
+                        FROM
+                        (
+                            SELECT
+                                pc.col_name,
+                                pred_ord =
+                                    MIN(pc.col_ord)
+                            FROM #plan_columns AS pc
+                            WHERE pc.database_id = po.database_id
+                            AND   pc.plan_id = po.plan_id
+                            AND   pc.stmt_id = po.stmt_id
+                            AND   pc.qp_id = po.qp_id
+                            AND   pc.node_id = po.node_id
+                            AND   pc.col_role = 'lkpred'
+                            AND   pc.col_table = po.obj_table
+                            AND   ISNULL(pc.col_schema, N'') = ISNULL(po.obj_schema, N'')
+                            AND   ISNULL(pc.col_database, N'') = ISNULL(po.obj_database, N'')
+                            AND   NOT EXISTS
+                                  (
+                                      SELECT
+                                          1/0
+                                      FROM #plan_columns AS pf2
+                                      WHERE pf2.database_id = pc.database_id
+                                      AND   pf2.plan_id = pc.plan_id
+                                      AND   pf2.stmt_id = pc.stmt_id
+                                      AND   pf2.qp_id = pc.qp_id
+                                      AND   pf2.node_id = pc.node_id
+                                      AND   pf2.col_role = 'fetch'
+                                      AND   pf2.col_name = pc.col_name
+                                  )
+                            GROUP BY
+                                pc.col_name
+                        ) AS k
+                        ORDER BY
+                            k.pred_ord
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS pl
+    WHERE
+    (
+         po.is_lookup = 1
+      OR po.physical_op = N'RID Lookup'
+    )
+    AND   po.pred_text IS NOT NULL
+    AND   ISNULL(po.obj_schema, N'') <> N'[sys]'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 5: NOT IN on nullable column
+    The optimizer only adds the IS NULL handling when it cannot prove the column is NOT NULL.
+    The handling is a Left Anti Semi Join; the IS NULL test is in its own predicate, or in the
+    predicate or seek of an operator in its inner (second) branch, and it is on a column that an
+    anti semi join in the plan compares with = (hash keys, merge columns or an equality in the
+    predicate). An IS NULL on any other column, or a column compared with < or >, does not count.
+    The query text must also have NOT IN or <> ALL: a hand-written wildcard such as
+    NOT EXISTS (... WHERE t.v = o.v OR t.v IS NULL) puts the same shape in the plan as a
+    correlated NOT IN, so the shape alone cannot tell them apart. The text test is a gate on the
+    shape, not the proof: it can match a comment, but only a plan that already has the shape gets there.
+    */
+    IF @pp_has_lasj = 1
+    BEGIN
+        WITH inner_nodes AS
+        (
+            SELECT
+                lj.database_id,
+                lj.plan_id,
+                lj.stmt_id,
+                lj.qp_id,
+                lasj_node_id = lj.node_id,
+                node_id = lj.node_id,
+                is_inner = CONVERT(bit, 0)
+            FROM #plan_operators AS lj
+            WHERE lj.logical_op = N'Left Anti Semi Join'
+
+            UNION ALL
+
+            SELECT
+                lj.database_id,
+                lj.plan_id,
+                lj.stmt_id,
+                lj.qp_id,
+                lasj_node_id = lj.node_id,
+                node_id = e.child_node_id,
+                is_inner = CONVERT(bit, 1)
+            FROM #plan_operators AS lj
+            JOIN #plan_edges AS e
+              ON  e.database_id = lj.database_id
+              AND e.plan_id = lj.plan_id
+              AND e.stmt_id = lj.stmt_id
+              AND e.qp_id = lj.qp_id
+              AND e.parent_node_id = lj.node_id
+              AND e.child_ordinal = 2
+            WHERE lj.logical_op = N'Left Anti Semi Join'
+
+            UNION ALL
+
+            SELECT
+                i.database_id,
+                i.plan_id,
+                i.stmt_id,
+                i.qp_id,
+                i.lasj_node_id,
+                node_id = e.child_node_id,
+                is_inner = CONVERT(bit, 1)
+            FROM inner_nodes AS i
+            JOIN #plan_edges AS e
+              ON  e.database_id = i.database_id
+              AND e.plan_id = i.plan_id
+              AND e.stmt_id = i.stmt_id
+              AND e.qp_id = i.qp_id
+              AND e.parent_node_id = i.node_id
+            WHERE i.is_inner = 1
+        )
+        INSERT
+            #plan_findings
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            query_id,
+            rule_id,
+            rule_name,
+            stmt_id,
+            qp_id,
+            node_id,
+            finding
+        )
+        SELECT
+            pf.database_id,
+            pf.plan_id,
+            pf.query_id,
+            rule_id = 5,
+            rule_name = 'NOT IN on nullable column',
+            stmt_id = i.stmt_id,
+            qp_id = i.qp_id,
+            node_id =
+                MIN(i.lasj_node_id),
+            finding =
+                N'The plan has an anti join that handles NULLs: it tests ' + nl.col_ref +
+                N' IS NULL, and that column is one the anti join compares. The optimizer only adds that handling when it cannot prove ' +
+                N'the column is NOT NULL, as with NOT IN over a nullable column. Rewrite with NOT EXISTS, or make the column NOT NULL.'
+        FROM inner_nodes AS i
+        JOIN #plan_anti_cols AS nl
+          ON  nl.database_id = i.database_id
+          AND nl.plan_id = i.plan_id
+          AND nl.stmt_id = i.stmt_id
+          AND nl.qp_id = i.qp_id
+          AND nl.node_id = i.node_id
+          AND nl.col_kind = 'isnull'
+        JOIN #plan_facts AS pf
+          ON  pf.database_id = i.database_id
+          AND pf.plan_id = i.plan_id
+        WHERE pf.not_in_text = 1
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_anti_cols AS eq
+                  WHERE eq.database_id = nl.database_id
+                  AND   eq.plan_id = nl.plan_id
+                  AND   eq.stmt_id = nl.stmt_id
+                  AND   eq.qp_id = nl.qp_id
+                  AND   eq.col_kind = 'eq'
+                  AND   eq.col_ref = nl.col_ref
+              )
+        GROUP BY
+            pf.database_id,
+            pf.plan_id,
+            pf.query_id,
+            i.stmt_id,
+            i.qp_id,
+            nl.col_ref
+        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1);
+    END;
+
+    /*
+    Rule 6: implicit conversion prevents seek
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 6,
+        rule_name = 'implicit conversion prevents seek',
+        pw.stmt_id,
+        pw.qp_id,
+        pw.node_id,
+        finding =
+            N'An implicit conversion keeps SQL Server from using an index seek: ' +
+            LEFT(pw.detail, @pp_text_chars) +
+            CASE
+                WHEN LEN(pw.detail) > @pp_text_chars
+                THEN N'...'
+                ELSE N''
+            END +
+            N'. Make the data types of the column and the value match.'
+    FROM #plan_warnings AS pw
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = pw.database_id
+      AND pf.plan_id = pw.plan_id
+    WHERE pw.warning_type = 'convert'
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 7: missing index request
+    Only for plans that are expensive or run a lot, by Query Store's numbers
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 7,
+        rule_name = 'missing index request',
+        object_name = tn.table_name,
+        finding =
+            N'Missing index request on ' + ISNULL(tn.table_name, N'a table') +
+            N' (estimated impact ' + ISNULL(CONVERT(nvarchar(30), CONVERT(decimal(38,1), pmi.impact)), N'?') + N'%): CREATE INDEX [ix_missing] ON ' +
+            ISNULL(tn.table_name, N'<table>') + N' (' +
+            ISNULL
+            (
+                NULLIF
+                (
+                    pmi.equality_cols +
+                    CASE
+                        WHEN pmi.equality_cols <> N''
+                        AND  pmi.inequality_cols <> N''
+                        THEN N', '
+                        ELSE N''
+                    END +
+                    pmi.inequality_cols,
+                    N''
+                ),
+                N'<none>'
+            ) + N')' +
+            CASE
+                WHEN pmi.include_cols <> N''
+                THEN N' INCLUDE (' + pmi.include_cols + N')'
+                ELSE N''
+            END + N';' +
+            CASE
+                WHEN pmi.n_equality + pmi.n_inequality > @pp_mi_max_keys
+                THEN N' It has ' + CONVERT(nvarchar(20), pmi.n_equality + pmi.n_inequality) + N' key columns, which is a lot.'
+                ELSE N''
+            END +
+            CASE
+                WHEN pmi.n_include > @pp_mi_max_includes
+                THEN N' It has ' + CONVERT(nvarchar(20), pmi.n_include) + N' included columns, which is a lot.'
+                ELSE N''
+            END +
+            CASE
+                WHEN pmi.requests_on_table > 1
+                THEN N' The plan has ' + CONVERT(nvarchar(20), pmi.requests_on_table) + N' requests for this table: look at them together.'
+                ELSE N''
+            END
+    FROM
+    (
+        SELECT
+            m.*,
+            requests_on_table =
+                COUNT_BIG(*) OVER
+                (
+                    PARTITION BY
+                        m.database_id,
+                        m.plan_id,
+                        m.mi_database,
+                        m.mi_schema,
+                        m.mi_table
+                )
+        FROM #plan_missing_indexes AS m
+    ) AS pmi
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = pmi.database_id
+      AND pf.plan_id = pmi.plan_id
+    CROSS APPLY
+    (
+        SELECT
+            table_name =
+                ISNULL(pmi.mi_database + N'.', N'') +
+                ISNULL(pmi.mi_schema + N'.', N'') +
+                pmi.mi_table
+    ) AS tn
+    WHERE
+    (
+         pf.avg_cpu_ms >= @pp_cpu_ms
+      OR pf.avg_duration_ms >= @pp_duration_ms
+      OR pf.executions_per_day >= @pp_execs_per_day
+    )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 8: late filter
+    A Filter operator whose predicate reads a table column could have filtered earlier, in the scan or seek.
+    A Filter that only probes a bitmap (the test rule 9 uses) is the optimizer's own and is left out.
+    A predicate that reads a computed value (an Expr) is checked part by part (the conditions of a
+    top level AND). A part that reads an aggregate or window function result, directly or through a
+    Compute Scalar chain, can only be checked here, so it does not count. Any other part that reads a
+    table column, directly or through a Compute Scalar, counts. The plan has no text for each part, so
+    the finding shows the whole predicate and says when part of it reads an aggregate or window result.
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 8,
+        rule_name = 'late filter',
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        finding =
+            N'A Filter operator applies a predicate on table columns after the rows were read: ' +
+            LEFT(po.pred_text, @pp_text_chars) +
+            CASE
+                WHEN LEN(po.pred_text) > @pp_text_chars
+                THEN N'...'
+                ELSE N''
+            END +
+            CASE
+                WHEN fc.agg_parts > 0
+                THEN N' (part of the predicate reads an aggregate or window function result, which only exists here; the table column part could filter earlier)'
+                ELSE N''
+            END +
+            N'. Rows were read, joined or computed before they were thrown away; look for a way to filter earlier.'
+    FROM #plan_operators AS po
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = po.database_id
+      AND pf.plan_id = po.plan_id
+    CROSS APPLY
+    (
+        SELECT
+            flag_parts =
+                ISNULL(SUM(CASE WHEN fp.part_flag = 1 THEN 1 ELSE 0 END), 0),
+            agg_parts =
+                ISNULL(SUM(CASE WHEN fp.part_agg = 1 THEN 1 ELSE 0 END), 0)
+        FROM #plan_filter_parts AS fp
+        WHERE fp.database_id = po.database_id
+        AND   fp.plan_id = po.plan_id
+        AND   fp.stmt_id = po.stmt_id
+        AND   fp.qp_id = po.qp_id
+        AND   fp.node_id = po.node_id
+    ) AS fc
+    WHERE po.physical_op = N'Filter'
+    AND   po.startup_expr = 0
+    AND   po.pred_text IS NOT NULL
+    AND   NOT
+          (
+              po.pred_text LIKE N'PROBE(%'
+              AND po.pred_text NOT LIKE N'%AND [^P]%'
+          )
+    AND
+    (
+        (
+            ISNULL(po.pred_expr_col, 0) = 0
+        AND po.pred_base_col = 1
+        )
+     OR
+        (
+            po.pred_expr_col = 1
+        AND fc.flag_parts > 0
+        )
+    )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 9: scan with residual predicate
+    A predicate that only probes a bitmap is not residual
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 9,
+        rule_name = 'scan with residual predicate',
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        object_name = tn.table_name,
+        finding =
+            N'The scan of ' + ISNULL(tn.table_name, N'a table') + N' (' + FORMAT(po.table_cardinality, 'N0') +
+            N' rows) applies a predicate to every row it reads: ' +
+            LEFT(po.pred_text, @pp_text_chars) +
+            CASE
+                WHEN LEN(po.pred_text) > @pp_text_chars
+                THEN N'...'
+                ELSE N''
+            END +
+            N'. An index on the predicate columns would let it seek.'
+    FROM #plan_operators AS po
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = po.database_id
+      AND pf.plan_id = po.plan_id
+    CROSS APPLY
+    (
+        SELECT
+            table_name =
+                ISNULL(po.obj_database + N'.', N'') +
+                ISNULL(po.obj_schema + N'.', N'') +
+                po.obj_table
+    ) AS tn
+    WHERE po.is_scan = 1
+    AND   po.pred_text IS NOT NULL
+    AND   po.table_cardinality >= @pp_scan_rows
+    AND   NOT
+          (
+              po.pred_text LIKE N'PROBE(%'
+              AND po.pred_text NOT LIKE N'%AND [^P]%'
+          )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 10: non-SARGable predicate
+    Read from the predicate in the plan: a function, an implicit conversion, a CASE or COALESCE around a column, or a LIKE that starts with %
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 10,
+        rule_name = 'non-SARGable predicate',
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        object_name = tn.table_name,
+        finding =
+            N'The scan of ' + ISNULL(tn.table_name, N'a table') + N' has a predicate that cannot use an index seek (' +
+            STUFF
+            (
+                CASE
+                    WHEN po.pred_intrinsic = 1
+                    THEN N', a function wraps a column'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN po.pred_convert = 1
+                    THEN N', an implicit conversion wraps a column'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN po.pred_if = 1
+                    THEN N', a CASE or COALESCE wraps a column'
+                    ELSE N''
+                END +
+                CASE
+                    WHEN po.pred_like_lead = 1
+                    THEN N', LIKE starts with a wildcard'
+                    ELSE N''
+                END,
+                1,
+                2,
+                N''
+            ) + N'): ' +
+            LEFT(po.pred_text, @pp_text_chars) +
+            CASE
+                WHEN LEN(po.pred_text) > @pp_text_chars
+                THEN N'...'
+                ELSE N''
+            END
+    FROM #plan_operators AS po
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = po.database_id
+      AND pf.plan_id = po.plan_id
+    CROSS APPLY
+    (
+        SELECT
+            table_name =
+                ISNULL(po.obj_database + N'.', N'') +
+                ISNULL(po.obj_schema + N'.', N'') +
+                po.obj_table
+    ) AS tn
+    WHERE po.is_scan = 1
+    AND   po.pred_text IS NOT NULL
+    AND
+    (
+         po.pred_intrinsic = 1
+      OR po.pred_convert = 1
+      OR po.pred_if = 1
+      OR po.pred_like_lead = 1
+    )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 11: multi-statement table-valued function
+    A table-valued function operator with a schema is a function you wrote
+    (built in functions have none); inline functions are expanded and do not show up
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 11,
+        rule_name = 'multi-statement table-valued function',
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        object_name = tn.table_name,
+        finding =
+            N'The plan calls the multi-statement table-valued function ' + ISNULL(tn.table_name, N'') +
+            N', which the optimizer cannot see into and usually guesses at row counts for.' +
+            CASE
+                WHEN pf.compatibility_level >= 140
+                THEN N' Database compatibility level is ' + CONVERT(nvarchar(20), pf.compatibility_level) + N', so interleaved execution can fix the row guess if the plan is not already using it; an inline function is still better.'
+                ELSE N' An inline table-valued function is usually the fix.'
+            END
+    FROM #plan_operators AS po
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = po.database_id
+      AND pf.plan_id = po.plan_id
+    CROSS APPLY
+    (
+        SELECT
+            table_name =
+                ISNULL(po.obj_database + N'.', N'') +
+                ISNULL(po.obj_schema + N'.', N'') +
+                po.obj_table
+    ) AS tn
+    WHERE po.physical_op = N'Table-valued function'
+    AND   po.obj_schema IS NOT NULL
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 12: TOP over scan
+    A TopN Sort over a scan, or a Top over a scan that filters; the scan may sit under a Compute Scalar or Parallelism.
+    A Top (1) is skipped: the optimizer adds one for EXISTS and for the NOT IN null check, and a plain unordered TOP (1) does not count.
+    */
+    IF @pp_has_top = 1
+    BEGIN
+        INSERT
+            #plan_findings
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            query_id,
+            rule_id,
+            rule_name,
+            stmt_id,
+            qp_id,
+            node_id,
+            object_name,
+            finding
+        )
+        SELECT
+            pf.database_id,
+            pf.plan_id,
+            pf.query_id,
+            rule_id = 12,
+            rule_name = 'TOP over scan',
+            top_op.stmt_id,
+            top_op.qp_id,
+            top_op.node_id,
+            object_name = tn.table_name,
+            finding =
+                N'A ' +
+                CASE
+                    WHEN top_op.logical_op = N'TopN Sort'
+                    THEN N'TopN Sort'
+                    ELSE N'Top'
+                END +
+                N' sits over a scan of ' + ISNULL(tn.table_name, N'a table') +
+                CASE
+                    WHEN top_op.logical_op = N'TopN Sort'
+                    THEN N': the whole table is read and sorted to find the top rows. An index in the ORDER BY order lets it read only the rows it needs.'
+                    ELSE N' that filters rows (' + LEFT(sc.pred_text, @pp_text_chars) +
+                         CASE
+                             WHEN LEN(sc.pred_text) > @pp_text_chars
+                             THEN N'...'
+                             ELSE N''
+                         END +
+                         N'): the scan can read a lot of the table before it finds enough matching rows. An index on the filter columns helps.'
+                END
+        FROM #plan_operators AS top_op
+        JOIN #plan_facts AS pf
+          ON  pf.database_id = top_op.database_id
+          AND pf.plan_id = top_op.plan_id
+        JOIN #plan_relations AS rl
+          ON  rl.database_id = top_op.database_id
+          AND rl.plan_id = top_op.plan_id
+          AND rl.stmt_id = top_op.stmt_id
+          AND rl.qp_id = top_op.qp_id
+          AND rl.node_id = top_op.node_id
+        JOIN #plan_operators AS c1
+          ON  c1.database_id = top_op.database_id
+          AND c1.plan_id = top_op.plan_id
+          AND c1.stmt_id = top_op.stmt_id
+          AND c1.qp_id = top_op.qp_id
+          AND c1.node_id = rl.child_1_id
+        LEFT JOIN #plan_operators AS c2
+          ON  c2.database_id = c1.database_id
+          AND c2.plan_id = c1.plan_id
+          AND c2.stmt_id = c1.stmt_id
+          AND c2.qp_id = c1.qp_id
+          AND c2.node_id = rl.gchild_1_id
+          AND c1.physical_op IN (N'Compute Scalar', N'Parallelism')
+        CROSS APPLY
+        (
+            SELECT
+                is_scan =
+                    CASE
+                        WHEN c1.is_scan = 1
+                        THEN c1.is_scan
+                        ELSE c2.is_scan
+                    END,
+                pred_text =
+                    CASE
+                        WHEN c1.is_scan = 1
+                        THEN c1.pred_text
+                        ELSE c2.pred_text
+                    END,
+                obj_database =
+                    CASE
+                        WHEN c1.is_scan = 1
+                        THEN c1.obj_database
+                        ELSE c2.obj_database
+                    END,
+                obj_schema =
+                    CASE
+                        WHEN c1.is_scan = 1
+                        THEN c1.obj_schema
+                        ELSE c2.obj_schema
+                    END,
+                obj_table =
+                    CASE
+                        WHEN c1.is_scan = 1
+                        THEN c1.obj_table
+                        ELSE c2.obj_table
+                    END
+        ) AS sc
+        CROSS APPLY
+        (
+            SELECT
+                table_name =
+                    ISNULL(sc.obj_database + N'.', N'') +
+                    ISNULL(sc.obj_schema + N'.', N'') +
+                    sc.obj_table
+        ) AS tn
+        WHERE
+        (
+             top_op.logical_op = N'TopN Sort'
+          OR
+            (
+                top_op.physical_op = N'Top'
+            AND ISNULL(top_op.top_one, 0) = 0
+            )
+        )
+        AND   sc.is_scan = 1
+        AND
+        (
+             top_op.logical_op = N'TopN Sort'
+          OR sc.pred_text IS NOT NULL
+        )
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    Rule 13: many-to-many merge join
+    */
+    IF @pp_has_merge_join = 1
+    BEGIN
+        INSERT
+            #plan_findings
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            query_id,
+            rule_id,
+            rule_name,
+            stmt_id,
+            qp_id,
+            node_id,
+            finding
+        )
+        SELECT
+            pf.database_id,
+            pf.plan_id,
+            pf.query_id,
+            rule_id = 13,
+            rule_name = 'many-to-many merge join',
+            po.stmt_id,
+            po.qp_id,
+            po.node_id,
+            finding =
+                N'A Merge Join is many-to-many: neither input is unique on the join columns, so SQL Server keeps the duplicate rows in a worktable in tempdb. Unique indexes or a different join may avoid it.'
+        FROM #plan_operators AS po
+        JOIN #plan_facts AS pf
+          ON  pf.database_id = po.database_id
+          AND pf.plan_id = po.plan_id
+        WHERE po.physical_op = N'Merge Join'
+        AND   po.many_to_many = 1
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    Rule 14: table variable
+    A scan of a table variable estimated at one row, feeding a join, below compatibility level 150.
+    Table valued parameters look the same.
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 14,
+        rule_name = 'table variable',
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        object_name = po.obj_table,
+        finding =
+            N'The plan scans the table variable ' + po.obj_table +
+            N' with an estimate of 1 row, at compatibility level ' + CONVERT(nvarchar(20), pf.compatibility_level) +
+            N', and joins it. Table variables below level 150 get a fixed one row guess however many rows they hold; a temp table gets real statistics. Table valued parameters look the same here.'
+    FROM #plan_operators AS po
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = po.database_id
+      AND pf.plan_id = po.plan_id
+    JOIN #plan_relations AS rl
+      ON  rl.database_id = po.database_id
+      AND rl.plan_id = po.plan_id
+      AND rl.stmt_id = po.stmt_id
+      AND rl.qp_id = po.qp_id
+      AND rl.node_id = po.node_id
+    WHERE po.is_scan = 1
+    AND   LEFT(po.obj_table, 2) = N'[@'
+    AND   po.est_rows = 1
+    AND   pf.compatibility_level < 150
+    AND
+    (
+         rl.parent_op IN (N'Nested Loops', N'Hash Match', N'Merge Join')
+      OR
+        (
+            rl.parent_op IN (N'Compute Scalar', N'Sort', N'Filter', N'Parallelism')
+        AND rl.gp_op IN (N'Nested Loops', N'Hash Match', N'Merge Join')
+        )
+    )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 15: remote query
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        stmt_id,
+        qp_id,
+        node_id,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 15,
+        rule_name = 'remote query',
+        po.stmt_id,
+        po.qp_id,
+        po.node_id,
+        object_name = po.obj_table,
+        finding =
+            N'The plan has a ' + po.physical_op + N' operator: part of the query runs on a linked server, where the optimizer has few statistics and cannot always push predicates down.'
+    FROM #plan_operators AS po
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = po.database_id
+      AND pf.plan_id = po.plan_id
+    WHERE po.physical_op IN
+          (
+              N'Remote Query',
+              N'Remote Scan',
+              N'Remote Index Scan',
+              N'Remote Index Seek',
+              N'Remote Insert',
+              N'Remote Update',
+              N'Remote Delete'
+          )
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 16: wide DML
+    One INSERT, UPDATE, DELETE or MERGE statement that maintains many indexes.
+    An object with no table name is not one of yours: a cursor worktable ([CWT_PrimaryKey]) is left out
+    */
+    INSERT
+        #plan_dml_indexes
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        stmt_id,
+        obj_schema,
+        obj_table,
+        obj_index
+    )
+    SELECT
+        pob.database_id,
+        pob.plan_id,
+        pob.stmt_id,
+        pob.obj_schema,
+        pob.obj_table,
+        pob.obj_index
+    FROM #plan_objects AS pob
+    JOIN #plan_operators AS po
+      ON  po.database_id = pob.database_id
+      AND po.plan_id = pob.plan_id
+      AND po.stmt_id = pob.stmt_id
+      AND po.qp_id = pob.qp_id
+      AND po.node_id = pob.node_id
+    WHERE pob.obj_index IS NOT NULL
+    AND   pob.obj_table IS NOT NULL
+    AND
+    (
+         po.physical_op LIKE N'%Insert'
+      OR po.physical_op LIKE N'%Update'
+      OR po.physical_op LIKE N'%Delete'
+      OR po.physical_op LIKE N'%Merge'
+    )
+    AND   po.physical_op NOT LIKE N'Remote%'
+    GROUP BY
+        pob.database_id,
+        pob.plan_id,
+        pob.stmt_id,
+        pob.obj_schema,
+        pob.obj_table,
+        pob.obj_index
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        object_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 16,
+        rule_name = 'wide DML',
+        object_name =
+            CASE
+                WHEN dm.min_table = dm.max_table
+                THEN dm.min_table
+            END,
+        finding =
+            N'One ' + ISNULL(dm.stmt_type, N'DML') + N' statement maintains ' + CONVERT(nvarchar(20), dm.index_count) +
+            N' indexes (' + dm.index_names + N'). Every row written is written once per index; check that each index earns its cost.'
+    FROM
+    (
+        SELECT
+            d.database_id,
+            d.plan_id,
+            d.stmt_id,
+            stmt_type = MAX(ps.stmt_type),
+            index_count = COUNT_BIG(*),
+            min_table = MIN(d.obj_table),
+            max_table = MAX(d.obj_table),
+            index_names =
+                STUFF
+                (
+                    (
+                        SELECT
+                            N', ' + d2.obj_index
+                        FROM #plan_dml_indexes AS d2
+                        WHERE d2.database_id = d.database_id
+                        AND   d2.plan_id = d.plan_id
+                        AND   d2.stmt_id = d.stmt_id
+                        ORDER BY
+                            d2.obj_index
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+        FROM #plan_dml_indexes AS d
+        LEFT JOIN #plan_statements AS ps
+          ON  ps.database_id = d.database_id
+          AND ps.plan_id = d.plan_id
+          AND ps.stmt_id = d.stmt_id
+        GROUP BY
+            d.database_id,
+            d.plan_id,
+            d.stmt_id
+        HAVING
+            COUNT_BIG(*) >= @pp_wide_dml_indexes
+    ) AS dm
+    JOIN #plan_facts AS pf
+      ON  pf.database_id = dm.database_id
+      AND pf.plan_id = dm.plan_id
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    /*
+    Rule 17: Standard Edition batch mode DOP 2
+    Standard Edition caps batch mode at DOP 2. The plan used batch mode, Query Store saw DOP 2,
+    and the effective MAXDOP (server, database scoped) is 0 or higher than 2: then the cap is what did it.
+    No Query Store hint and no plan guide asked for MAXDOP 2. The MAXDOP settings were read above.
+    A MAXDOP 2 written in the query text cannot be told apart, so the finding says "likely".
+    */
+    IF @pp_engine_edition = 2
+    BEGIN
+        INSERT
+            #plan_findings
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            query_id,
+            rule_id,
+            rule_name,
+            finding
+        )
+        SELECT
+            pf.database_id,
+            pf.plan_id,
+            pf.query_id,
+            rule_id = 17,
+            rule_name = 'Standard Edition batch mode DOP 2',
+            finding =
+                N'The plan uses batch mode and ran at DOP 2, and this is Standard Edition, which limits batch mode to DOP 2. Effective MAXDOP is ' +
+                CASE
+                    WHEN em.effective_maxdop = 0
+                    THEN N'0 (all cores)'
+                    ELSE CONVERT(nvarchar(20), em.effective_maxdop)
+                END +
+                N', so the cap is the likely cause. Row mode plans can use more; whether that is better depends on the query.'
+        FROM #plan_facts AS pf
+        LEFT JOIN #plan_database_maxdop AS dm
+          ON dm.database_id = pf.database_id
+        CROSS APPLY
+        (
+            SELECT
+                effective_maxdop =
+                    CASE
+                        WHEN ISNULL(dm.maxdop, 0) > 0
+                        THEN dm.maxdop
+                        ELSE ISNULL(@pp_server_maxdop, 0)
+                    END
+        ) AS em
+        WHERE pf.max_dop = 2
+        AND   pf.qs_hint_maxdop_2 = 0
+        AND   NOT EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_statements AS ps
+                  WHERE ps.database_id = pf.database_id
+                  AND   ps.plan_id = pf.plan_id
+                  AND   ps.plan_guide_name IS NOT NULL
+              )
+        AND   em.effective_maxdop <> 1
+        AND   em.effective_maxdop <> 2
+        AND   EXISTS
+              (
+                  SELECT
+                      1/0
+                  FROM #plan_operators AS po
+                  WHERE po.database_id = pf.database_id
+                  AND   po.plan_id = pf.plan_id
+                  AND   po.exec_mode = N'Batch'
+              )
+        OPTION(RECOMPILE, MAXDOP 1);
+    END;
+
+    /*
+    Rule 18: scan on inner side of nested loops
+    The scan is the inner (second) child of a Nested Loops join, directly or under a chain of
+    lazy spools and compute scalars. The chain is walked up from the scan until it reaches a Nested Loops.
+    It stops at an eager spool (rule 1 covers that: the scan runs once and the spool is read for each
+    outer row) and at a Row Count Spool (it only counts rows, it does not replay the scan).
+    */
+    IF @pp_has_nested_loops = 1
+    BEGIN
+        WITH climb AS
+        (
+            SELECT
+                po.database_id,
+                po.plan_id,
+                po.stmt_id,
+                po.qp_id,
+                scan_node_id = po.node_id,
+                cur_node_id = po.node_id
+            FROM #plan_operators AS po
+            WHERE po.is_scan = 1
+            AND   po.table_cardinality >= @pp_scan_rows
+
+            UNION ALL
+
+            SELECT
+                c.database_id,
+                c.plan_id,
+                c.stmt_id,
+                c.qp_id,
+                c.scan_node_id,
+                cur_node_id = e.parent_node_id
+            FROM climb AS c
+            JOIN #plan_edges AS e
+              ON  e.database_id = c.database_id
+              AND e.plan_id = c.plan_id
+              AND e.stmt_id = c.stmt_id
+              AND e.qp_id = c.qp_id
+              AND e.child_node_id = c.cur_node_id
+            JOIN #plan_operators AS pa
+              ON  pa.database_id = e.database_id
+              AND pa.plan_id = e.plan_id
+              AND pa.stmt_id = e.stmt_id
+              AND pa.qp_id = e.qp_id
+              AND pa.node_id = e.parent_node_id
+            WHERE pa.physical_op = N'Compute Scalar'
+            OR
+            (
+                    pa.physical_op IN (N'Table Spool', N'Index Spool')
+                AND pa.logical_op = N'Lazy Spool'
+            )
+        )
+        INSERT
+            #plan_findings
+        WITH
+            (TABLOCK)
+        (
+            database_id,
+            plan_id,
+            query_id,
+            rule_id,
+            rule_name,
+            stmt_id,
+            qp_id,
+            node_id,
+            object_name,
+            finding
+        )
+        SELECT
+            pf.database_id,
+            pf.plan_id,
+            pf.query_id,
+            rule_id = 18,
+            rule_name = 'scan on inner side of nested loops',
+            po.stmt_id,
+            po.qp_id,
+            po.node_id,
+            object_name = tn.table_name,
+            finding =
+                N'The scan of ' + ISNULL(tn.table_name, N'a table') + N' (' + FORMAT(po.table_cardinality, 'N0') +
+                N' rows) is on the inner side of a Nested Loops join, so it can run again for each row from the outer side. The plan cannot show how many times it ran: if the outer side returns more than a few rows, an index on the join columns lets it seek instead.'
+        FROM climb AS c
+        JOIN #plan_edges AS e
+          ON  e.database_id = c.database_id
+          AND e.plan_id = c.plan_id
+          AND e.stmt_id = c.stmt_id
+          AND e.qp_id = c.qp_id
+          AND e.child_node_id = c.cur_node_id
+          AND e.child_ordinal = 2
+        JOIN #plan_operators AS nl
+          ON  nl.database_id = e.database_id
+          AND nl.plan_id = e.plan_id
+          AND nl.stmt_id = e.stmt_id
+          AND nl.qp_id = e.qp_id
+          AND nl.node_id = e.parent_node_id
+          AND nl.physical_op = N'Nested Loops'
+        JOIN #plan_operators AS po
+          ON  po.database_id = c.database_id
+          AND po.plan_id = c.plan_id
+          AND po.stmt_id = c.stmt_id
+          AND po.qp_id = c.qp_id
+          AND po.node_id = c.scan_node_id
+        JOIN #plan_facts AS pf
+          ON  pf.database_id = po.database_id
+          AND pf.plan_id = po.plan_id
+        CROSS APPLY
+        (
+            SELECT
+                table_name =
+                    ISNULL(po.obj_database + N'.', N'') +
+                    ISNULL(po.obj_schema + N'.', N'') +
+                    po.obj_table
+        ) AS tn
+        OPTION(RECOMPILE, MAXRECURSION 0, MAXDOP 1);
+    END;
+
+    /*
+    Rule 19: long compile
+    */
+    INSERT
+        #plan_findings
+    WITH
+        (TABLOCK)
+    (
+        database_id,
+        plan_id,
+        query_id,
+        rule_id,
+        rule_name,
+        finding
+    )
+    SELECT
+        pf.database_id,
+        pf.plan_id,
+        pf.query_id,
+        rule_id = 19,
+        rule_name = 'long compile',
+        finding =
+            N'The plan takes ' + FORMAT(pf.avg_compile_duration_ms, 'N0') +
+            N' ms on average to compile. Every recompile pays that again: check why it recompiles, and whether the query can be simpler.'
+    FROM #plan_facts AS pf
+    WHERE pf.avg_compile_duration_ms >= @pp_compile_ms
+    OPTION(RECOMPILE, MAXDOP 1);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+    /*
+    Return the findings: one row per plan and rule. The first few findings are joined, and the object
+    names and node ids (lowest node ids first) are listed the same way, each with "and N more" when
+    there are more. A finding with no node id still counts toward the findings. Identical finding
+    texts count once. A cursor has a QueryPlan for each phase and each numbers its operators from 0,
+    so a node id from a cursor phase is listed with the phase: "3 (fetch), 3 (populate)".
+    */
+    SELECT
+        @current_table = 'plan parsing: returning findings';
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        EXECUTE sys.sp_executesql
+            @troubleshoot_insert,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        SET STATISTICS XML ON;
+    END;
+
+    UPDATE
+        pfi
+    SET
+        pfi.phase =
+            CASE ps.operation_type
+                WHEN N'PopulateQuery'
+                THEN 'populate'
+                WHEN N'FetchQuery'
+                THEN 'fetch'
+                WHEN N'RefreshQuery'
+                THEN 'refresh'
+            END
+    FROM #plan_findings AS pfi
+    JOIN #plan_statements AS ps
+      ON  ps.database_id = pfi.database_id
+      AND ps.plan_id = pfi.plan_id
+      AND ps.stmt_id = pfi.stmt_id
+      AND ps.qp_id = pfi.qp_id
+    WHERE ps.operation_type IS NOT NULL
+    OPTION(RECOMPILE);
+
+    SELECT
+        database_name = DB_NAME(fg.database_id),
+        fg.query_id,
+        fg.plan_id,
+        fg.rule_id,
+        fg.rule_name,
+        finding =
+            fx.finding +
+            CASE
+                WHEN fg.finding_count > @pp_findings_shown
+                THEN N' | and ' + CONVERT(nvarchar(20), fg.finding_count - @pp_findings_shown) + N' more'
+                ELSE N''
+            END,
+        object_name =
+            ox.object_names +
+            CASE
+                WHEN fg.object_count > @pp_findings_shown
+                THEN N' and ' + CONVERT(nvarchar(20), fg.object_count - @pp_findings_shown) + N' more'
+                ELSE N''
+            END,
+        node_ids =
+            nx.node_ids +
+            CASE
+                WHEN fg.node_count > @pp_node_ids_shown
+                THEN N' and ' + CONVERT(nvarchar(20), fg.node_count - @pp_node_ids_shown) + N' more'
+                ELSE N''
+            END
+    FROM
+    (
+        SELECT
+            pfi.database_id,
+            pfi.plan_id,
+            pfi.query_id,
+            pfi.rule_id,
+            pfi.rule_name,
+            finding_count =
+                COUNT_BIG(DISTINCT pfi.finding),
+            /*
+            The two counts skip the findings with no object or no node id before they count,
+            so the aggregate never sees a NULL (that sent "Null value is eliminated" to the client)
+            */
+            object_count =
+                (
+                    SELECT
+                        COUNT_BIG(DISTINCT f4.object_name)
+                    FROM #plan_findings AS f4
+                    WHERE f4.database_id = pfi.database_id
+                    AND   f4.plan_id = pfi.plan_id
+                    AND   f4.rule_id = pfi.rule_id
+                    AND   f4.object_name IS NOT NULL
+                ),
+            node_count =
+                (
+                    SELECT
+                        COUNT_BIG(DISTINCT CONVERT(varchar(30), ISNULL(f5.stmt_id, 0)) + '.' + CONVERT(varchar(30), ISNULL(f5.qp_id, 0)) + '.' + CONVERT(varchar(30), f5.node_id))
+                    FROM #plan_findings AS f5
+                    WHERE f5.database_id = pfi.database_id
+                    AND   f5.plan_id = pfi.plan_id
+                    AND   f5.rule_id = pfi.rule_id
+                    AND   f5.node_id IS NOT NULL
+                )
+        FROM #plan_findings AS pfi
+        GROUP BY
+            pfi.database_id,
+            pfi.plan_id,
+            pfi.query_id,
+            pfi.rule_id,
+            pfi.rule_name
+    ) AS fg
+    CROSS APPLY
+    (
+        SELECT
+            finding =
+                STUFF
+                (
+                    (
+                        SELECT TOP (@pp_findings_shown)
+                            N' | ' + f1.finding
+                        FROM
+                        (
+                            SELECT
+                                f0.finding,
+                                /* the lowest node id, NULL when the finding has none, without a NULL reaching MIN */
+                                node_id =
+                                    NULLIF(MIN(ISNULL(f0.node_id, 2147483647)), 2147483647),
+                                finding_id =
+                                    MIN(f0.finding_id)
+                            FROM #plan_findings AS f0
+                            WHERE f0.database_id = fg.database_id
+                            AND   f0.plan_id = fg.plan_id
+                            AND   f0.rule_id = fg.rule_id
+                            GROUP BY
+                                f0.finding
+                        ) AS f1
+                        ORDER BY
+                            f1.node_id,
+                            f1.finding_id
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    3,
+                    N''
+                )
+    ) AS fx
+    CROSS APPLY
+    (
+        SELECT
+            object_names =
+                STUFF
+                (
+                    (
+                        SELECT TOP (@pp_findings_shown)
+                            N', ' + o1.object_name
+                        FROM
+                        (
+                            SELECT
+                                f2.object_name,
+                                first_finding_id =
+                                    MIN(f2.finding_id)
+                            FROM #plan_findings AS f2
+                            WHERE f2.database_id = fg.database_id
+                            AND   f2.plan_id = fg.plan_id
+                            AND   f2.rule_id = fg.rule_id
+                            AND   f2.object_name IS NOT NULL
+                            GROUP BY
+                                f2.object_name
+                        ) AS o1
+                        ORDER BY
+                            o1.first_finding_id
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS ox
+    CROSS APPLY
+    (
+        SELECT
+            node_ids =
+                STUFF
+                (
+                    (
+                        SELECT TOP (@pp_node_ids_shown)
+                            N', ' + CONVERT(nvarchar(20), n1.node_id) +
+                            ISNULL(N' (' + n1.phase + N')', N'')
+                        FROM
+                        (
+                            SELECT DISTINCT
+                                f3.stmt_id,
+                                f3.qp_id,
+                                f3.node_id,
+                                f3.phase
+                            FROM #plan_findings AS f3
+                            WHERE f3.database_id = fg.database_id
+                            AND   f3.plan_id = fg.plan_id
+                            AND   f3.rule_id = fg.rule_id
+                            AND   f3.node_id IS NOT NULL
+                        ) AS n1
+                        ORDER BY
+                            n1.node_id,
+                            n1.stmt_id,
+                            n1.qp_id
+                        FOR
+                            XML
+                            PATH(N''),
+                            TYPE
+                    ).value(N'./text()[1]', N'nvarchar(max)'),
+                    1,
+                    2,
+                    N''
+                )
+    ) AS nx
+    ORDER BY
+        fg.database_id,
+        fg.query_id,
+        fg.plan_id,
+        fg.rule_id
+    OPTION(RECOMPILE);
+
+    IF @troubleshoot_performance = 1
+    BEGIN
+        SET STATISTICS XML OFF;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_update,
+          N'@current_table nvarchar(100)',
+            @current_table;
+
+        EXECUTE sys.sp_executesql
+            @troubleshoot_info,
+          N'@sql nvarchar(max),
+            @current_table nvarchar(100)',
+            @pp_troubleshoot_sql,
+            @current_table;
+    END;
+
+END; /*End plan parsing*/
+
+IF  @query_store_trouble = 1
+AND @log_to_table = 0
 BEGIN
     SELECT
         query_store_trouble =
@@ -10407,6 +23551,7 @@ Return help table, unless told not to
 IF
 (
     @hide_help_table <> 1
+AND @log_to_table = 0
 )
 BEGIN
     SELECT
@@ -10474,6 +23619,13 @@ BEGIN
                                         N', ' +
                                         d.database_name
                                     FROM #databases AS d
+                                    WHERE NOT EXISTS
+                                    (
+                                        SELECT
+                                            1/0
+                                        FROM #requested_but_skipped_databases AS rbs
+                                        WHERE rbs.database_name = d.database_name
+                                    )
                                     ORDER BY
                                         d.database_name
                                     FOR
@@ -10720,12 +23872,30 @@ BEGIN
             @include_query_hash_totals,
         include_maintenance =
             @include_maintenance,
+        find_high_impact =
+            @find_high_impact,
+        primary_window =
+            @primary_window,
+        find_parameter_sensitive =
+            @find_parameter_sensitive,
+        plan_parsing =
+            @plan_parsing,
         help =
             @help,
         debug =
             @debug,
         troubleshoot_performance =
             @troubleshoot_performance,
+        log_to_table =
+            @log_to_table,
+        log_database_name =
+            @log_database_name,
+        log_schema_name =
+            @log_schema_name,
+        log_table_name_prefix =
+            @log_table_name_prefix,
+        log_retention_days =
+            @log_retention_days,
         version =
             @version,
         version_date =
@@ -10758,8 +23928,6 @@ BEGIN
             @isolation_level,
         parameters =
             @parameters,
-        plans_top =
-            @plans_top,
         queries_top =
             @queries_top,
         nc10 =
@@ -10948,96 +24116,100 @@ BEGIN
                 '#requested_but_skipped_databases is empty';
     END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #distinct_plans AS dp
-       )
+    IF  @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
     BEGIN
-        SELECT
-            table_name =
-                '#distinct_plans',
-            dp.*
-        FROM #distinct_plans AS dp
-        ORDER BY
-            dp.plan_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#distinct_plans is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #distinct_plans AS dp
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#distinct_plans',
+                dp.*
+            FROM #distinct_plans AS dp
+            ORDER BY
+                dp.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#distinct_plans is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #procedure_plans AS pp
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#procedure_plans',
-            pp.*
-        FROM #procedure_plans AS pp
-        ORDER BY
-            pp.plan_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#procedure_plans is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #procedure_plans AS pp
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#procedure_plans',
+                pp.*
+            FROM #procedure_plans AS pp
+            ORDER BY
+                pp.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#procedure_plans is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #procedure_object_ids AS poi
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#procedure_object_ids',
-            poi.*
-        FROM #procedure_object_ids AS poi
-        ORDER BY
-            poi.object_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#procedure_object_ids is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #procedure_object_ids AS poi
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#procedure_object_ids',
+                poi.*
+            FROM #procedure_object_ids AS poi
+            ORDER BY
+                poi.object_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#procedure_object_ids is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #query_types AS qt
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#query_types',
-            qt.*
-        FROM #query_types AS qt
-        ORDER BY
-            qt.plan_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#query_types is empty';
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #query_types AS qt
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#query_types',
+                qt.*
+            FROM #query_types AS qt
+            ORDER BY
+                qt.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#query_types is empty';
+        END;
     END;
 
     IF EXISTS
@@ -11061,6 +24233,29 @@ BEGIN
         SELECT
             result =
                 '#include_plan_ids is empty';
+    END;
+
+    IF EXISTS
+       (
+           SELECT
+               1/0
+           FROM #all_plan_ids AS api
+       )
+    BEGIN
+        SELECT
+            table_name =
+                '#all_plan_ids',
+            api.*
+        FROM #all_plan_ids AS api
+        ORDER BY
+            api.plan_id
+        OPTION(RECOMPILE);
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            result =
+                '#all_plan_ids is empty';
     END;
 
     IF EXISTS
@@ -11109,142 +24304,169 @@ BEGIN
                 '#include_query_hashes is empty';
     END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #plan_ids_having_enough_executions AS plans
-       )
+    IF  @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
     BEGIN
-        SELECT
-            table_name =
-                '#plan_ids_having_enough_executions',
-            plans.*
-        FROM #plan_ids_having_enough_executions AS plans
-        ORDER BY
-            plans.plan_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#plan_ids_having_enough_executions is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #plan_ids_having_enough_executions AS plans
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#plan_ids_having_enough_executions',
+                plans.*
+            FROM #plan_ids_having_enough_executions AS plans
+            ORDER BY
+                plans.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#plan_ids_having_enough_executions is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #plan_ids_with_query_hashes AS hashes
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#plan_ids_with_query_hashes',
-            hashes.*
-        FROM #plan_ids_with_query_hashes AS hashes
-        ORDER BY
-            hashes.plan_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#plan_ids_with_query_hashes is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #plan_ids_having_enough_duration AS plans
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#plan_ids_having_enough_duration',
+                plans.*
+            FROM #plan_ids_having_enough_duration AS plans
+            ORDER BY
+                plans.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#plan_ids_having_enough_duration is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #plan_ids_with_total_waits AS waits
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#plan_ids_with_total_waits',
-            waits.*
-        FROM #plan_ids_with_total_waits AS waits
-        ORDER BY
-            waits.plan_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#plan_ids_with_total_waits is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #plan_ids_with_query_hashes AS hashes
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#plan_ids_with_query_hashes',
+                hashes.*
+            FROM #plan_ids_with_query_hashes AS hashes
+            ORDER BY
+                hashes.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#plan_ids_with_query_hashes is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #regression_baseline_runtime_stats AS runtime_stats_baseline
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#regression_baseline_runtime_stats',
-            runtime_stats_baseline.*
-        FROM #regression_baseline_runtime_stats AS runtime_stats_baseline
-        ORDER BY
-           runtime_stats_baseline.query_hash
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#regression_baseline_runtime_stats is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #plan_ids_with_total_waits AS waits
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#plan_ids_with_total_waits',
+                waits.*
+            FROM #plan_ids_with_total_waits AS waits
+            ORDER BY
+                waits.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#plan_ids_with_total_waits is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #regression_current_runtime_stats AS runtime_stats_current
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#regression_current_runtime_stats',
-            runtime_stats_current.*
-        FROM #regression_current_runtime_stats AS runtime_stats_current
-        ORDER BY
-           runtime_stats_current.query_hash
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#regression_current_runtime_stats is empty';
-    END;
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #regression_baseline_runtime_stats AS runtime_stats_baseline
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#regression_baseline_runtime_stats',
+                runtime_stats_baseline.*
+            FROM #regression_baseline_runtime_stats AS runtime_stats_baseline
+            ORDER BY
+               runtime_stats_baseline.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#regression_baseline_runtime_stats is empty';
+        END;
 
-    IF EXISTS
-       (
-           SELECT
-               1/0
-           FROM #regression_changes AS changes
-       )
-    BEGIN
-        SELECT
-            table_name =
-                '#regression_changes',
-            changes.*
-        FROM #regression_changes AS changes
-        ORDER BY
-           changes.plan_id
-        OPTION(RECOMPILE);
-    END;
-    ELSE
-    BEGIN
-        SELECT
-            result =
-                '#regression_changes is empty';
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #regression_current_runtime_stats AS runtime_stats_current
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#regression_current_runtime_stats',
+                runtime_stats_current.*
+            FROM #regression_current_runtime_stats AS runtime_stats_current
+            ORDER BY
+               runtime_stats_current.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#regression_current_runtime_stats is empty';
+        END;
+
+        IF EXISTS
+           (
+               SELECT
+                   1/0
+               FROM #regression_changes AS changes
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#regression_changes',
+                changes.*
+            FROM #regression_changes AS changes
+            ORDER BY
+               changes.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#regression_changes is empty';
+        END;
     END;
 
     IF EXISTS
@@ -11519,6 +24741,10 @@ BEGIN
                 '#database_query_store_options is empty';
     END;
 
+    IF  @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
+    BEGIN
+
     IF EXISTS
        (
           SELECT
@@ -11540,6 +24766,197 @@ BEGIN
         SELECT
             result =
                 '#query_store_plan is empty';
+    END;
+
+    IF @plan_parsing = 1
+    BEGIN
+        SELECT
+            table_name =
+                '#plan_parsing_xml',
+            ppx.database_id,
+            ppx.plan_id,
+            ppx.plan_state
+        FROM #plan_parsing_xml AS ppx
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_facts',
+            pf.*
+        FROM #plan_facts AS pf
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_statements',
+            ps.database_id,
+            ps.plan_id,
+            ps.stmt_id,
+            ps.qp_id,
+            ps.stmt_type,
+            ps.plan_guide_name,
+            ps.operation_type,
+            ps.non_parallel_reason
+        FROM #plan_statements AS ps
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_operators',
+            po.*
+        FROM #plan_operators AS po
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_objects',
+            pob.*
+        FROM #plan_objects AS pob
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_predicates',
+            pp.database_id,
+            pp.plan_id,
+            pp.stmt_id,
+            pp.qp_id,
+            pp.node_id,
+            pp.startup_expr,
+            pp.pred_text,
+            pp.pred_intrinsic,
+            pp.pred_convert,
+            pp.pred_if,
+            pp.pred_like_lead,
+            pp.pred_base_col,
+            pp.pred_expr_col
+        FROM #plan_predicates AS pp
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_specials',
+            psp.database_id,
+            psp.plan_id,
+            psp.stmt_id,
+            psp.qp_id,
+            psp.node_id,
+            psp.special,
+            psp.pred_text
+        FROM #plan_specials AS psp
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_columns',
+            pc.*
+        FROM #plan_columns AS pc
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_edges',
+            pe.*
+        FROM #plan_edges AS pe
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_anti_cols',
+            pac.*
+        FROM #plan_anti_cols AS pac
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_filter_parts',
+            fp.database_id,
+            fp.plan_id,
+            fp.stmt_id,
+            fp.qp_id,
+            fp.node_id,
+            fp.part_ord,
+            fp.part_base_col,
+            fp.part_agg,
+            fp.part_flag
+        FROM #plan_filter_parts AS fp
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_filter_part_exprs',
+            fe.*
+        FROM #plan_filter_part_exprs AS fe
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_expr_defs',
+            xd.database_id,
+            xd.plan_id,
+            xd.stmt_id,
+            xd.qp_id,
+            xd.expr_name,
+            xd.is_agg,
+            xd.has_base
+        FROM #plan_expr_defs AS xd
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_expr_refs',
+            er.*
+        FROM #plan_expr_refs AS er
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_expr_class',
+            ec.*
+        FROM #plan_expr_class AS ec
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_relations',
+            prl.*
+        FROM #plan_relations AS prl
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_warnings',
+            pw.*
+        FROM #plan_warnings AS pw
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_missing_indexes',
+            pmi.*
+        FROM #plan_missing_indexes AS pmi
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_database_maxdop',
+            pdm.*
+        FROM #plan_database_maxdop AS pdm
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_dml_indexes',
+            pdi.*
+        FROM #plan_dml_indexes AS pdi
+        OPTION(RECOMPILE);
+
+        SELECT
+            table_name =
+                '#plan_findings',
+            pfi.*
+        FROM #plan_findings AS pfi
+        OPTION(RECOMPILE);
     END;
 
     IF EXISTS
@@ -11691,6 +25108,29 @@ BEGIN
                     THEN ' because we ignore wait stats if you have disabled capturing them in your Query Store options'
                     ELSE ' for the queries in the results'
                 END;
+    END;
+
+    IF EXISTS
+       (
+          SELECT
+              1/0
+          FROM #tuning_recommendations AS qstr
+       )
+    BEGIN
+        SELECT
+            table_name =
+                '#tuning_recommendations',
+            qstr.*
+        FROM #tuning_recommendations AS qstr
+        ORDER BY
+            qstr.regressed_plan_id
+        OPTION(RECOMPILE);
+    END;
+    ELSE
+    BEGIN
+        SELECT
+            result =
+                '#tuning_recommendations is empty';
     END;
 
     IF EXISTS
@@ -11952,6 +25392,8 @@ BEGIN
                 '#forced_plans_failures is empty';
     END;
 
+    END; /*End @find_high_impact = 0 for query store tables*/
+
     IF EXISTS
        (
           SELECT
@@ -11974,6 +25416,10 @@ BEGIN
             result =
                 '#troubleshoot_performance is empty';
     END;
+
+    IF  @find_high_impact = 0
+    AND @find_parameter_sensitive = 0
+    BEGIN
     IF EXISTS
        (
           SELECT
@@ -11996,6 +25442,702 @@ BEGIN
             result =
                 '#query_hash_totals is empty';
     END;
+    END; /*End @find_high_impact = 0 for query hash totals*/
+
+    IF  @find_high_impact = 1
+    AND OBJECT_ID('tempdb..#hi_intervals') IS NOT NULL
+    BEGIN
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_intervals AS hi
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_intervals',
+                hi.*
+            FROM #hi_intervals AS hi
+            ORDER BY
+                hi.runtime_stats_interval_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_intervals is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_plan_stats AS ps
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_plan_stats',
+                ps.*
+            FROM #hi_plan_stats AS ps
+            ORDER BY
+                ps.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_plan_stats is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_query_stats AS qs
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_query_stats',
+                qs.*
+            FROM #hi_query_stats AS qs
+            ORDER BY
+                qs.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_query_stats is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_scored AS s
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_scored',
+                s.*
+            FROM #hi_scored AS s
+            ORDER BY
+                s.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_scored is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_interesting AS i
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_interesting',
+                i.*
+            FROM #hi_interesting AS i
+            ORDER BY
+                i.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_interesting is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_representative_text AS rt
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_representative_text',
+                rt.*
+            FROM #hi_representative_text AS rt
+            ORDER BY
+                rt.query_hash,
+                rt.rn
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_representative_text is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_time_buckets AS tb
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_time_buckets',
+                tb.*
+            FROM #hi_time_buckets AS tb
+            ORDER BY
+                tb.query_hash,
+                tb.time_bucket
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_time_buckets is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_primary_window AS pw
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_primary_window',
+                pw.*
+            FROM #hi_primary_window AS pw
+            ORDER BY
+                pw.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_primary_window is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_query_waits AS qw
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_query_waits',
+                qw.*
+            FROM #hi_query_waits AS qw
+            ORDER BY
+                qw.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_query_waits is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_wait_staging AS ws
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_wait_staging',
+                ws.*
+            FROM #hi_wait_staging AS ws
+            ORDER BY
+                ws.query_hash,
+                ws.rn
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_wait_staging is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_query_identifiers AS qi
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_query_identifiers',
+                qi.*
+            FROM #hi_query_identifiers AS qi
+            ORDER BY
+                qi.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_query_identifiers is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_id_staging_queries AS isq
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_id_staging_queries',
+                isq.*
+            FROM #hi_id_staging_queries AS isq
+            ORDER BY
+                isq.query_hash,
+                isq.query_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_id_staging_queries is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_id_staging_plans AS isp
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_id_staging_plans',
+                isp.*
+            FROM #hi_id_staging_plans AS isp
+            ORDER BY
+                isp.query_hash,
+                isp.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_id_staging_plans is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_id_staging_objects AS iso
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_id_staging_objects',
+                iso.*
+            FROM #hi_id_staging_objects AS iso
+            ORDER BY
+                iso.query_hash,
+                iso.object_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_id_staging_objects is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_output AS o
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_output',
+                o.*
+            FROM #hi_output AS o
+            ORDER BY
+                o.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_output is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #hi_plans AS hp
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#hi_plans',
+                hp.*
+            FROM #hi_plans AS hp
+            ORDER BY
+                hp.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#hi_plans is empty';
+        END;
+    END;
+
+    IF  @find_parameter_sensitive = 1
+    AND OBJECT_ID('tempdb..#ps_intervals') IS NOT NULL
+    BEGIN
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_intervals AS pi
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_intervals',
+                pi.*
+            FROM #ps_intervals AS pi
+            ORDER BY
+                pi.runtime_stats_interval_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_intervals is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_shape_stats AS ps
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_shape_stats',
+                ps.*
+            FROM #ps_shape_stats AS ps
+            ORDER BY
+                ps.query_hash,
+                ps.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_shape_stats is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_query_rollup AS qr
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_query_rollup',
+                qr.*
+            FROM #ps_query_rollup AS qr
+            ORDER BY
+                qr.query_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_query_rollup is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_interesting AS i
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_interesting',
+                i.*
+            FROM #ps_interesting AS i
+            ORDER BY
+                i.query_hash,
+                i.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_interesting is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_id_staging AS s
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_id_staging',
+                s.*
+            FROM #ps_id_staging AS s
+            ORDER BY
+                s.query_hash,
+                s.query_plan_hash,
+                s.plan_id
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_id_staging is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_representative_text AS rt
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_representative_text',
+                rt.*
+            FROM #ps_representative_text AS rt
+            ORDER BY
+                rt.query_hash,
+                rt.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_representative_text is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_object_staging AS os
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_object_staging',
+                os.*
+            FROM #ps_object_staging AS os
+            ORDER BY
+                os.query_hash,
+                os.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_object_staging is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_wait_staging AS ws
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_wait_staging',
+                ws.*
+            FROM #ps_wait_staging AS ws
+            ORDER BY
+                ws.query_hash,
+                ws.query_plan_hash,
+                ws.rn
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_wait_staging is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_shape_waits AS sw
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_shape_waits',
+                sw.*
+            FROM #ps_shape_waits AS sw
+            ORDER BY
+                sw.query_hash,
+                sw.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_shape_waits is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_variant_flags AS vf
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_variant_flags',
+                vf.*
+            FROM #ps_variant_flags AS vf
+            ORDER BY
+                vf.query_hash,
+                vf.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_variant_flags is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_identifiers AS qi
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_identifiers',
+                qi.*
+            FROM #ps_identifiers AS qi
+            ORDER BY
+                qi.query_hash,
+                qi.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_identifiers is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_output AS o
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_output',
+                o.*
+            FROM #ps_output AS o
+            ORDER BY
+                o.query_hash,
+                o.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_output is empty';
+        END;
+
+        IF EXISTS
+           (
+              SELECT
+                  1/0
+              FROM #ps_plans AS pp
+           )
+        BEGIN
+            SELECT
+                table_name =
+                    '#ps_plans',
+                pp.*
+            FROM #ps_plans AS pp
+            ORDER BY
+                pp.query_hash,
+                pp.query_plan_hash
+            OPTION(RECOMPILE);
+        END;
+        ELSE
+        BEGIN
+            SELECT
+                result =
+                    '#ps_plans is empty';
+        END;
+    END;
+
     RETURN; /*Stop doing anything, I guess*/
 END; /*End debug*/
 RETURN; /*Yeah sure why not?*/

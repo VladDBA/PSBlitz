@@ -54,7 +54,15 @@ IF OBJECT_ID('tempdb..#Recoverability') IS NOT NULL
 IF OBJECT_ID('tempdb..#Backups') IS NOT NULL
    DROP TABLE #Backups;
 IF OBJECT_ID('tempdb..#Warnings') IS NOT NULL
-   DROP TABLE #Warnings
+   DROP TABLE #Warnings;
+IF OBJECT_ID('tempdb..#RTODiscardMedia') IS NOT NULL
+   DROP TABLE #RTODiscardMedia;
+IF OBJECT_ID('tempdb..#RTOKnownMedia') IS NOT NULL
+   DROP TABLE #RTOKnownMedia;
+IF OBJECT_ID('tempdb..#RTOBackupSets') IS NOT NULL
+   DROP TABLE #RTOBackupSets;
+IF OBJECT_ID('tempdb..#RTOExcluded') IS NOT NULL
+   DROP TABLE #RTOExcluded;
 /*
 Everything beyond this point is straight from sp_BlitzBackups
 without the GO at the end and with minor column order marked with "changes for PSBlitz"
@@ -64,14 +72,16 @@ without the GO at the end and with minor column order marked with "changes for P
 	SET STATISTICS XML OFF;
 	SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 	
-	SELECT @Version = '8.30', @VersionDate = '20260313';
+	SELECT @Version = '8.35', @VersionDate = '20261114';
 	
 	IF(@VersionCheckMode = 1)
 	BEGIN
 		RETURN;
 	END;
 
-	IF @Help = 1 PRINT '
+	IF @Help = 1
+    BEGIN
+        PRINT '
 	/*
 	sp_BlitzBackups from http://FirstResponderKit.org
 	
@@ -130,13 +140,185 @@ without the GO at the end and with minor column order marked with "changes for P
 	LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 	OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 	SOFTWARE.
-
-
-
-
 	*/';
-ELSE
+
+       /* Parameter descriptions */
+        SELECT N'@Help'                          AS [Parameter Name], N'TINYINT'        AS [Data Type], N'0'     AS [Default Value], N'Displays this help message.'                                                                                                          AS [Parameter Description]
+        UNION ALL
+        SELECT N'@HoursBack',                     N'INT',             N'168',            N'How many hours of backup history to examine, counting back from now. Default is 168 (7 days).'
+        UNION ALL
+        SELECT N'@MSDBName',                      N'NVARCHAR(256)',   N'''msdb''',       N'The database name to read backup history from. Useful when you restore msdb from other servers or consolidate history into a DBA utility database.'
+        UNION ALL
+        SELECT N'@AGName',                        N'NVARCHAR(256)',   N'NULL',           N'Availability group name. Used to resolve the listener when @WriteBackupsToListenerName is not provided.'
+        UNION ALL
+        SELECT N'@RestoreSpeedFullMBps',          N'INT',             N'NULL',           N'Override the estimated restore speed for full backups (MB/s). When NULL, the observed backup speed from msdb is used.'
+        UNION ALL
+        SELECT N'@RestoreSpeedDiffMBps',          N'INT',             N'NULL',           N'Override the estimated restore speed for differential backups (MB/s). When NULL, the observed backup speed from msdb is used.'
+        UNION ALL
+        SELECT N'@RestoreSpeedLogMBps',           N'INT',             N'NULL',           N'Override the estimated restore speed for log backups (MB/s). When NULL, the observed backup speed from msdb is used.'
+        UNION ALL
+        SELECT N'@Debug',                         N'TINYINT',         N'0',              N'When set to 1, prints dynamic SQL statements before executing them.'
+        UNION ALL
+        SELECT N'@PushBackupHistoryToListener',   N'BIT',             N'0',              N'When set to 1, pushes backup history to an AG listener instead of returning the normal result sets.'
+        UNION ALL
+        SELECT N'@WriteBackupsToListenerName',    N'NVARCHAR(256)',   N'NULL',           N'The linked server name of the AG listener to write backup history to. Required when @PushBackupHistoryToListener = 1.'
+        UNION ALL
+        SELECT N'@WriteBackupsToDatabaseName',    N'NVARCHAR(256)',   N'NULL',           N'The target database name on the listener to write backup history into. Required when @PushBackupHistoryToListener = 1.'
+        UNION ALL
+        SELECT N'@WriteBackupsLastHours',         N'INT',             N'168',            N'How many hours of backup history to push to the listener. Default is 168 (7 days).'
+        UNION ALL
+        SELECT N'@Version',                       N'VARCHAR(30)',     N'NULL OUTPUT',    N'Output parameter. Returns the version number of sp_BlitzBackups.'
+        UNION ALL
+        SELECT N'@VersionDate',                   N'DATETIME',        N'NULL OUTPUT',    N'Output parameter. Returns the release date of this version of sp_BlitzBackups.'
+        UNION ALL
+        SELECT N'@VersionCheckMode',              N'BIT',             N'0',              N'When set to 1, returns the version number and date, then exits.';
+
+        /* Result set 1: #Backups - RPO/RTO and backup speed/size statistics per database */
+        SELECT N'Result Set 1: Backup Statistics' AS [Result Set],
+               N'database_name'                              AS [Column Name],
+               N'NVARCHAR(128)'                              AS [Data Type],
+               N'Name of the database.'                      AS [Column Description]
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'database_guid',                     N'UNIQUEIDENTIFIER',  N'Unique identifier for the database, as recorded in msdb.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RPOWorstCaseMinutes',               N'DECIMAL(18,1)',     N'Worst-case Recovery Point Objective in minutes: the largest observed gap between consecutive backups in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RTOWorstCaseMinutes',               N'DECIMAL(18,1)',     N'Worst-case Recovery Time Objective in minutes: estimated time to restore the largest backup chain needed to recover.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RPOWorstCaseBackupSetID',           N'INT',              N'Backup set ID of the backup at the end of the worst RPO gap.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RPOWorstCaseBackupSetFinishTime',   N'DATETIME',         N'Finish time of the backup set at the end of the worst RPO gap.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RPOWorstCaseBackupSetIDPrior',      N'INT',              N'Backup set ID of the backup immediately before the worst RPO gap.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RPOWorstCaseBackupSetPriorFinishTime', N'DATETIME',      N'Finish time of the backup set immediately before the worst RPO gap.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RPOWorstCaseMoreInfoQuery',         N'XML',              N'Clickable XML containing a query you can run to investigate the worst RPO gap further.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RTOWorstCaseBackupFileSizeMB',      N'DECIMAL(18,2)',    N'Total size in MB of all backup files required for the worst-case restore (full + diff + logs).'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'RTOWorstCaseMoreInfoQuery',         N'XML',              N'Clickable XML containing a query you can run to investigate the worst RTO scenario further.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullMBpsAvg',                       N'DECIMAL(18,2)',    N'Average throughput in MB/s for full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullMBpsMin',                       N'DECIMAL(18,2)',    N'Minimum throughput in MB/s for full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullMBpsMax',                       N'DECIMAL(18,2)',    N'Maximum throughput in MB/s for full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullSizeMBAvg',                     N'DECIMAL(18,2)',    N'Average uncompressed size in MB of full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullSizeMBMin',                     N'DECIMAL(18,2)',    N'Minimum uncompressed size in MB of full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullSizeMBMax',                     N'DECIMAL(18,2)',    N'Maximum uncompressed size in MB of full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullCompressedSizeMBAvg',           N'DECIMAL(18,2)',    N'Average compressed size in MB of full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullCompressedSizeMBMin',           N'DECIMAL(18,2)',    N'Minimum compressed size in MB of full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'FullCompressedSizeMBMax',           N'DECIMAL(18,2)',    N'Maximum compressed size in MB of full backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffMBpsAvg',                       N'DECIMAL(18,2)',    N'Average throughput in MB/s for differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffMBpsMin',                       N'DECIMAL(18,2)',    N'Minimum throughput in MB/s for differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffMBpsMax',                       N'DECIMAL(18,2)',    N'Maximum throughput in MB/s for differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffSizeMBAvg',                     N'DECIMAL(18,2)',    N'Average uncompressed size in MB of differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffSizeMBMin',                     N'DECIMAL(18,2)',    N'Minimum uncompressed size in MB of differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffSizeMBMax',                     N'DECIMAL(18,2)',    N'Maximum uncompressed size in MB of differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffCompressedSizeMBAvg',           N'DECIMAL(18,2)',    N'Average compressed size in MB of differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffCompressedSizeMBMin',           N'DECIMAL(18,2)',    N'Minimum compressed size in MB of differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'DiffCompressedSizeMBMax',           N'DECIMAL(18,2)',    N'Maximum compressed size in MB of differential backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogMBpsAvg',                        N'DECIMAL(18,2)',    N'Average throughput in MB/s for log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogMBpsMin',                        N'DECIMAL(18,2)',    N'Minimum throughput in MB/s for log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogMBpsMax',                        N'DECIMAL(18,2)',    N'Maximum throughput in MB/s for log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogSizeMBAvg',                      N'DECIMAL(18,2)',    N'Average uncompressed size in MB of log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogSizeMBMin',                      N'DECIMAL(18,2)',    N'Minimum uncompressed size in MB of log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogSizeMBMax',                      N'DECIMAL(18,2)',    N'Maximum uncompressed size in MB of log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogCompressedSizeMBAvg',            N'DECIMAL(18,2)',    N'Average compressed size in MB of log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogCompressedSizeMBMin',            N'DECIMAL(18,2)',    N'Minimum compressed size in MB of log backups taken in the time window.'
+        UNION ALL
+        SELECT N'Result Set 1: Backup Statistics', N'LogCompressedSizeMBMax',            N'DECIMAL(18,2)',    N'Maximum compressed size in MB of log backups taken in the time window.'
+        
+		/* Result set 2: #Recoverability + #Trending - recoverability details and 13-month size trend */
+		UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend' AS [Result Set],
+               N'DatabaseName'                                                             AS [Column Name],
+               N'NVARCHAR(128)'                                                            AS [Data Type],
+               N'Name of the database.'                                                    AS [Column Description]
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'DatabaseGUID',                  N'UNIQUEIDENTIFIER',  N'Unique identifier for the database, as recorded in msdb.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'LastBackupRecoveryModel',        N'NVARCHAR(60)',      N'Recovery model of the database at the time of its most recent backup.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'FirstFullBackupSizeMB',          N'DECIMAL(18,2)',     N'Uncompressed size in MB of the oldest full backup in the time window.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'FirstFullBackupDate',            N'DATETIME',         N'Date and time of the oldest full backup in the time window.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'LastFullBackupSizeMB',           N'DECIMAL(18,2)',     N'Uncompressed size in MB of the most recent full backup in the time window.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'LastFullBackupDate',             N'DATETIME',         N'Date and time of the most recent full backup in the time window.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgFullBackupThroughputMB',      N'DECIMAL(18,2)',     N'Average backup throughput in MB/s for full backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgFullBackupDurationSeconds',   N'INT',              N'Average duration in seconds for full backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgDiffBackupThroughputMB',      N'DECIMAL(18,2)',     N'Average backup throughput in MB/s for differential backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgDiffBackupDurationSeconds',   N'INT',              N'Average duration in seconds for differential backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgLogBackupThroughputMB',       N'DECIMAL(18,2)',     N'Average backup throughput in MB/s for log backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgLogBackupDurationSeconds',    N'INT',              N'Average duration in seconds for log backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgFullSizeMB',                  N'DECIMAL(18,2)',     N'Average uncompressed size in MB of full backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgDiffSizeMB',                  N'DECIMAL(18,2)',     N'Average uncompressed size in MB of differential backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'AvgLogSizeMB',                   N'DECIMAL(18,2)',     N'Average uncompressed size in MB of log backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'IsBigDiff',                      N'BIT (computed)',    N'1 when the average full backup exceeds 10 GB and average diff size is >= 40% of the full size. Consider taking more frequent diffs.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'IsBigLog',                       N'BIT (computed)',    N'1 when the average full backup exceeds 10 GB and average log size is >= 20% of the full size. Consider taking more frequent log backups.'
+        UNION ALL
+        SELECT N'Result Set 2: Recoverability and 13-month size trend', N'[0] through [-12]',              N'DECIMAL(18,2)',     N'Average full backup size in MB for each of the last 13 months relative to @StartTime. [0] = current month, [-1] = one month ago, etc. Only populated when @MSDBName = ''msdb''.'
+        /* Result set 3: #Warnings - rules analysis findings */
+		UNION ALL
+        SELECT N'Result Set 3: Warnings' AS [Result Set],
+               N'CheckId'                             AS [Column Name],
+               N'INT'                                 AS [Data Type],
+               N'Numeric identifier of the check that generated this warning.' AS [Column Description]
+        UNION ALL
+        SELECT N'Result Set 3: Warnings', N'Priority',     N'INT',           N'Lower numbers indicate more important findings.'
+        UNION ALL
+        SELECT N'Result Set 3: Warnings', N'DatabaseName', N'NVARCHAR(128)', N'Name of the database the warning applies to.'
+        UNION ALL
+        SELECT N'Result Set 3: Warnings', N'Finding',      N'VARCHAR(256)',  N'Short label describing the type of finding.'
+        UNION ALL
+        SELECT N'Result Set 3: Warnings', N'Warning',      N'VARCHAR(8000)', N'Detailed description of the finding and what to consider doing about it.';
+
+        RETURN;
+    END;
 BEGIN
+IF @RestoreSpeedFullMBps <= 0 OR @RestoreSpeedDiffMBps <= 0 OR @RestoreSpeedLogMBps <= 0
+BEGIN
+    RAISERROR('Restore speed overrides must be greater than zero, or NULL to use observed backup speeds.', 16, 1);
+    RETURN;
+END;
+
 DECLARE @StringToExecute NVARCHAR(MAX) = N'', 
 		@InnerStringToExecute NVARCHAR(MAX) = N'',
 		@ProductVersion NVARCHAR(128), 
@@ -318,7 +500,7 @@ GOTO PushBackupHistoryToListener
 		+ N' FullMBpsAvg, FullMBpsMin, FullMBpsMax, FullSizeMBAvg, FullSizeMBMin, FullSizeMBMax, FullCompressedSizeMBAvg, FullCompressedSizeMBMin, FullCompressedSizeMBMax, ' + @crlf
 		+ N' DiffMBpsAvg, DiffMBpsMin, DiffMBpsMax, DiffSizeMBAvg, DiffSizeMBMin, DiffSizeMBMax, DiffCompressedSizeMBAvg, DiffCompressedSizeMBMin, DiffCompressedSizeMBMax, ' + @crlf
 		+ N' LogMBpsAvg, LogMBpsMin, LogMBpsMax, LogSizeMBAvg, LogSizeMBMin, LogSizeMBMax, LogCompressedSizeMBAvg, LogCompressedSizeMBMin, LogCompressedSizeMBMax ) ' + @crlf
-		+ N'SELECT bF.database_name, bF.database_guid ' + @crlf
+		+ N'SELECT bK.database_name, bK.database_guid ' + @crlf
 		+ N' , bF.MBpsAvg AS FullMBpsAvg ' + @crlf
 		+ N' , bF.MBpsMin AS FullMBpsMin ' + @crlf
 		+ N' , bF.MBpsMax AS FullMBpsMax ' + @crlf
@@ -346,16 +528,24 @@ GOTO PushBackupHistoryToListener
 		+ N' , bL.CompressedSizeMBAvg AS LogCompressedSizeMBAvg ' + @crlf
 		+ N' , bL.CompressedSizeMBMin AS LogCompressedSizeMBMin ' + @crlf
 		+ N' , bL.CompressedSizeMBMax AS LogCompressedSizeMBMax ' + @crlf
-		+ N' FROM Backups bF ' + @crlf
-		+ N' LEFT OUTER JOIN Backups bD ON bF.database_name = bD.database_name AND bF.database_guid = bD.database_guid AND bD.backup_type = ''I''' + @crlf
-		+ N' LEFT OUTER JOIN Backups bL ON bF.database_name = bL.database_name AND bF.database_guid = bL.database_guid AND bL.backup_type = ''L''' + @crlf
-		+ N' WHERE bF.backup_type = ''D''; ' + @crlf;
+		+ N' FROM (SELECT DISTINCT database_name,database_guid FROM Backups WHERE backup_type IN (''D'',''I'',''L'')) bK LEFT JOIN Backups bF ON bK.database_name=bF.database_name AND bK.database_guid=bF.database_guid AND bF.backup_type=''D'''  + @crlf
+		+ N' LEFT OUTER JOIN Backups bD ON bK.database_name = bD.database_name AND bK.database_guid = bD.database_guid AND bD.backup_type = ''I''' + @crlf
+		+ N' LEFT OUTER JOIN Backups bL ON bK.database_name = bL.database_name AND bK.database_guid = bL.database_guid AND bL.backup_type = ''L''' + @crlf
+		+ N'; ' + @crlf;
 
 	IF @Debug = 1
 		PRINT @StringToExecute;
 
 	EXEC sys.sp_executesql @StringToExecute, N'@StartTime DATETIME2', @StartTime;
 
+
+/* Preserve visible diagnostics even when every in-window backup is unusable.
+   Seed before RPO so these rows receive the same history-gap calculation. */
+SET @StringToExecute=N'INSERT #Backups(database_name,database_guid)
+SELECT DISTINCT b.database_name,b.database_guid FROM '+QUOTENAME(@MSDBName)+N'.dbo.backupset b
+WHERE b.type IN (''D'',''I'',''L'') AND b.backup_finish_date>=@StartTime
+AND NOT EXISTS(SELECT 1 FROM #Backups x WHERE x.database_name=b.database_name AND x.database_guid=b.database_guid);';
+EXEC sys.sp_executesql @StringToExecute,N'@StartTime datetime2',@StartTime;
 
 	RAISERROR('Updating #Backups with worst RPO case', 0, 1) WITH NOWAIT;
 
@@ -419,15 +609,132 @@ GOTO PushBackupHistoryToListener
 
 RAISERROR('Gathering RTO information', 0, 1) WITH NOWAIT;
 
+/* Centralized history may have backupset without media-family metadata. */
+CREATE TABLE #RTODiscardMedia(backup_set_id int PRIMARY KEY);
+CREATE TABLE #RTOKnownMedia(backup_set_id int PRIMARY KEY);
+DECLARE @RTOMediaAvailable bit=CASE WHEN OBJECT_ID(QUOTENAME(@MSDBName)+N'.dbo.backupmediafamily') IS NOT NULL THEN 1 ELSE 0 END,
+        @RTOMergedSources bit=0;
+/* Pushed facts are computed against the source instance and belong to a backup
+   UUID, so instance-local media IDs cannot collide in centralized history. */
+IF COL_LENGTH(QUOTENAME(@MSDBName)+N'.dbo.backupset',N'frk_media_is_usable') IS NOT NULL
+   AND COL_LENGTH(QUOTENAME(@MSDBName)+N'.dbo.backupset',N'frk_media_has_discard') IS NOT NULL
+BEGIN
+    SET @StringToExecute=N'INSERT #RTOKnownMedia SELECT backup_set_id FROM '+QUOTENAME(@MSDBName)+N'.dbo.backupset WHERE frk_media_is_usable=1;
+      INSERT #RTODiscardMedia SELECT backup_set_id FROM '+QUOTENAME(@MSDBName)+N'.dbo.backupset WHERE frk_media_has_discard=1;';
+    EXEC sys.sp_executesql @StringToExecute;
+END
+ELSE
+BEGIN
+    IF @MSDBName<>N'msdb'
+    BEGIN
+        SET @StringToExecute=N'SELECT @Merged=CASE WHEN COUNT(*)>1 THEN 1 ELSE 0 END
+          FROM (SELECT DISTINCT server_name,machine_name FROM '+QUOTENAME(@MSDBName)+N'.dbo.backupset) sources;';
+        EXEC sys.sp_executesql @StringToExecute,N'@Merged bit OUTPUT',@Merged=@RTOMergedSources OUTPUT;
+    END;
+    IF @RTOMediaAvailable=1 AND @RTOMergedSources=0
+    BEGIN
+        SET @StringToExecute=N'INSERT #RTOKnownMedia
+        SELECT b.backup_set_id FROM '+QUOTENAME(@MSDBName)+N'.dbo.backupset b
+        JOIN '+QUOTENAME(@MSDBName)+N'.dbo.backupmediafamily m ON m.media_set_id=b.media_set_id
+          AND m.family_sequence_number BETWEEN b.first_family_number AND b.last_family_number
+          AND m.physical_device_name IS NOT NULL
+          AND UPPER(m.physical_device_name)<>N''NUL'' AND m.physical_device_name<>N''/dev/null''
+        WHERE b.first_family_number>0 AND b.last_family_number>=b.first_family_number
+        GROUP BY b.backup_set_id,b.first_family_number,b.last_family_number
+        HAVING COUNT(DISTINCT m.family_sequence_number)=b.last_family_number-b.first_family_number+1;
+        INSERT #RTODiscardMedia SELECT DISTINCT b.backup_set_id
+        FROM '+QUOTENAME(@MSDBName)+N'.dbo.backupset b
+        JOIN '+QUOTENAME(@MSDBName)+N'.dbo.backupmediafamily m ON m.media_set_id=b.media_set_id
+        WHERE UPPER(m.physical_device_name)=N''NUL'' OR m.physical_device_name=N''/dev/null'';';
+        EXEC sys.sp_executesql @StringToExecute;
+    END;
+END;
+
+/* Restrict recovery estimates to the requested window plus its preceding full.
+   Discarded copy-only backups cannot invalidate or replace a usable chain. */
+CREATE TABLE #RTOBackupSets(
+ database_name nvarchar(128),database_guid uniqueidentifier,backup_set_id int,
+ backup_set_uuid uniqueidentifier,type char(1),first_lsn numeric(25,0),last_lsn numeric(25,0),
+ backup_start_date datetime,backup_finish_date datetime,backup_size numeric(20,0),
+ first_recovery_fork_guid uniqueidentifier,last_recovery_fork_guid uniqueidentifier,
+ differential_base_guid uniqueidentifier,media_set_id int,is_copy_only bit,is_damaged bit);
+SET @StringToExecute=N'
+INSERT #RTOBackupSets
+SELECT b.database_name,b.database_guid,b.backup_set_id,b.backup_set_uuid,b.type,b.first_lsn,b.last_lsn,
+ b.backup_start_date,b.backup_finish_date,b.backup_size,b.first_recovery_fork_guid,b.last_recovery_fork_guid,
+ b.differential_base_guid,b.media_set_id,b.is_copy_only,b.is_damaged
+FROM ' + QUOTENAME(@MSDBName) + N'.dbo.backupset b
+WHERE b.type IN (''D'',''I'',''L'')
+ AND (b.is_damaged=0 OR (b.type=''L'' AND (b.is_copy_only=0 OR b.is_copy_only IS NULL)))
+ AND (EXISTS(SELECT 1 FROM #RTOKnownMedia km WHERE km.backup_set_id=b.backup_set_id)
+      OR (b.type=''L'' AND (b.is_copy_only=0 OR b.is_copy_only IS NULL)))
+ AND (b.backup_finish_date>=@StartTime OR b.backup_finish_date>=(
+    SELECT MAX(anchor.backup_finish_date) FROM ' + QUOTENAME(@MSDBName) + N'.dbo.backupset anchor
+    WHERE anchor.database_name=b.database_name AND anchor.database_guid=b.database_guid
+      AND anchor.type=''D'' AND anchor.is_damaged=0 AND anchor.backup_finish_date<=@StartTime
+      AND EXISTS(SELECT 1 FROM #RTOKnownMedia km WHERE km.backup_set_id=anchor.backup_set_id)
+ ))
+;';
+EXEC sys.sp_executesql @StringToExecute,N'@StartTime datetime2',@StartTime;
+CREATE INDEX IX_RTOBackupSets ON #RTOBackupSets(database_guid,database_name,type,last_lsn);
+
+/* LSN ordering alone cannot establish a path across recovery forks, or restore
+   a backup written to a discard device. Leave RTO unknown for these histories. */
+CREATE TABLE #RTOExcluded(database_name nvarchar(128), database_guid uniqueidentifier, Reason nvarchar(200));
+SET @StringToExecute = N'
+INSERT #RTOExcluded
+SELECT database_name,database_guid,N''Multiple recovery forks''
+FROM (
+    SELECT database_name,database_guid,first_recovery_fork_guid AS fork_guid FROM #RTOBackupSets
+    UNION
+    SELECT database_name,database_guid,last_recovery_fork_guid FROM #RTOBackupSets
+) forks
+GROUP BY database_name,database_guid HAVING COUNT(DISTINCT fork_guid)>1;
+/* Preserve worst-case window semantics: a later full does not repair an
+   earlier gap in this interval. Do not report only its later healthy portion. */
+INSERT #RTOExcluded
+SELECT DISTINCT b.database_name,b.database_guid,N''Backup to a discard device''
+FROM #RTOBackupSets b
+JOIN #RTODiscardMedia m ON b.backup_set_id=m.backup_set_id
+WHERE 1=1
+  AND b.type=''L'' AND (b.is_copy_only=0 OR b.is_copy_only IS NULL)
+  AND NOT EXISTS(SELECT 1 FROM #RTOKnownMedia km WHERE km.backup_set_id=b.backup_set_id)
+  AND NOT EXISTS(SELECT 1 FROM #RTOExcluded x WHERE x.database_name=b.database_name AND x.database_guid=b.database_guid);
+INSERT #RTOExcluded
+SELECT DISTINCT b.database_name,b.database_guid,N''Damaged log backup or unknown integrity metadata''
+FROM #RTOBackupSets b WHERE b.type=''L'' AND (b.is_damaged=1 OR b.is_damaged IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM #RTOExcluded x WHERE x.database_name=b.database_name AND x.database_guid=b.database_guid);';
+EXEC sys.sp_executesql @StringToExecute,N'@StartTime datetime2',@StartTime;
+SET @StringToExecute=N'
+INSERT #Warnings(CheckId,Priority,DatabaseName,Finding,Warning)
+SELECT DISTINCT 16,100,database_name,N''Recovery fork metadata missing'',
+ N''Some backup history lacks recovery fork identifiers. RTO uses the available LSN history and cannot verify fork compatibility. Refresh centralized history with fork metadata and validate restores separately.''
+FROM #RTOBackupSets
+WHERE first_recovery_fork_guid IS NULL OR last_recovery_fork_guid IS NULL;';
+EXEC sys.sp_executesql @StringToExecute;
+
+    INSERT #RTOExcluded
+    SELECT DISTINCT b.database_name,b.database_guid,CASE WHEN @RTOMergedSources=1 THEN N'Merged history has ambiguous source media IDs' ELSE N'Backup media metadata missing' END
+    FROM #RTOBackupSets b
+    WHERE NOT EXISTS(SELECT 1 FROM #RTOKnownMedia m WHERE m.backup_set_id=b.backup_set_id)
+      AND NOT EXISTS(SELECT 1 FROM #RTOExcluded x WHERE x.database_name=b.database_name AND x.database_guid=b.database_guid);
+
+INSERT #Warnings(CheckId,Priority,DatabaseName,Finding,Warning)
+SELECT 15,50,database_name,N'RTO estimate unavailable',
+       Reason + N': sp_BlitzBackups cannot establish a usable single-fork restore chain from this history. Validate the restore sequence separately; no RTO estimate is reported.'
+FROM #RTOExcluded;
+
+
 
 	SET @StringToExecute =N'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;' + @crlf;
 
 	SET @StringToExecute += N'
 							 INSERT INTO #RTORecoveryPoints(database_name, database_guid, log_last_lsn)
 							 SELECT database_name, database_guid, MAX(last_lsn) AS log_last_lsn
-							 FROM ' + QUOTENAME(@MSDBName) + '.dbo.backupset bLastLog
+							 FROM #RTOBackupSets bLastLog
 							 WHERE type = ''L''
 							 AND bLastLog.backup_finish_date >= @StartTime
+                             AND NOT EXISTS (SELECT 1 FROM #RTOExcluded x WHERE x.database_name=bLastLog.database_name AND x.database_guid=bLastLog.database_guid)
 							 GROUP BY database_name, database_guid;
 							';
 
@@ -444,33 +751,43 @@ RAISERROR('Updating #RTORecoveryPoints', 0, 1) WITH NOWAIT;
 
 	SET @StringToExecute += N'
 							 UPDATE #RTORecoveryPoints
-							 SET log_backup_set_id = bLasted.backup_set_id
+							 SET log_backup_set_id = bLasted.backup_set_id_log
 							     ,full_backup_set_id = bLasted.backup_set_id
 							     ,full_last_lsn = bLasted.last_lsn
 							     ,full_backup_set_uuid = bLasted.backup_set_uuid
 							 FROM #RTORecoveryPoints rp
 							 		CROSS APPLY (
 							 				SELECT TOP 1 bLog.backup_set_id AS backup_set_id_log, bLastFull.backup_set_id, bLastFull.last_lsn, bLastFull.backup_set_uuid, bLastFull.database_guid, bLastFull.database_name
-							 				FROM  ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bLog 
-							 				INNER JOIN ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bLastFull 
+FROM  #RTOBackupSets bLog
+INNER JOIN #RTOBackupSets bLastFull
 							 					ON bLog.database_guid = bLastFull.database_guid 
 							 					AND bLog.database_name = bLastFull.database_name
-							 					AND bLog.first_lsn > bLastFull.last_lsn
+                                    AND bLog.last_lsn > bLastFull.last_lsn
 							 					AND bLastFull.type = ''D''
 							 				WHERE rp.database_guid = bLog.database_guid 
 							 					AND rp.database_name = bLog.database_name
-							 			) bLasted
-							 LEFT OUTER JOIN ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bLaterFulls ON bLasted.database_guid = bLaterFulls.database_guid AND bLasted.database_name = bLaterFulls.database_name
-							     AND bLasted.last_lsn < bLaterFulls.last_lsn
-							     AND bLaterFulls.first_lsn < bLasted.last_lsn
-							     AND bLaterFulls.type = ''D''
-							 WHERE bLaterFulls.backup_set_id IS NULL;
+                                    AND bLog.type = ''L''
+                                    AND bLog.last_lsn = rp.log_last_lsn
+                                    AND bLog.backup_finish_date>=@StartTime
+                                ORDER BY bLastFull.last_lsn DESC, bLastFull.backup_set_id DESC, bLog.first_lsn ASC, CASE bLog.is_copy_only WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE 2 END ASC, bLog.backup_set_id DESC
+                            ) bLasted;
 							 ';
 
 	IF @Debug = 1
 		PRINT @StringToExecute;
 
-	EXEC sys.sp_executesql @StringToExecute;
+	EXEC sys.sp_executesql @StringToExecute,N'@StartTime datetime2',@StartTime;
+
+/* A log endpoint without a usable full must explain why no estimate is possible. */
+INSERT #RTOExcluded
+SELECT DISTINCT rp.database_name,rp.database_guid,N'No usable full backup for the log endpoint'
+FROM #RTORecoveryPoints rp WHERE rp.full_backup_set_id IS NULL
+AND NOT EXISTS(SELECT 1 FROM #RTOExcluded x WHERE x.database_name=rp.database_name AND x.database_guid=rp.database_guid);
+INSERT #Warnings(CheckId,Priority,DatabaseName,Finding,Warning)
+SELECT 15,50,x.database_name,N'RTO estimate unavailable',x.Reason
+FROM #RTOExcluded x WHERE NOT EXISTS(SELECT 1 FROM #Warnings w WHERE w.CheckId=15 AND w.DatabaseName=x.database_name);
+DELETE rp FROM #RTORecoveryPoints rp
+JOIN #RTOExcluded x ON x.database_name=rp.database_name AND x.database_guid=rp.database_guid;
 
 /* Add any full backups in the StartDate range that weren't part of the above log backup chain */
 
@@ -481,18 +798,30 @@ RAISERROR('Add any full backups in the StartDate range that weren''t part of the
 	SET @StringToExecute += N'
 							 INSERT INTO #RTORecoveryPoints(database_name, database_guid, full_backup_set_id, full_last_lsn, full_backup_set_uuid)
 							 SELECT bFull.database_name, bFull.database_guid, bFull.backup_set_id, bFull.last_lsn, bFull.backup_set_uuid
-							 FROM ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bFull
+							 FROM #RTOBackupSets bFull
 							 LEFT OUTER JOIN #RTORecoveryPoints rp ON bFull.backup_set_uuid = rp.full_backup_set_uuid
 							 WHERE bFull.type = ''D''
 							     AND bFull.backup_finish_date IS NOT NULL
+                                 AND (bFull.backup_finish_date>=@StartTime OR EXISTS (
+                                     SELECT 1 FROM #RTOBackupSets endpoint
+                                     WHERE endpoint.database_guid=bFull.database_guid AND endpoint.database_name=bFull.database_name
+                                       AND endpoint.backup_finish_date>=@StartTime
+                                       AND ((endpoint.type=''I'' AND endpoint.differential_base_guid=bFull.backup_set_uuid)
+                                         OR (endpoint.type=''L'' AND endpoint.last_lsn>bFull.last_lsn))))
 							     AND rp.full_backup_set_uuid IS NULL
-							     AND bFull.backup_finish_date >= @StartTime;
+                                 AND NOT EXISTS (SELECT 1 FROM #RTOExcluded x WHERE x.database_name=bFull.database_name AND x.database_guid=bFull.database_guid);
 							';
 
 	IF @Debug = 1
 		PRINT @StringToExecute;
 
 		EXEC sys.sp_executesql @StringToExecute, N'@StartTime DATETIME2', @StartTime;
+
+/* A full-only history with unavailable base metadata still needs an explanation. */
+INSERT #Warnings(CheckId,Priority,DatabaseName,Finding,Warning)
+SELECT 15,50,b.database_name,N'RTO estimate unavailable',N'No usable full backup with known media and integrity metadata was found for this interval.'
+FROM #Backups b WHERE NOT EXISTS(SELECT 1 FROM #RTORecoveryPoints rp WHERE rp.database_name=b.database_name AND rp.database_guid=b.database_guid)
+AND NOT EXISTS(SELECT 1 FROM #Warnings w WHERE w.CheckId=15 AND w.DatabaseName=b.database_name);
 
 /* Fill out the most recent log for that full, but before the next full */
 
@@ -502,14 +831,26 @@ RAISERROR('Fill out the most recent log for that full, but before the next full'
 
 	SET @StringToExecute += N'
 							UPDATE rp
-						    SET log_last_lsn = (SELECT MAX(last_lsn) FROM ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bLog WHERE bLog.first_lsn >= rp.full_last_lsn AND bLog.first_lsn <= rpNextFull.full_last_lsn AND bLog.type = ''L'')
+                            SET log_last_lsn = endpoint.last_lsn,
+                                log_backup_set_id = endpoint.backup_set_id
 							FROM #RTORecoveryPoints rp
 						    INNER JOIN #RTORecoveryPoints rpNextFull ON rp.database_guid = rpNextFull.database_guid AND rp.database_name = rpNextFull.database_name
 						        AND rp.full_last_lsn < rpNextFull.full_last_lsn
 						    LEFT OUTER JOIN #RTORecoveryPoints rpEarlierFull ON rp.database_guid = rpEarlierFull.database_guid AND rp.database_name = rpEarlierFull.database_name
 						        AND rp.full_last_lsn < rpEarlierFull.full_last_lsn
 						        AND rpNextFull.full_last_lsn > rpEarlierFull.full_last_lsn
-						    WHERE rpEarlierFull.full_backup_set_id IS NULL;
+                            OUTER APPLY (
+                                SELECT TOP (1) bLog.last_lsn,bLog.backup_set_id
+FROM #RTOBackupSets bLog
+                                WHERE bLog.database_guid=rp.database_guid AND bLog.database_name=rp.database_name
+                                  AND bLog.type=''L'' AND bLog.last_lsn>rp.full_last_lsn
+                                  AND bLog.first_lsn<=rpNextFull.full_last_lsn
+                                /* STOPAT can use the first log spanning the next full. */
+                                ORDER BY CASE WHEN bLog.last_lsn>=rpNextFull.full_last_lsn THEN 0 ELSE 1 END,
+                                  CASE WHEN bLog.last_lsn>=rpNextFull.full_last_lsn THEN bLog.last_lsn END ASC,
+                                  bLog.last_lsn DESC,bLog.first_lsn ASC,CASE bLog.is_copy_only WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE 2 END ASC,bLog.backup_set_id DESC
+                            ) endpoint
+                            WHERE rpEarlierFull.full_backup_set_id IS NULL;
 							';
 
 	IF @Debug = 1
@@ -517,7 +858,8 @@ RAISERROR('Fill out the most recent log for that full, but before the next full'
 
 	EXEC sys.sp_executesql @StringToExecute;
 
-/* Fill out a diff in that range */
+/* A differential is optional: use it only when its full base is known.
+   Otherwise estimate the valid full-plus-log path, including logs from the full. */
 
 RAISERROR('Fill out a diff in that range', 0, 1) WITH NOWAIT;
 
@@ -525,10 +867,10 @@ RAISERROR('Fill out a diff in that range', 0, 1) WITH NOWAIT;
 
 	SET @StringToExecute += N'
 							UPDATE #RTORecoveryPoints
-							SET diff_last_lsn = (SELECT TOP 1 bDiff.last_lsn FROM ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bDiff
+							SET diff_last_lsn = (SELECT TOP 1 bDiff.last_lsn FROM #RTOBackupSets bDiff
 							                        WHERE rp.database_guid = bDiff.database_guid AND rp.database_name = bDiff.database_name
 							                            AND bDiff.type = ''I''
-							                            AND bDiff.last_lsn < rp.log_last_lsn
+							                            AND (rp.log_last_lsn IS NULL OR bDiff.last_lsn < rp.log_last_lsn)
 							                            AND rp.full_backup_set_uuid = bDiff.differential_base_guid
 							                            ORDER BY bDiff.last_lsn DESC)
 							FROM #RTORecoveryPoints rp
@@ -554,8 +896,8 @@ RAISERROR('Get time & size totals for full & diff', 0, 1) WITH NOWAIT;
 							    , diff_time_seconds = DATEDIFF(ss,bDiff.backup_start_date, bDiff.backup_finish_date)
 							    , diff_file_size_mb = bDiff.backup_size / 1048576.0
 							FROM #RTORecoveryPoints rp
-							INNER JOIN ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bFull ON rp.database_guid = bFull.database_guid AND rp.database_name = bFull.database_name AND rp.full_last_lsn = bFull.last_lsn
-							LEFT OUTER JOIN ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bDiff ON rp.database_guid = bDiff.database_guid AND rp.database_name = bDiff.database_name AND rp.diff_last_lsn = bDiff.last_lsn AND bDiff.last_lsn IS NOT NULL;
+							INNER JOIN #RTOBackupSets bFull ON rp.database_guid = bFull.database_guid AND rp.database_name = bFull.database_name AND rp.full_backup_set_id = bFull.backup_set_id
+							LEFT OUTER JOIN #RTOBackupSets bDiff ON rp.database_guid = bDiff.database_guid AND rp.database_name = bDiff.database_name AND rp.diff_last_lsn = bDiff.last_lsn AND bDiff.type = ''I'' AND bDiff.differential_base_guid=rp.full_backup_set_uuid;
 							';
 
 	IF @Debug = 1
@@ -564,24 +906,37 @@ RAISERROR('Get time & size totals for full & diff', 0, 1) WITH NOWAIT;
 	EXEC sys.sp_executesql @StringToExecute;
 
 
-/* Get time & size totals for logs */
+/* Get time & size totals for logs, including the log that overlaps the full/diff endpoint. */
 
 RAISERROR('Get time & size totals for logs', 0, 1) WITH NOWAIT;
 
 	SET @StringToExecute = N'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;' + @crlf;
 
 	SET @StringToExecute += N'
-							WITH LogTotals AS (
-								 SELECT rp.id, log_time_seconds = SUM(DATEDIFF(ss,bLog.backup_start_date, bLog.backup_finish_date))
-								    , log_file_size = SUM(bLog.backup_size)
-								    , SUM(1) AS log_backups
-								        FROM #RTORecoveryPoints rp
-								            INNER JOIN ' + QUOTENAME(@MSDBName) + N'.dbo.backupset bLog ON rp.database_guid = bLog.database_guid AND rp.database_name = bLog.database_name AND bLog.type = ''L''
-								            AND bLog.first_lsn > COALESCE(rp.diff_last_lsn, rp.full_last_lsn)
-								            AND bLog.first_lsn <= rp.log_last_lsn
-								        GROUP BY rp.id
-								)
-								UPDATE #RTORecoveryPoints
+							WITH LogIntervals AS (
+    SELECT rp.id,bLog.backup_start_date,bLog.backup_finish_date,bLog.backup_size,bLog.first_lsn,bLog.last_lsn,
+        COALESCE(rp.diff_last_lsn,rp.full_last_lsn) AS BaseLSN,rp.log_last_lsn AS EndpointLSN,
+        MAX(bLog.last_lsn) OVER (
+            PARTITION BY rp.id
+            ORDER BY bLog.first_lsn,bLog.last_lsn DESC,CASE bLog.is_copy_only WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE 2 END,bLog.backup_set_id DESC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS PriorMaxLastLSN
+    FROM #RTORecoveryPoints rp
+    JOIN #RTOBackupSets bLog ON rp.database_guid=bLog.database_guid AND rp.database_name=bLog.database_name
+        AND bLog.type=''L'' AND bLog.last_lsn>COALESCE(rp.diff_last_lsn,rp.full_last_lsn)
+        AND bLog.last_lsn<=rp.log_last_lsn
+), LogTotals AS (
+    /* Histories with conflicting known forks were excluded above. Treat NULL fork
+       metadata as unknown within the remaining single-fork estimate.
+       Ordered running maximum removes contained intervals without a range self-join.
+       Equal intervals prefer regular backups, then the newest backup ID. */
+    SELECT id,CASE WHEN MAX(CASE WHEN first_lsn>COALESCE(PriorMaxLastLSN,BaseLSN) THEN 1 ELSE 0 END)=0
+                         AND MAX(last_lsn)=MAX(EndpointLSN)
+                    THEN SUM(DATEDIFF(second,backup_start_date,backup_finish_date)) END AS log_time_seconds,
+        SUM(backup_size) AS log_file_size,COUNT(*) AS log_backups
+    FROM LogIntervals WHERE PriorMaxLastLSN IS NULL OR last_lsn>PriorMaxLastLSN
+    GROUP BY id
+)
+                                UPDATE #RTORecoveryPoints
 								    SET log_time_seconds = lt.log_time_seconds
 								    , log_file_size_mb = lt.log_file_size / 1048576.0
 								    , log_backups = lt.log_backups
@@ -593,6 +948,18 @@ RAISERROR('Get time & size totals for logs', 0, 1) WITH NOWAIT;
 		PRINT @StringToExecute;
 
 	EXEC sys.sp_executesql @StringToExecute;
+
+/* Do not publish a worst-case estimate from an incomplete log chain. */
+INSERT #RTOExcluded
+SELECT DISTINCT rp.database_name,rp.database_guid,N'Backup history has a gap in the required log LSN coverage.'
+FROM #RTORecoveryPoints rp
+WHERE rp.log_last_lsn IS NOT NULL AND rp.log_time_seconds IS NULL
+  AND NOT EXISTS(SELECT 1 FROM #RTOExcluded x WHERE x.database_name=rp.database_name AND x.database_guid=rp.database_guid);
+INSERT #Warnings(CheckId,Priority,DatabaseName,Finding,Warning)
+SELECT 15,50,x.database_name,N'RTO estimate unavailable',x.Reason FROM #RTOExcluded x
+WHERE NOT EXISTS(SELECT 1 FROM #Warnings w WHERE w.CheckId=15 AND w.DatabaseName=x.database_name);
+DELETE rp FROM #RTORecoveryPoints rp
+JOIN #RTOExcluded x ON x.database_name=rp.database_name AND x.database_guid=rp.database_guid;
 
 RAISERROR('Gathering RTO worst cases', 0, 1) WITH NOWAIT;
 
@@ -616,18 +983,18 @@ RAISERROR('Gathering RTO worst cases', 0, 1) WITH NOWAIT;
                                                                     /* Fulls */
                                                                     (CASE WHEN @RestoreSpeedFullMBps IS NULL 
 																	   THEN wc.full_time_seconds / 60.0
-																	   ELSE @RestoreSpeedFullMBps / wc.full_file_size_mb
+																	   ELSE wc.full_file_size_mb / @RestoreSpeedFullMBps / 60.0
 																	   END)
 
                                                                     /* Diffs, which might not have been taken */
                                                                     + (CASE WHEN @RestoreSpeedDiffMBps IS NOT NULL AND wc.diff_file_size_mb IS NOT NULL
-                                                                        THEN @RestoreSpeedDiffMBps / wc.diff_file_size_mb
+                                                                        THEN wc.diff_file_size_mb / @RestoreSpeedDiffMBps / 60.0
                                                                         ELSE COALESCE(wc.diff_time_seconds,0) / 60.0
                                                                         END)
 
                                                                     /* Logs, which might not have been taken */
                                                                     + (CASE WHEN @RestoreSpeedLogMBps IS NOT NULL AND wc.log_file_size_mb IS NOT NULL
-                                                                        THEN @RestoreSpeedLogMBps / wc.log_file_size_mb
+                                                                        THEN wc.log_file_size_mb / @RestoreSpeedLogMBps / 60.0
                                                                         ELSE COALESCE(wc.log_time_seconds,0) / 60.0
                                                                         END)
 								        , RTOWorstCaseBackupFileSizeMB = wc.rto_worst_case_size_mb
@@ -912,6 +1279,7 @@ RAISERROR('Returning data', 0, 1) WITH NOWAIT;
 		WHERE r.LastBackupRecoveryModel IS NOT NULL
 		ORDER BY r.DatabaseName
 
+
 RAISERROR('Rules analysis starting', 0, 1) WITH NOWAIT;
 
 /*Looking for out of band backups by finding most common backup operator user_name and noting backups taken by other user_names*/
@@ -1067,7 +1435,7 @@ RAISERROR('Rules analysis starting', 0, 1) WITH NOWAIT;
 
 		INSERT #Warnings ( CheckId, Priority, DatabaseName, Finding, Warning )
 		EXEC sys.sp_executesql @StringToExecute, N'@StartTime DATETIME2', @StartTime;
-	
+
 	/*Damaged is a Black Flag album. You don''t want your backups to be like a Black Flag album. */
 
 	SET @StringToExecute = N'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;' + @crlf;
@@ -1145,20 +1513,20 @@ IF @ProductVersionMajor >= 12
 	SET @StringToExecute =N'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;' + @crlf;
 
 	SET @StringToExecute += N';WITH RecoveryHistory AS (
-	    	SELECT b.database_name, b.recovery_model,
-	    		LAG(b.recovery_model) OVER (PARTITION BY b.database_name ORDER BY b.backup_finish_date, b.backup_set_id) AS prev_recovery_model
-	    	FROM ' + QUOTENAME(@MSDBName) + '.dbo.backupset AS b
-	    	WHERE b.recovery_model <> ''BULK-LOGGED''
-	    )
-	    SELECT
-	    	11 AS CheckId,
-	    	10 AS [Priority],
-	    	database_name AS [Database Name],
-	    	''Recovery model switched'' AS [Finding],
-	    	''The database '' + QUOTENAME(database_name) + '' has switched between the FULL and SIMPLE recovery models '' + CONVERT(VARCHAR(10), SUM(CASE WHEN prev_recovery_model IS NOT NULL AND recovery_model <> prev_recovery_model THEN 1 ELSE 0 END)) + '' times. This breaks the log chain and is generally a bad idea.'' AS [Warning]
-	    FROM RecoveryHistory
-	    GROUP BY database_name
-	    HAVING SUM(CASE WHEN prev_recovery_model IS NOT NULL AND recovery_model <> prev_recovery_model THEN 1 ELSE 0 END) > 0;' + @crlf;
+		SELECT b.database_name, b.recovery_model,
+			LAG(b.recovery_model) OVER (PARTITION BY b.database_name ORDER BY b.backup_finish_date, b.backup_set_id) AS prev_recovery_model
+		FROM ' + QUOTENAME(@MSDBName) + '.dbo.backupset AS b
+		WHERE b.recovery_model <> ''BULK-LOGGED''
+	)
+	SELECT
+		11 AS CheckId,
+		10 AS [Priority],
+		database_name AS [Database Name],
+		''Recovery model switched'' AS [Finding],
+		''The database '' + QUOTENAME(database_name) + '' has switched between the FULL and SIMPLE recovery models '' + CONVERT(VARCHAR(10), SUM(CASE WHEN prev_recovery_model IS NOT NULL AND recovery_model <> prev_recovery_model THEN 1 ELSE 0 END)) + '' times. This breaks the log chain and is generally a bad idea.'' AS [Warning]
+	FROM RecoveryHistory
+	GROUP BY database_name
+	HAVING SUM(CASE WHEN prev_recovery_model IS NOT NULL AND recovery_model <> prev_recovery_model THEN 1 ELSE 0 END) > 0;' + @crlf;
 
 	IF @Debug = 1
 		PRINT @StringToExecute;
@@ -1187,32 +1555,32 @@ IF @ProductVersionMajor >= 12
 		INSERT #Warnings ( CheckId, Priority, DatabaseName, Finding, Warning )
 		EXEC sys.sp_executesql @StringToExecute, N'@StartTime DATETIME2', @StartTime;
 
-	/*Looking for backups directed at the NUL device.*/
+	/*Looking for backups directed at a discard device.*/
 	SET @StringToExecute =N'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;' + @crlf;
 
 	SET @StringToExecute += N'SELECT 
 		14 AS CheckId,
 		20 AS [Priority],
 		bs.database_name AS [Database Name],
-		''Backup to NUL device'' AS [Finding],
-		''The database '' + QUOTENAME(bs.database_name) + '' has had '' + CONVERT(VARCHAR(10), COUNT(*)) + '' backups to the NUL device, the latest one being on ''+
+		''Backup to discard device'' AS [Finding],
+		''The database '' + QUOTENAME(bs.database_name) + '' has had '' + CONVERT(VARCHAR(10), COUNT(*)) + '' backups to a discard device, the latest one being on ''+
 		CONVERT(NVARCHAR(25),MAX(bs.backup_finish_date),120)+''. These backups do not exist.'' AS [Warning]
 	FROM   ' + QUOTENAME(@MSDBName) + '.dbo.backupset AS bs
-	INNER JOIN ' + QUOTENAME(@MSDBName) + '.dbo.backupmediafamily bmf ON bs.media_set_id = bmf.media_set_id
-	WHERE UPPER(bmf.physical_device_name)= N''NUL''
+	INNER JOIN #RTODiscardMedia bmf ON bs.backup_set_id = bmf.backup_set_id
+	WHERE 1=1
 	AND (bs.is_copy_only = 1 OR bs.recovery_model = N''SIMPLE'')
 	AND bs.backup_finish_date >= @StartTime
 	GROUP BY bs.database_name' + @crlf;
-	SET @StringToExecute += N'UNION' + @crlf + N'SELECT 
+	SET @StringToExecute += N'UNION ALL' + @crlf + N'SELECT
 		14 AS CheckId,
 		10 AS [Priority],
 		bs.database_name AS [Database Name],
-		''Backup to NUL device without COPY_ONLY'' AS [Finding],
-		''The database '' + QUOTENAME(bs.database_name) + '' is not in SIMPLE recovery model and has had '' + CONVERT(VARCHAR(10), COUNT(*)) + '' backups to the NUL device, the latest one being on ''+
+		''Backup to discard device without COPY_ONLY'' AS [Finding],
+		''The database '' + QUOTENAME(bs.database_name) + '' is not in SIMPLE recovery model and has had '' + CONVERT(VARCHAR(10), COUNT(*)) + '' backups to a discard device, the latest one being on ''+
 		CONVERT(NVARCHAR(25),MAX(bs.backup_finish_date),120)+''. These backups do not exist and they might mess up your current backup chain.'' AS [Warning]
 	FROM   ' + QUOTENAME(@MSDBName) + '.dbo.backupset AS bs
-	INNER JOIN ' + QUOTENAME(@MSDBName) + '.dbo.backupmediafamily bmf ON bs.media_set_id = bmf.media_set_id
-	WHERE UPPER(bmf.physical_device_name)= N''NUL''
+	INNER JOIN #RTODiscardMedia bmf ON bs.backup_set_id = bmf.backup_set_id
+	WHERE 1=1
 	AND bs.is_copy_only = 0 AND bs.recovery_model <> N''SIMPLE''
 	AND bs.backup_finish_date >= @StartTime
 	GROUP BY bs.database_name' + @crlf;
@@ -1266,7 +1634,7 @@ FROM #Warnings AS w
 WHERE w.CheckId <> 2147483647
 ORDER BY w.Priority, w.CheckId;
 
-DROP TABLE #Backups, #Warnings, #Recoverability, #RTORecoveryPoints
+DROP TABLE #Backups, #Warnings, #Recoverability, #RTORecoveryPoints, #RTOExcluded, #RTOBackupSets, #RTODiscardMedia, #RTOKnownMedia
 
 
 RETURN;
@@ -1529,6 +1897,38 @@ END
 		END
 
 
+        /* Preserve distributed-DML-only listeners when remote RPC is disabled. */
+        DECLARE @PushMediaFacts bit=1;
+        IF @WriteBackupsToListenerName<>@@SERVERNAME
+           AND EXISTS(SELECT 1 FROM sys.servers WHERE name=@WriteBackupsToListenerName AND is_rpc_out_enabled=0)
+        BEGIN
+            SET @StringToExecute=N'SELECT @Available=CASE WHEN COUNT(*)=2 THEN 1 ELSE 0 END
+              FROM '+QUOTENAME(@WriteBackupsToListenerName)+N'.'+QUOTENAME(@WriteBackupsToDatabaseName)+N'.sys.columns c
+              JOIN '+QUOTENAME(@WriteBackupsToListenerName)+N'.'+QUOTENAME(@WriteBackupsToDatabaseName)+N'.sys.tables t ON c.object_id=t.object_id
+              JOIN '+QUOTENAME(@WriteBackupsToListenerName)+N'.'+QUOTENAME(@WriteBackupsToDatabaseName)+N'.sys.schemas s ON t.schema_id=s.schema_id
+              WHERE s.name=N''dbo'' AND t.name=N''backupset'' AND c.name IN(N''frk_media_is_usable'',N''frk_media_has_discard'');';
+            EXEC sys.sp_executesql @StringToExecute,N'@Available bit OUTPUT',@Available=@PushMediaFacts OUTPUT;
+            IF @PushMediaFacts=0
+                RAISERROR('History push continues without media facts. Add nullable bit columns frk_media_is_usable and frk_media_has_discard to the destination dbo.backupset to enable centralized RTO metadata.',0,1) WITH NOWAIT;
+        END
+        ELSE
+        BEGIN
+        /* Add source-validated media facts to both new and existing destinations. */
+        SET @StringToExecute=N'USE '+QUOTENAME(@WriteBackupsToDatabaseName)+N';
+          IF COL_LENGTH(N''dbo.backupset'',N''frk_media_is_usable'') IS NULL
+            ALTER TABLE dbo.backupset ADD frk_media_is_usable bit NULL;
+          IF COL_LENGTH(N''dbo.backupset'',N''frk_media_has_discard'') IS NULL
+            ALTER TABLE dbo.backupset ADD frk_media_has_discard bit NULL;';
+        IF @WriteBackupsToListenerName=@@SERVERNAME
+            EXEC sys.sp_executesql @StringToExecute;
+        ELSE
+        BEGIN
+            SET @InnerStringToExecute=N'EXEC(N'''+REPLACE(@StringToExecute,N'''',N'''''')+N''') AT '+QUOTENAME(@WriteBackupsToListenerName)+N';';
+            EXEC sys.sp_executesql @InnerStringToExecute;
+        END;
+
+        END;
+
 		RAISERROR('Beginning inserts', 0, 1) WITH NOWAIT;
 		RAISERROR(@crlf, 0, 1) WITH NOWAIT;
 
@@ -1591,7 +1991,8 @@ END
 		SET @StringToExecute += N'INSERT ' + QUOTENAME(@WriteBackupsToListenerName) + N'.' + QUOTENAME(@WriteBackupsToDatabaseName) + N'.dbo.backupset
 									' 
 		SET @StringToExecute += N' (database_name, database_guid, backup_set_uuid, type, backup_size, backup_start_date, backup_finish_date, media_set_id, time_zone, 
-									compressed_backup_size, recovery_model, server_name, machine_name, first_lsn, last_lsn, user_name, compatibility_level, 
+									compressed_backup_size, recovery_model, server_name, machine_name, first_lsn, last_lsn, user_name, compatibility_level,
+                                    first_family_number, last_family_number, first_recovery_fork_guid, last_recovery_fork_guid, fork_point_lsn, differential_base_lsn, differential_base_guid, is_copy_only,
 									is_password_protected, is_snapshot, is_readonly, is_single_user, has_backup_checksums, is_damaged, ' + CASE WHEN @ProductVersionMajor >= 12 
 																																				THEN + N'encryptor_type, has_bulk_logged_data)' + @crlf
 																																				ELSE + N'has_bulk_logged_data)' + @crlf
@@ -1599,7 +2000,8 @@ END
 		
 		SET @StringToExecute +=N'
 									SELECT database_name, database_guid, backup_set_uuid, type, backup_size, backup_start_date, backup_finish_date, media_set_id, time_zone, 
-									compressed_backup_size, recovery_model, server_name, machine_name, first_lsn, last_lsn, user_name, compatibility_level, 
+									compressed_backup_size, recovery_model, server_name, machine_name, first_lsn, last_lsn, user_name, compatibility_level,
+                                    first_family_number, last_family_number, first_recovery_fork_guid, last_recovery_fork_guid, fork_point_lsn, differential_base_lsn, differential_base_guid, is_copy_only,
 									is_password_protected, is_snapshot, is_readonly, is_single_user, has_backup_checksums, is_damaged, ' + CASE WHEN @ProductVersionMajor >= 12 
 																																				THEN + N'encryptor_type, has_bulk_logged_data' + @crlf
 																																				ELSE + N'has_bulk_logged_data' + @crlf
@@ -1642,6 +2044,36 @@ END
 		PRINT @StringToExecute;
 
 	EXEC sp_executesql @StringToExecute, N'@i_WriteBackupsLastHours INT', @i_WriteBackupsLastHours = @WriteBackupsLastHours;
+
+    IF @PushMediaFacts=1
+    BEGIN
+    /* Refresh media facts for the push window and retained full anchors.
+       Recompute existing values so corrected source metadata is reflected; missing
+       source rows are left unchanged. Widen @WriteBackupsLastHours for older logs.
+       Evaluate media on the source, never by joining unqualified central media IDs. */
+    SET @StringToExecute=N'UPDATE h SET
+      frk_media_is_usable=f.frk_media_is_usable,frk_media_has_discard=f.frk_media_has_discard,
+      first_family_number=b.first_family_number,last_family_number=b.last_family_number,
+      first_recovery_fork_guid=b.first_recovery_fork_guid,last_recovery_fork_guid=b.last_recovery_fork_guid,
+      fork_point_lsn=b.fork_point_lsn,differential_base_lsn=b.differential_base_lsn,
+      differential_base_guid=b.differential_base_guid,is_copy_only=b.is_copy_only
+    FROM '+QUOTENAME(@WriteBackupsToListenerName)+N'.'+QUOTENAME(@WriteBackupsToDatabaseName)+N'.dbo.backupset h
+    JOIN msdb.dbo.backupset b ON b.backup_set_uuid=h.backup_set_uuid
+    CROSS APPLY (SELECT
+      frk_media_is_usable=CASE WHEN b.first_family_number>0 AND b.last_family_number>=b.first_family_number
+        AND (SELECT COUNT(DISTINCT m.family_sequence_number) FROM msdb.dbo.backupmediafamily m
+             WHERE m.media_set_id=b.media_set_id
+               AND m.family_sequence_number BETWEEN b.first_family_number AND b.last_family_number
+               AND m.physical_device_name IS NOT NULL AND UPPER(m.physical_device_name)<>N''NUL''
+               AND m.physical_device_name<>N''/dev/null'')=b.last_family_number-b.first_family_number+1 THEN 1 ELSE 0 END,
+      frk_media_has_discard=CASE WHEN EXISTS(SELECT 1 FROM msdb.dbo.backupmediafamily m WHERE m.media_set_id=b.media_set_id
+          AND (UPPER(m.physical_device_name)=N''NUL'' OR m.physical_device_name=N''/dev/null'')) THEN 1 ELSE 0 END) f
+    WHERE (b.backup_start_date>=DATEADD(hour,@Hours,SYSDATETIME()) OR b.type=''D'')
+      AND EXISTS(SELECT f.frk_media_is_usable,f.frk_media_has_discard,b.first_family_number,b.last_family_number,b.first_recovery_fork_guid,b.last_recovery_fork_guid,b.fork_point_lsn,b.differential_base_lsn,b.differential_base_guid,b.is_copy_only
+                 EXCEPT SELECT h.frk_media_is_usable,h.frk_media_has_discard,h.first_family_number,h.last_family_number,h.first_recovery_fork_guid,h.last_recovery_fork_guid,h.fork_point_lsn,h.differential_base_lsn,h.differential_base_guid,h.is_copy_only);';
+    EXEC sys.sp_executesql @StringToExecute,N'@Hours int',@Hours=@WriteBackupsLastHours;
+    END;
+
 
 END;
 

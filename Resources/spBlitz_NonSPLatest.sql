@@ -86,7 +86,7 @@ without the GO at the end and with minor column order marked with "changes for P
 	SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 	
 
-	SELECT @Version = '8.30', @VersionDate = '20260313';
+	SELECT @Version = '8.35', @VersionDate = '20261114';
 	SET @OutputType = UPPER(@OutputType);
 
     IF(@VersionCheckMode = 1)
@@ -108,7 +108,7 @@ without the GO at the end and with minor column order marked with "changes for P
 	the findings, contribute your own code, and more.
 
 	Known limitations of this version:
-	 - Only Microsoft-supported versions of SQL Server. Sorry, 2005 and 2000.
+	 - Only Microsoft-supported versions of SQL Server. Sorry, 2014 and older.
 	 - If a database name has a question mark in it, some tests will fail. Gotta
 	   love that unsupported sp_MSforeachdb.
 	 - If you have offline databases, sp_Blitz fails the first time you run it,
@@ -207,6 +207,13 @@ without the GO at the end and with minor column order marked with "changes for P
 			,@TraceFileIssue bit
 			-- Flag for Windows OS to help with Linux support
 			,@IsWindowsOperatingSystem BIT
+			-- Flag for Azure SQL Database (EngineEdition 5) - used to skip incompatible checks and guard email / linked-server output paths
+			,@IsAzureSQLDB BIT
+			/* Helpers for cross-database checks that have to be executed dynamically
+			   so that Azure SQL DB can compile this module at all. Issue #4040. */
+			,@CrossDBExists BIT
+			,@CrossDBCount INT
+			,@CrossDBDate DATETIME
 			,@DaysUptime NUMERIC(23,2)
             /* For First Responder Kit consistency check:*/
             ,@spBlitzFullName                VARCHAR(1024)
@@ -245,9 +252,8 @@ without the GO at the end and with minor column order marked with "changes for P
 			,@SkipXPFixedDrives bit = 0
 			,@SkipXPCMDShell bit = 0
 			,@SkipMaster bit = 0
-			,@SkipMSDB_objs bit = 0
-            ,@SkipMSDB_jobs bit = 0
-			,@SkipModel bit = 0
+            ,@PermissionObjectName NVARCHAR(776)
+            ,@PermissionColumnList NVARCHAR(1000)
 			,@SkipTempDB bit = 0
 			,@SkipValidateLogins bit = 0
       ,@SkipGetAlertInfo bit = 0
@@ -268,17 +274,25 @@ without the GO at the end and with minor column order marked with "changes for P
             SELECT
                 database_name =
 				    DB_NAME(d.database_id),
-                fmp.permission_name
+                permission_name = N'SELECT'
             FROM sys.databases AS d
-            CROSS APPLY fn_my_permissions(d.name, 'DATABASE') AS fmp
-            WHERE fmp.permission_name = N'SELECT'; /*Databases where we don't have read permissions*/
+            /* fn_my_permissions evaluates DATABASE permissions in the current database.
+               HAS_PERMS_BY_NAME can evaluate the named database from here. #4194 */
+            WHERE HAS_PERMS_BY_NAME(d.name, N'DATABASE', N'SELECT') = 1;
+
+            DECLARE @CheckReadPermissions TABLE
+            (
+                CheckID INT NOT NULL,
+                ObjectName NVARCHAR(776) NOT NULL,
+                ColumnList NVARCHAR(1000) NOT NULL,
+                CanSelect BIT NOT NULL DEFAULT (0)
+            );
             
             /* End of declarations for First Responder Kit consistency check:*/
         ;
 
         /* Create temp table for check 73 */
-        IF OBJECT_ID('tempdb..#AlertInfo') IS NOT NULL
-			EXEC sp_executesql N'DROP TABLE #AlertInfo;';
+        IF OBJECT_ID('tempdb..#AlertInfo') IS NOT NULL DROP TABLE #AlertInfo;
 
         CREATE TABLE #AlertInfo
 		(
@@ -294,9 +308,8 @@ without the GO at the end and with minor column order marked with "changes for P
 		);
 
 		/* Create temp table for check 2301 */
-		IF OBJECT_ID('tempdb..#InvalidLogins') IS NOT NULL
-			EXEC sp_executesql N'DROP TABLE #InvalidLogins;';
-								 
+		IF OBJECT_ID('tempdb..#InvalidLogins') IS NOT NULL DROP TABLE #InvalidLogins;
+
 		CREATE TABLE #InvalidLogins
 		(
 			LoginSID    varbinary(85),
@@ -393,99 +406,87 @@ without the GO at the end and with minor column order marked with "changes for P
 			    SET @SkipGetAlertInfo = 1;
 			END; /*Need execute on sp_MSgetalertinfo*/
 
-			IF ISNULL(@SkipModel, 0) != 1 /*If @SkipModel hasn't been set to 1 by the caller*/
-			BEGIN
-				IF EXISTS
-            	(
-            	    SELECT 1/0
-            	    FROM @db_perms
-            	    WHERE database_name = N'model'
-            	)
-            	BEGIN
-            	    BEGIN TRY
-            	        IF EXISTS
-            	        (
-            	            SELECT 1/0
-            	            FROM model.sys.objects
-            	        )
-            	        BEGIN
-                            SET @SkipModel = 0; /*We have read permissions in the model database, and can view the objects*/
-            	        END;
-            	    END TRY
-            	    BEGIN CATCH
-            	        SET @SkipModel = 1; /*We have read permissions in the model database ... oh wait we got tricked, we can't view the objects*/
-            	    END CATCH;
-            	END;
-            	ELSE
-            	BEGIN
-            	    SET @SkipModel = 1; /*We don't have read permissions in the model database*/
-            	END;
-			END;
+            /* These checks read specific objects, so database-wide SELECT is not
+               a prerequisite. Keep each check disabled until all of its reads succeed.
+               Probe empty tables too: the presence of rows is not a permission test. */
+            INSERT @CheckReadPermissions (CheckID, ObjectName, ColumnList)
+            VALUES
+                (28, N'[msdb].[sys].[tables]', N'name, create_date, is_ms_shipped'),
+                (29, N'[model].[sys].[tables]', N'name, create_date, is_ms_shipped'),
+                (6, N'[msdb].[dbo].[sysjobs]', N'name, enabled, owner_sid'),
+                (57, N'[msdb].[dbo].[sysjobs]', N'job_id, name'),
+                (57, N'[msdb].[dbo].[sysjobschedules]', N'schedule_id, job_id'),
+                (57, N'[msdb].[dbo].[sysschedules]', N'schedule_id, freq_type, enabled'),
+                (79, N'[msdb].[dbo].[sysjobs]', N'job_id, name, enabled'),
+                (79, N'[msdb].[dbo].[sysjobsteps]', N'job_id, step_id, step_name, command'),
+                (79, N'[msdb].[dbo].[sysjobschedules]', N'job_id, schedule_id'),
+                (79, N'[msdb].[dbo].[sysschedules]', N'schedule_id, enabled, name'),
+                (79, N'[msdb].[dbo].[sysjobhistory]', N'job_id, step_id, run_date, run_time'),
+                (94, N'[msdb].[dbo].[sysjobs]', N'job_id, name, enabled, notify_email_operator_id, notify_netsend_operator_id, notify_page_operator_id, category_id'),
+                (94, N'[msdb].[dbo].[sysjobhistory]', N'instance_id, job_id, run_status, step_id, run_date, run_time'),
+                (123, N'[msdb].[dbo].[sysjobactivity]', N'start_execution_date'),
+                (180, N'[msdb].[dbo].[sysssispackages]', N'name, id, packagedata, packagetype'),
+                (180, N'[msdb].[dbo].[sysmaintplan_subplans]', N'plan_id, job_id'),
+                (180, N'[msdb].[dbo].[sysjobs]', N'job_id, enabled'),
+                (180, N'[msdb].[dbo].[sysjobsteps]', N'job_id, step_id'),
+                (180, N'[msdb].[dbo].[sysjobschedules]', N'job_id, schedule_id'),
+                (180, N'[msdb].[dbo].[sysschedules]', N'schedule_id, enabled, name'),
+                (180, N'[msdb].[dbo].[sysjobhistory]', N'job_id, step_id, run_date, run_time'),
+                (181, N'[msdb].[dbo].[sysssispackages]', N'name, packagedata, packagetype'),
+                (30, N'[msdb].[dbo].[sysalerts]', N'severity'),
+                (59, N'[msdb].[dbo].[sysalerts]', N'enabled, has_notification, job_id'),
+                (61, N'[msdb].[dbo].[sysalerts]', N'severity'),
+                (96, N'[msdb].[dbo].[sysalerts]', N'message_id'),
+                (98, N'[msdb].[dbo].[sysalerts]', N'name, enabled'),
+                (219, N'[msdb].[dbo].[sysalerts]', N'name, enabled, include_event_description'),
+                (31, N'[msdb].[dbo].[sysoperators]', N'enabled');
 
-			IF ISNULL(@SkipMSDB_objs, 0) != 1 /*If @SkipMSDB_objs hasn't been set to 1 by the caller*/
-			BEGIN
-				IF EXISTS
-				(
-					SELECT	1/0
-            	    FROM	@db_perms
-            	    WHERE	database_name = N'msdb'
-				)
-				BEGIN
-					BEGIN TRY
-						IF EXISTS
-						(
-            	            SELECT	1/0
-            	            FROM	msdb.sys.objects
-						)
-						BEGIN
-							SET @SkipMSDB_objs = 0; /*We have read permissions in the msdb database, and can view the objects*/
-						END;
-					END TRY
-					BEGIN CATCH
-						SET @SkipMSDB_objs = 1; /*We have read permissions in the msdb database ... oh wait we got tricked, we can't view the objects*/
-					END CATCH;
-				END;
-				ELSE
-				BEGIN
-					SET @SkipMSDB_objs = 1; /*We don't have read permissions in the msdb database*/
-				END;
-			END;
+            /* Cross-database names stay dynamic for Azure SQL DB compilation. #4040 */
+            IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5
+            BEGIN
+                DECLARE CheckReadPermissionsCursor CURSOR LOCAL FAST_FORWARD FOR
+                    SELECT DISTINCT ObjectName, ColumnList
+                    FROM @CheckReadPermissions;
 
-            IF ISNULL(@SkipMSDB_jobs, 0) != 1 /*If @SkipMSDB_jobs hasn't been set to 1 by the caller*/
-			BEGIN
-				IF EXISTS
-				(
-					SELECT	1/0
-            	    FROM	@db_perms
-            	    WHERE	database_name = N'msdb'
-				)
-				BEGIN
-					BEGIN TRY
-						IF EXISTS
-						(
-            	            SELECT	1/0
-            	            FROM	msdb.dbo.sysjobs
-						)
-						BEGIN
-							SET @SkipMSDB_jobs = 0; /*We have read permissions in the msdb database, and can view the objects*/
-						END;
-					END TRY
-					BEGIN CATCH
-						SET @SkipMSDB_jobs = 1; /*We have read permissions in the msdb database ... oh wait we got tricked, we can't view the objects*/
-					END CATCH;
-				END;
-				ELSE
-				BEGIN
-					SET @SkipMSDB_jobs = 1; /*We don't have read permissions in the msdb database*/
-				END;
-			END;
+                OPEN CheckReadPermissionsCursor;
+                FETCH NEXT FROM CheckReadPermissionsCursor INTO @PermissionObjectName, @PermissionColumnList;
+
+                WHILE @@FETCH_STATUS = 0
+                BEGIN
+                    BEGIN TRY
+                        /* SELECT INTO consumes the projection without returning a result set.
+                           Its dynamic-scope temp table is dropped when the batch ends.
+                           Name every required column so column grants and DENYs count. */
+                        SET @StringToExecute = N'SELECT TOP (0) ' + @PermissionColumnList
+                            + N' INTO #BlitzPermissionProbe FROM ' + @PermissionObjectName + N';';
+                        EXEC sys.sp_executesql @StringToExecute;
+
+                        UPDATE @CheckReadPermissions
+                        SET CanSelect = 1
+                        WHERE ObjectName = @PermissionObjectName
+                          AND ColumnList = @PermissionColumnList;
+                    END TRY
+                    BEGIN CATCH
+                        /* Leave checks requiring this object disabled on a failed read. */
+                        UPDATE @CheckReadPermissions
+                        SET CanSelect = 0
+                        WHERE ObjectName = @PermissionObjectName
+                          AND ColumnList = @PermissionColumnList;
+                    END CATCH;
+
+                    FETCH NEXT FROM CheckReadPermissionsCursor INTO @PermissionObjectName, @PermissionColumnList;
+                END;
+
+                CLOSE CheckReadPermissionsCursor;
+                DEALLOCATE CheckReadPermissionsCursor;
+            END;
 		END;
 
 		SET @crlf = NCHAR(13) + NCHAR(10);
 		SET @ResultText = 'sp_Blitz Results: ' + @crlf;
 
 		/* Last startup */
-		SELECT @DaysUptime = CAST(DATEDIFF(HOUR, create_date, GETDATE()) / 24. AS NUMERIC(23, 2))
+		SELECT @DaysUptime = CAST(DATEDIFF(HOUR, create_date, (CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE GETDATE() END)) / 24. AS NUMERIC(23, 2))
 		FROM   sys.databases
 		WHERE  database_id = 2;
 		
@@ -524,8 +525,7 @@ without the GO at the end and with minor column order marked with "changes for P
 		checks, we insert data into this table, and we manually put in the CheckID.
 		For a list of checks, visit http://FirstResponderKit.org.
 		*/
-		IF OBJECT_ID('tempdb..#BlitzResults') IS NOT NULL
-			DROP TABLE #BlitzResults;
+		IF OBJECT_ID('tempdb..#BlitzResults') IS NOT NULL DROP TABLE #BlitzResults;
 		CREATE TABLE #BlitzResults
 			(
 			  ID INT IDENTITY(1, 1) ,
@@ -540,8 +540,7 @@ without the GO at the end and with minor column order marked with "changes for P
 			  QueryPlanFiltered [NVARCHAR](MAX) NULL
 			);
 
-		IF OBJECT_ID('tempdb..#TemporaryDatabaseResults') IS NOT NULL
-			DROP TABLE #TemporaryDatabaseResults;
+		IF OBJECT_ID('tempdb..#TemporaryDatabaseResults') IS NOT NULL DROP TABLE #TemporaryDatabaseResults;
 		CREATE TABLE #TemporaryDatabaseResults
 			(
 			  DatabaseName NVARCHAR(128) ,
@@ -550,10 +549,7 @@ without the GO at the end and with minor column order marked with "changes for P
 
         /* First Responder Kit consistency (temporary tables) */
         
-        IF(OBJECT_ID('tempdb..#FRKObjects') IS NOT NULL)
-        BEGIN
-            EXEC sp_executesql N'DROP TABLE #FRKObjects;';
-        END;    
+        IF OBJECT_ID('tempdb..#FRKObjects') IS NOT NULL DROP TABLE #FRKObjects;
 
         -- this one represents FRK objects
         CREATE TABLE #FRKObjects (
@@ -565,10 +561,7 @@ without the GO at the end and with minor column order marked with "changes for P
         );
         
         
-        IF(OBJECT_ID('tempdb..#StatementsToRun4FRKVersionCheck') IS NOT NULL)
-        BEGIN
-            EXEC sp_executesql N'DROP TABLE #StatementsToRun4FRKVersionCheck;';
-        END;
+        IF OBJECT_ID('tempdb..#StatementsToRun4FRKVersionCheck') IS NOT NULL DROP TABLE #StatementsToRun4FRKVersionCheck;
 
 
         -- This one will contain the statements to be executed
@@ -602,8 +595,7 @@ without the GO at the end and with minor column order marked with "changes for P
 		need to skip it.
 		*/
 		/* --TOURSTOP07-- */
-		IF OBJECT_ID('tempdb..#SkipChecks') IS NOT NULL
-			DROP TABLE #SkipChecks;
+		IF OBJECT_ID('tempdb..#SkipChecks') IS NOT NULL DROP TABLE #SkipChecks;
 		CREATE TABLE #SkipChecks
 			(
 			  DatabaseName NVARCHAR(128) ,
@@ -637,44 +629,11 @@ without the GO at the end and with minor column order marked with "changes for P
 			WHERE dp.database_name = DB_NAME(d.database_id)
 		);
 
-		/*Skip individual checks where we don't have permissions*/
-        INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
-        SELECT
-            v.*
-        FROM (VALUES(NULL, 29, NULL)) AS v (DatabaseName, CheckID, ServerName) /*Looks for user tables in model*/
-        WHERE @SkipModel = 1;
-
-		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
-		SELECT
-			v.*
-		FROM (VALUES(NULL,  28, NULL)) AS v (DatabaseName, CheckID, ServerName) /*Tables in the MSDB Database*/
-		WHERE @SkipMSDB_objs = 1;
-
-        INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
-		SELECT
-			v.*
-		FROM (VALUES
-					/*sysjobs checks*/
-					(NULL,   6, NULL), /*Jobs Owned By Users*/
-					(NULL,  57, NULL), /*SQL Agent Job Runs at Startup*/
-					(NULL,  79, NULL), /*Shrink Database Job*/
-					(NULL,  94, NULL), /*Agent Jobs Without Failure Emails*/
-					(NULL, 123, NULL), /*Agent Jobs Starting Simultaneously*/
-					(NULL, 180, NULL), /*Shrink Database Step In Maintenance Plan*/
-					(NULL, 181, NULL), /*Repetitive Maintenance Tasks*/
-					
-					/*sysalerts checks*/
-					(NULL,  30, NULL), /*Not All Alerts Configured*/
-					(NULL,  59, NULL), /*Alerts Configured without Follow Up*/
-                    (NULL,  61, NULL), /*No Alerts for Sev 19-25*/
-					(NULL,  96, NULL), /*No Alerts for Corruption*/
-					(NULL,  98, NULL), /*Alerts Disabled*/
-					(NULL, 219, NULL), /*Alerts Without Event Descriptions*/
-
-					/*sysoperators*/
-					(NULL,  31, NULL)  /*No Operators Configured/Enabled*/
-            ) AS v (DatabaseName, CheckID, ServerName)
-		WHERE @SkipMSDB_jobs = 1;
+        /* Skip only checks whose required object reads failed. #4194 */
+        INSERT #SkipChecks (CheckID)
+        SELECT DISTINCT CheckID
+        FROM @CheckReadPermissions
+        WHERE CanSelect = 0;
 
 		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
 		SELECT
@@ -703,7 +662,7 @@ without the GO at the end and with minor column order marked with "changes for P
 		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
 		SELECT
 		    v.*
-		FROM (VALUES(NULL, 211, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_regread*/
+		FROM (VALUES(NULL, 211, NULL), (NULL, 277, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_regread*/
 		WHERE @sa = 0;
 
 		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
@@ -774,6 +733,9 @@ without the GO at the end and with minor column order marked with "changes for P
 				SELECT @IsWindowsOperatingSystem = 1 ;
 			END;
 
+		-- Flag for Azure SQL Database - used to guard email and linked server output paths
+		SELECT @IsAzureSQLDB = CASE WHEN CONVERT(INT, SERVERPROPERTY('EngineEdition')) = 5 THEN 1 ELSE 0 END;
+
 
 			IF NOT EXISTS ( SELECT  1
 							FROM    #SkipChecks
@@ -823,13 +785,21 @@ without the GO at the end and with minor column order marked with "changes for P
 					'https://www.BrentOzar.com/blitz/' AS URL ,
 					'Since you have databases with compatibility_level < 90, we can''t run @CheckUserDatabaseObjects = 1. To find them: SELECT * FROM sys.databases WHERE compatibility_level < 90' AS Details;
 		END;
+		/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+		SET @CrossDBExists = 0;
+		IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+		BEGIN
+		EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS (SELECT * FROM master.sys.all_objects WHERE name IN (''rds_startup_tasks'', ''rds_help_revlogin'', ''rds_hexadecimal'', ''rds_failover_tracking'', ''rds_database_tracking'', ''rds_track_change''));',
+		    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+		END;
+
 
 		/* --TOURSTOP08-- */
 		/* If the server is Amazon RDS, skip checks that it doesn't allow */
 		IF LEFT(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(8000)), 8) = 'EC2AMAZ-'
 		   AND LEFT(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(8000)), 8) = 'EC2AMAZ-'
 		   AND db_id('rdsadmin') IS NOT NULL
-		   AND EXISTS(SELECT * FROM master.sys.all_objects WHERE name IN ('rds_startup_tasks', 'rds_help_revlogin', 'rds_hexadecimal', 'rds_failover_tracking', 'rds_database_tracking', 'rds_track_change'))
+		   AND (@CrossDBExists = 1)
 			BEGIN
 						INSERT INTO #SkipChecks (CheckID) VALUES (6); /* Security - Jobs Owned By Users per https://github.com/BrentOzarULTD/SQL-Server-First-Responder-Kit/issues/1919 */
 						INSERT INTO #SkipChecks (CheckID) VALUES (29); /* tables in model database created by users - not allowed */
@@ -849,6 +819,7 @@ without the GO at the end and with minor column order marked with "changes for P
 
 						INSERT INTO #SkipChecks (CheckID) VALUES (211); /* xp_regread not allowed - checking for power saving */
 						INSERT INTO #SkipChecks (CheckID) VALUES (212); /* xp_regread not allowed - checking for additional instances */
+						INSERT INTO #SkipChecks (CheckID) VALUES (277); /* xp_regread not allowed - checking for Virtualization-Based Security */
 						INSERT INTO #SkipChecks (CheckID) VALUES (2301); /* sp_validatelogins called by Invalid login defined with Windows Authentication */
 
 						-- Following are skipped due to limited permissions in msdb/SQLAgent in RDS
@@ -924,6 +895,7 @@ without the GO at the end and with minor column order marked with "changes for P
 						INSERT INTO #SkipChecks (CheckID) VALUES (192);  /* IFI can not be set for data files and is always used for log files in MI */
 						INSERT INTO #SkipChecks (CheckID) VALUES (199);  /* Default trace, details here: https://github.com/BrentOzarULTD/SQL-Server-First-Responder-Kit/issues/1481 */
 						INSERT INTO #SkipChecks (CheckID) VALUES (211);  /*Power Plan */
+						INSERT INTO #SkipChecks (CheckID) VALUES (277);  /* Virtualization-Based Security - xp_regread not available */
 						INSERT INTO #SkipChecks (CheckID, DatabaseName) VALUES (80, 'master');  /* Max file size set */
 						INSERT INTO #SkipChecks (CheckID, DatabaseName) VALUES (80, 'model');  /* Max file size set */
 						INSERT INTO #SkipChecks (CheckID, DatabaseName) VALUES (80, 'msdb');  /* Max file size set */
@@ -950,12 +922,132 @@ without the GO at the end and with minor column order marked with "changes for P
 					            'Managed Instance detected, so we skipped some checks that are not currently possible, relevant, or practical there.' AS Details;
             END; /* Azure Managed Instance skipped checks */
 
+		/* If the server is Azure SQL Database, skip checks that it doesn't allow */
+		IF @IsAzureSQLDB = 1
+			BEGIN
+						/* Backup / restore history and corruption tracking - msdb does not exist on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (1);   /* Full backups */
+						INSERT INTO #SkipChecks (CheckID) VALUES (2);   /* Log backups */
+						INSERT INTO #SkipChecks (CheckID) VALUES (4);   /* Full backup of user DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (5);   /* Log backup of user DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (18);  /* Backup to same drive */
+						INSERT INTO #SkipChecks (CheckID) VALUES (90);  /* Database Corruption Detected - reads msdb.dbo.suspect_pages */
+						INSERT INTO #SkipChecks (CheckID) VALUES (93);  /* Backup to same drive as data - joins msdb backup history with sys.master_files */
+						INSERT INTO #SkipChecks (CheckID) VALUES (177); /* Disabled Internal Monitoring Features - requires dm_server_registry access */
+						INSERT INTO #SkipChecks (CheckID) VALUES (186); /* MSDB Backup History Purged Too Frequently */
+
+						/* SQL Agent - no Agent on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (6);   /* Jobs Owned By Users */
+						INSERT INTO #SkipChecks (CheckID) VALUES (30);  /* Alerts not configured */
+						INSERT INTO #SkipChecks (CheckID) VALUES (31);  /* No enabled operators */
+						INSERT INTO #SkipChecks (CheckID) VALUES (57);  /* Agent Job Runs at Startup */
+						INSERT INTO #SkipChecks (CheckID) VALUES (59);  /* Alerts Configured without Follow Up */
+						INSERT INTO #SkipChecks (CheckID) VALUES (61);  /* Agent alerts for severity 19-25 */
+						INSERT INTO #SkipChecks (CheckID) VALUES (73);  /* No Failsafe Operator Configured */
+						INSERT INTO #SkipChecks (CheckID) VALUES (79);  /* Shrink Database Job */
+						INSERT INTO #SkipChecks (CheckID) VALUES (94);  /* Job failure without operator notification */
+						INSERT INTO #SkipChecks (CheckID) VALUES (96);  /* Agent alerts for corruption */
+						INSERT INTO #SkipChecks (CheckID) VALUES (98);  /* Disabled alerts */
+						INSERT INTO #SkipChecks (CheckID) VALUES (123); /* Agent Jobs Starting Simultaneously */
+						INSERT INTO #SkipChecks (CheckID) VALUES (180); /* Maintenance plans */
+						INSERT INTO #SkipChecks (CheckID) VALUES (181); /* Repetitive maintenance tasks */
+						INSERT INTO #SkipChecks (CheckID) VALUES (219); /* Alerts without event descriptions */
+
+						/* Cross-DB / system-DB access not permitted on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (29);   /* Tables in model database */
+						INSERT INTO #SkipChecks (CheckID) VALUES (55);   /* Database owner <> sa - queries master.sys */
+						INSERT INTO #SkipChecks (CheckID) VALUES (68);   /* Last good DBCC CHECKDB - DBCC DBINFO cross-DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (69);   /* High VLF count - DBCC LOGINFO cross-DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (71);   /* sysadmin in master.sys.syslogins */
+						INSERT INTO #SkipChecks (CheckID) VALUES (74);   /* Trace flags - DBCC TRACESTATUS */
+						INSERT INTO #SkipChecks (CheckID) VALUES (97);   /* Unusual SQL Server Edition */
+						INSERT INTO #SkipChecks (CheckID) VALUES (2301); /* sp_validatelogins */
+						INSERT INTO #SkipChecks (CheckID) VALUES (8);   /* sys.dm_server_audit_status is not available on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (11);  /* uses sys.server_triggers which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (34);  /* uses sys.dm_db_mirroring_auto_page_repair which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (37);  /* uses sys.master_files which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (49);  /* uses sys.linked_logins, sys.servers which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (51);  /* uses sys.dm_os_sys_memory which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (75);  /* uses sys.master_files which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (83);  /* uses sys.dm_server_services which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (89);  /* uses sys.dm_hadr_auto_page_repair which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (104); /* uses sys.server_permissions which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (106); /* uses sys.master_files, sys.traces which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (111); /* uses sys.database_mirroring which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (119); /* reads master.sys.certificates */
+						INSERT INTO #SkipChecks (CheckID) VALUES (148); /* uses sys.master_files which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (149); /* uses sys.fn_trace_gettable, sys.master_files which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (166); /* uses sys.dm_server_services, sys.xp_readerrorlog which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (174); /* uses sys.dm_os_buffer_pool_extension_configuration which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (175); /* sys.master_files is not available on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (176); /* uses sys.dm_xe_sessions which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (179); /* uses sys.dm_os_loaded_modules which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (184); /* uses sys.dm_os_cluster_nodes which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (187); /* uses sys.database_mirroring_endpoints, sys.dm_server_services which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (191); /* uses sys.master_files which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (213); /* SUSER_SNAME cannot be invoked with parameters on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (235); /* per-database command joins master.sys.databases, which Azure SQL DB forbids */
+						INSERT INTO #SkipChecks (CheckID) VALUES (256); /* reads master.sys.databases, which Azure SQL DB forbids */
+						INSERT INTO #SkipChecks (CheckID) VALUES (266); /* uses sys.servers which Azure SQL DB does not have */
+						INSERT INTO #SkipChecks (CheckID) VALUES (271); /* uses sys.master_files which Azure SQL DB does not have */
+
+						/* File layout / tempdb - cannot read tempdb or system DBs cross-DB from a user DB, and sys.master_files is unavailable */
+						INSERT INTO #SkipChecks (CheckID) VALUES (21);  /* Database encrypted - always true on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (24);  /* System DB on C drive */
+						INSERT INTO #SkipChecks (CheckID) VALUES (25);  /* TempDB on C Drive - reads sys.master_files */
+						INSERT INTO #SkipChecks (CheckID) VALUES (26);  /* User Databases on C Drive - reads sys.master_files */
+						INSERT INTO #SkipChecks (CheckID) VALUES (36);  /* Slow Storage Reads - joins sys.dm_io_virtual_file_stats with sys.master_files */
+						INSERT INTO #SkipChecks (CheckID) VALUES (40);  /* TempDB only one data file */
+						INSERT INTO #SkipChecks (CheckID) VALUES (41);  /* TempDB file size/growth mismatch */
+						INSERT INTO #SkipChecks (CheckID, DatabaseName) VALUES (80, 'master');  /* Max file size set */
+						INSERT INTO #SkipChecks (CheckID, DatabaseName) VALUES (80, 'model');   /* Max file size set */
+						INSERT INTO #SkipChecks (CheckID, DatabaseName) VALUES (80, 'msdb');    /* Max file size set */
+						INSERT INTO #SkipChecks (CheckID, DatabaseName) VALUES (80, 'tempdb');  /* Max file size set */
+						INSERT INTO #SkipChecks (CheckID) VALUES (172); /* TempDB files on C drive */
+
+						/* Server / OS / services - not addressable on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (50);  /* Max Server Memory - not user-configurable */
+						INSERT INTO #SkipChecks (CheckID) VALUES (92);  /* Drive space - xp_fixeddrives */
+						INSERT INTO #SkipChecks (CheckID) VALUES (100); /* Remote DAC */
+						INSERT INTO #SkipChecks (CheckID) VALUES (192); /* IFI - not applicable */
+						INSERT INTO #SkipChecks (CheckID) VALUES (193); /* xp_readerrorlog for IFI */
+						INSERT INTO #SkipChecks (CheckID) VALUES (199); /* Default trace */
+						INSERT INTO #SkipChecks (CheckID) VALUES (211); /* Power plan - xp_regread */
+						INSERT INTO #SkipChecks (CheckID) VALUES (212); /* Additional instances - xp_regread */
+						INSERT INTO #SkipChecks (CheckID) VALUES (277); /* Virtualization-Based Security - xp_regread */
+						INSERT INTO #SkipChecks (CheckID) VALUES (224); /* SSRS/SSAS/SSIS Installed */
+						INSERT INTO #SkipChecks (CheckID) VALUES (258); /* SQL Server service running as LocalSystem */
+						INSERT INTO #SkipChecks (CheckID) VALUES (259); /* Agent service running as LocalSystem */
+						INSERT INTO #SkipChecks (CheckID) VALUES (260); /* SQL Server service account in Administrators */
+						INSERT INTO #SkipChecks (CheckID) VALUES (261); /* Agent service account in Administrators */
+
+						/* Replication / mirroring / AGs / clustering - not applicable on Azure SQL DB */
+						INSERT INTO #SkipChecks (CheckID) VALUES (53);  /* Cluster Node - sys.dm_hadr_* DMVs unavailable */
+						INSERT INTO #SkipChecks (CheckID) VALUES (227); /* Database Mirroring */
+						INSERT INTO #SkipChecks (CheckID) VALUES (234); /* SQL Server Update May Fail - queries master.sys.master_files */
+						INSERT INTO #SkipChecks (CheckID) VALUES (268); /* AG Replica Falling Behind - sys.availability_* DMVs unavailable */
+
+			            INSERT  INTO #BlitzResults
+			            ( CheckID ,
+				            Priority ,
+				            FindingsGroup ,
+				            Finding ,
+				            URL ,
+				            Details
+			            )
+			            SELECT 223 AS CheckID ,
+					            0 AS Priority ,
+					            'Informational' AS FindingsGroup ,
+					            'Some Checks Skipped' AS Finding ,
+					            'https://learn.microsoft.com/en-us/azure/azure-sql/database/' AS URL ,
+					            'Azure SQL Database detected, so we skipped some checks that are not currently possible, relevant, or practical there.' AS Details;
+            END; /* Azure SQL Database skipped checks */
+
 		/*
 		That's the end of the SkipChecks stuff.
 		The next several tables are used by various checks later.
 		*/
-		IF OBJECT_ID('tempdb..#ConfigurationDefaults') IS NOT NULL
-			DROP TABLE #ConfigurationDefaults;
+		IF OBJECT_ID('tempdb..#ConfigurationDefaults') IS NOT NULL DROP TABLE #ConfigurationDefaults;
 		CREATE TABLE #ConfigurationDefaults
 			(
 			  name NVARCHAR(128) ,
@@ -963,17 +1055,15 @@ without the GO at the end and with minor column order marked with "changes for P
 			  CheckID INT
 			);
 
-        IF OBJECT_ID ('tempdb..#Recompile') IS NOT NULL
-            DROP TABLE #Recompile;
+        IF OBJECT_ID('tempdb..#Recompile') IS NOT NULL DROP TABLE #Recompile;
         CREATE TABLE #Recompile(
-            DBName varchar(200),
-            ProcName varchar(300),
+            DBName nvarchar(128),
+            ProcName nvarchar(128),
             RecompileFlag varchar(1),
-            SPSchema varchar(50)
+            SPSchema nvarchar(128)
         );
 
-		IF OBJECT_ID('tempdb..#DatabaseDefaults') IS NOT NULL
-			DROP TABLE #DatabaseDefaults;
+		IF OBJECT_ID('tempdb..#DatabaseDefaults') IS NOT NULL DROP TABLE #DatabaseDefaults;
 		CREATE TABLE #DatabaseDefaults
 			(
 				name NVARCHAR(128) ,
@@ -985,13 +1075,18 @@ without the GO at the end and with minor column order marked with "changes for P
 		        Details NVARCHAR(4000)
 			);
 
-		IF OBJECT_ID('tempdb..#DatabaseScopedConfigurationDefaults') IS NOT NULL
-			DROP TABLE #DatabaseScopedConfigurationDefaults;
+		IF OBJECT_ID('tempdb..#DatabaseScopedConfigurationDefaults') IS NOT NULL DROP TABLE #DatabaseScopedConfigurationDefaults;
 		CREATE TABLE #DatabaseScopedConfigurationDefaults
-			(ID INT IDENTITY(1,1), configuration_id INT, [name] NVARCHAR(60), default_value sql_variant, default_value_for_secondary sql_variant, CheckID INT, );
+			(
+			  ID INT IDENTITY(1,1),
+			  configuration_id INT,
+			  [name] NVARCHAR(60),
+			  default_value sql_variant,
+			  default_value_for_secondary sql_variant,
+			  CheckID INT
+			);
 
-		IF OBJECT_ID('tempdb..#DBCCs') IS NOT NULL
-			DROP TABLE #DBCCs;
+		IF OBJECT_ID('tempdb..#DBCCs') IS NOT NULL DROP TABLE #DBCCs;
 		CREATE TABLE #DBCCs
 			(
 			  ID INT IDENTITY(1, 1)
@@ -1003,9 +1098,8 @@ without the GO at the end and with minor column order marked with "changes for P
 			  DbName NVARCHAR(128) NULL
 			);
 
-		IF OBJECT_ID('tempdb..#LogInfo2012') IS NOT NULL
-			DROP TABLE #LogInfo2012;
-		CREATE TABLE #LogInfo2012
+		IF OBJECT_ID('tempdb..#LogInfo') IS NOT NULL DROP TABLE #LogInfo;
+		CREATE TABLE #LogInfo
 			(
 			  recoveryunitid INT ,
 			  FileID SMALLINT ,
@@ -1017,21 +1111,7 @@ without the GO at the end and with minor column order marked with "changes for P
 			  CreateLSN NUMERIC(38)
 			);
 
-		IF OBJECT_ID('tempdb..#LogInfo') IS NOT NULL
-			DROP TABLE #LogInfo;
-		CREATE TABLE #LogInfo
-			(
-			  FileID SMALLINT ,
-			  FileSize BIGINT ,
-			  StartOffset BIGINT ,
-			  FSeqNo BIGINT ,
-			  [Status] TINYINT ,
-			  Parity TINYINT ,
-			  CreateLSN NUMERIC(38)
-			);
-
-		IF OBJECT_ID('tempdb..#partdb') IS NOT NULL
-			DROP TABLE #partdb;
+		IF OBJECT_ID('tempdb..#partdb') IS NOT NULL DROP TABLE #partdb;
 		CREATE TABLE #partdb
 			(
 			  dbname NVARCHAR(128) ,
@@ -1039,8 +1119,7 @@ without the GO at the end and with minor column order marked with "changes for P
 			  type_desc NVARCHAR(128)
 			);
 
-		IF OBJECT_ID('tempdb..#TraceStatus') IS NOT NULL
-			DROP TABLE #TraceStatus;
+		IF OBJECT_ID('tempdb..#TraceStatus') IS NOT NULL DROP TABLE #TraceStatus;
 		CREATE TABLE #TraceStatus
 			(
 			  TraceFlag VARCHAR(10) ,
@@ -1049,8 +1128,7 @@ without the GO at the end and with minor column order marked with "changes for P
 			  Session BIT
 			);
 
-		IF OBJECT_ID('tempdb..#driveInfo') IS NOT NULL
-			DROP TABLE #driveInfo;
+		IF OBJECT_ID('tempdb..#driveInfo') IS NOT NULL DROP TABLE #driveInfo;
 		CREATE TABLE #driveInfo
 			(
 			  drive NVARCHAR(2),
@@ -1060,8 +1138,7 @@ without the GO at the end and with minor column order marked with "changes for P
               used_percent DECIMAL(18, 2)
 			);
 
-		IF OBJECT_ID('tempdb..#dm_exec_query_stats') IS NOT NULL
-			DROP TABLE #dm_exec_query_stats;
+		IF OBJECT_ID('tempdb..#dm_exec_query_stats') IS NOT NULL DROP TABLE #dm_exec_query_stats;
 		CREATE TABLE #dm_exec_query_stats
 			(
 			  [id] [int] NOT NULL
@@ -1108,8 +1185,7 @@ without the GO at the end and with minor column order marked with "changes for P
 											  NULL
 			);
 
-		IF OBJECT_ID('tempdb..#ErrorLog') IS NOT NULL
-			DROP TABLE #ErrorLog;
+		IF OBJECT_ID('tempdb..#ErrorLog') IS NOT NULL DROP TABLE #ErrorLog;
 		CREATE TABLE #ErrorLog
 			(
 			  LogDate DATETIME ,
@@ -1117,8 +1193,7 @@ without the GO at the end and with minor column order marked with "changes for P
 			  [Text] NVARCHAR(1000)
 			);
 
-		IF OBJECT_ID('tempdb..#fnTraceGettable') IS NOT NULL
-			DROP TABLE #fnTraceGettable;
+		IF OBJECT_ID('tempdb..#fnTraceGettable') IS NOT NULL DROP TABLE #fnTraceGettable;
 		CREATE TABLE #fnTraceGettable
 			(
 			  TextData NVARCHAR(4000) ,
@@ -1136,8 +1211,7 @@ without the GO at the end and with minor column order marked with "changes for P
 			  DBUserName NVARCHAR(256)
 			 );
 
-		IF OBJECT_ID('tempdb..#Instances') IS NOT NULL
-			DROP TABLE #Instances;
+		IF OBJECT_ID('tempdb..#Instances') IS NOT NULL DROP TABLE #Instances;
 		CREATE TABLE #Instances
             (
               Instance_Number NVARCHAR(MAX) ,
@@ -1145,8 +1219,7 @@ without the GO at the end and with minor column order marked with "changes for P
               Data_Field NVARCHAR(MAX)
             );
 
-		IF OBJECT_ID('tempdb..#IgnorableWaits') IS NOT NULL
-			DROP TABLE #IgnorableWaits;
+		IF OBJECT_ID('tempdb..#IgnorableWaits') IS NOT NULL DROP TABLE #IgnorableWaits;
 		CREATE TABLE #IgnorableWaits (wait_type NVARCHAR(60));
 		INSERT INTO #IgnorableWaits VALUES ('BROKER_EVENTHANDLER');
 		INSERT INTO #IgnorableWaits VALUES ('BROKER_RECEIVE_WAITFOR');
@@ -1209,7 +1282,7 @@ without the GO at the end and with minor column order marked with "changes for P
 
 		IF @Debug IN (1, 2) RAISERROR('Setting @MsSinceWaitsCleared', 0, 1) WITH NOWAIT;
 
-        SELECT @MsSinceWaitsCleared = DATEDIFF(MINUTE, create_date, CURRENT_TIMESTAMP) * 60000.0
+        SELECT @MsSinceWaitsCleared = DATEDIFF(MINUTE, create_date, (CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE CURRENT_TIMESTAMP END)) * 60000.0
             FROM    sys.databases
             WHERE   name = 'tempdb';
 
@@ -1220,7 +1293,6 @@ without the GO at the end and with minor column order marked with "changes for P
 				IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 185) WITH NOWAIT;
 
 				SET @MsSinceWaitsCleared = (SELECT MAX(wait_time_ms) FROM sys.dm_os_wait_stats WHERE wait_type IN ('SP_SERVER_DIAGNOSTICS_SLEEP', 'QDS_PERSIST_TASK_MAIN_LOOP_SLEEP', 'REQUEST_FOR_DEADLOCK_SEARCH', 'HADR_FILESTREAM_IOMGR_IOCOMPLETION', 'LAZYWRITER_SLEEP', 'SQLTRACE_INCREMENTAL_FLUSH_SLEEP', 'DIRTY_PAGE_POLL', 'LOGMGR_QUEUE'));
-				IF @MsSinceWaitsCleared = 0 SET @MsSinceWaitsCleared = 1;
 				INSERT  INTO #BlitzResults
 						(   CheckID ,
 							Priority ,
@@ -1238,6 +1310,9 @@ without the GO at the end and with minor column order marked with "changes for P
 									+ CONVERT(NVARCHAR(100), 
 										DATEADD(MINUTE, (-1. * (@MsSinceWaitsCleared) / 1000. / 60.), GETDATE()), 120));
 			END;
+
+		/* Uptime can round down to zero during the first minute after startup. */
+		IF @MsSinceWaitsCleared = 0 SET @MsSinceWaitsCleared = 1;
 
 		/* @CpuMsSinceWaitsCleared is used for waits stats calculations */
 		
@@ -1328,7 +1403,7 @@ without the GO at the end and with minor column order marked with "changes for P
 
 						IF @Debug IN (1, 2) RAISERROR('Extracting DBCC DBINFO data (used in checks 2 and 68).', 0, 1, 68) WITH NOWAIT;
 
-						EXEC sp_MSforeachdb N'USE [?];
+						EXEC dbo.sp_MSforeachdb N'USE [?];
 							SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 							INSERT #DBCCs
 								(ParentObject,
@@ -1362,6 +1437,10 @@ without the GO at the end and with minor column order marked with "changes for P
 
                         IF SERVERPROPERTY('EngineEdition') <> 8 /* Azure Managed Instances need a special query */
                             BEGIN
+						    /* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						    IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						    BEGIN
+						    EXEC sys.sp_executesql N'
 						    INSERT  INTO #BlitzResults
 								    ( CheckID ,
 								      DatabaseName ,
@@ -1374,15 +1453,15 @@ without the GO at the end and with minor column order marked with "changes for P
 								    SELECT  1 AS CheckID ,
 										    d.[name] AS DatabaseName ,
 										    1 AS Priority ,
-										    'Backup' AS FindingsGroup ,
-										    'Backups Not Performed Recently' AS Finding ,
-										    'https://www.brentozar.com/go/nobak' AS URL ,
-										    'Last backed up: '
-										    + COALESCE(CAST(MAX(b.backup_finish_date) AS VARCHAR(25)),'never') AS Details
+										    ''Backup'' AS FindingsGroup ,
+										    ''Backups Not Performed Recently'' AS Finding ,
+										    ''https://www.brentozar.com/go/nobak'' AS URL ,
+										    ''Last backed up: ''
+										    + COALESCE(CAST(MAX(b.backup_finish_date) AS VARCHAR(25)),''never'') AS Details
 								    FROM    master.sys.databases d
 										    LEFT OUTER JOIN msdb.dbo.backupset b ON d.name COLLATE SQL_Latin1_General_CP1_CI_AS = b.database_name COLLATE SQL_Latin1_General_CP1_CI_AS
-																      AND b.type = 'D'
-																      AND b.server_name = SERVERPROPERTY('ServerName') /*Backupset ran on current server  */
+																      AND b.type = ''D''
+																      AND b.server_name = SERVERPROPERTY(''ServerName'') /*Backupset ran on current server  */
 								    WHERE   d.database_id <> 2  /* Bonus points if you know what that means */
 										    AND d.state NOT IN(1, 6, 10) /* Not currently offline or restoring, like log shipping databases */
 										    AND d.is_in_standby = 0 /* Not a log shipping target database */
@@ -1392,16 +1471,21 @@ without the GO at the end and with minor column order marked with "changes for P
 															    FROM  #SkipChecks
 															    WHERE CheckID IS NULL OR CheckID = 1)
 										    /*
-										    The above NOT IN filters out the databases we're not supposed to check.
+										    The above NOT IN filters out the databases we''re not supposed to check.
 										    */
 								    GROUP BY d.name
 								    HAVING  MAX(b.backup_finish_date) <= DATEADD(dd,
 																      -7, GETDATE())
-                                            OR MAX(b.backup_finish_date) IS NULL;
+                                            OR MAX(b.backup_finish_date) IS NULL;';
+						    END;
                                 END;
 
                         ELSE /* SERVERPROPERTY('EngineName') must be 8, Azure Managed Instances */
                             BEGIN
+						    /* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						    IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						    BEGIN
+						    EXEC sys.sp_executesql N'
 						    INSERT  INTO #BlitzResults
 								    ( CheckID ,
 								      DatabaseName ,
@@ -1414,14 +1498,14 @@ without the GO at the end and with minor column order marked with "changes for P
 								    SELECT  1 AS CheckID ,
 										    d.[name] AS DatabaseName ,
 										    1 AS Priority ,
-										    'Backup' AS FindingsGroup ,
-										    'Backups Not Performed Recently' AS Finding ,
-										    'https://www.brentozar.com/go/nobak' AS URL ,
-										    'Last backed up: '
-										    + COALESCE(CAST(MAX(b.backup_finish_date) AS VARCHAR(25)),'never') AS Details
+										    ''Backup'' AS FindingsGroup ,
+										    ''Backups Not Performed Recently'' AS Finding ,
+										    ''https://www.brentozar.com/go/nobak'' AS URL ,
+										    ''Last backed up: ''
+										    + COALESCE(CAST(MAX(b.backup_finish_date) AS VARCHAR(25)),''never'') AS Details
 								    FROM    master.sys.databases d
 										    LEFT OUTER JOIN msdb.dbo.backupset b ON d.name COLLATE SQL_Latin1_General_CP1_CI_AS = b.database_name COLLATE SQL_Latin1_General_CP1_CI_AS
-																      AND b.type = 'D'
+																      AND b.type = ''D''
 								    WHERE   d.database_id <> 2  /* Bonus points if you know what that means */
 										    AND d.state NOT IN(1, 6, 10) /* Not currently offline or restoring, like log shipping databases */
 										    AND d.is_in_standby = 0 /* Not a log shipping target database */
@@ -1431,12 +1515,13 @@ without the GO at the end and with minor column order marked with "changes for P
 															    FROM  #SkipChecks
 															    WHERE CheckID IS NULL OR CheckID = 1)
 										    /*
-										    The above NOT IN filters out the databases we're not supposed to check.
+										    The above NOT IN filters out the databases we''re not supposed to check.
 										    */
 								    GROUP BY d.name
 								    HAVING  MAX(b.backup_finish_date) <= DATEADD(dd,
 																      -7, GETDATE())
-                                            OR MAX(b.backup_finish_date) IS NULL;
+                                            OR MAX(b.backup_finish_date) IS NULL;';
+						    END;
                                 END;
 
 
@@ -1465,6 +1550,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 2) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1479,12 +1568,12 @@ without the GO at the end and with minor column order marked with "changes for P
 										2 AS CheckID ,
 										d.name AS DatabaseName ,
 										1 AS Priority ,
-										'Backup' AS FindingsGroup ,
-										'Full Recovery Model w/o Log Backups' AS Finding ,
-										'https://www.brentozar.com/go/biglogs' AS URL ,
-										( 'The ' + CAST(CAST((SELECT ((SUM([mf].[size]) * 8.) / 1024.) FROM sys.[master_files] AS [mf] WHERE [mf].[database_id] = d.[database_id] AND [mf].[type_desc] = 'LOG') AS DECIMAL(18,2)) AS VARCHAR(30)) + 'MB log file has not been backed up in the last week.' ) AS Details
+										''Backup'' AS FindingsGroup ,
+										''Full Recovery Model w/o Log Backups'' AS Finding ,
+										''https://www.brentozar.com/go/biglogs'' AS URL ,
+										( ''The '' + CAST(CAST((SELECT ((SUM([mf].[size]) * 8.) / 1024.) FROM sys.[master_files] AS [mf] WHERE [mf].[database_id] = d.[database_id] AND [mf].[type_desc] = ''LOG'') AS DECIMAL(18,2)) AS VARCHAR(30)) + ''MB log file has not been backed up in the last week.'' ) AS Details
 								FROM    master.sys.databases d
-								LEFT JOIN #DBCCs ll On ll.DbName = d.name And ll.Field = 'dbi_LastLogBackupTime'
+								LEFT JOIN #DBCCs ll On ll.DbName = d.name And ll.Field = ''dbi_LastLogBackupTime''
 								WHERE   d.recovery_model IN ( 1, 2 )
 										AND d.database_id NOT IN ( 2, 3 )
 										AND d.source_database_id IS NULL
@@ -1497,12 +1586,12 @@ without the GO at the end and with minor column order marked with "changes for P
 															WHERE CheckID IS NULL OR CheckID = 2)
 										AND	(
 												(
-													/* We couldn't get a value from the DBCC DBINFO data so let's check the msdb backup history information */
+													/* We couldn''t get a value from the DBCC DBINFO data so let''s check the msdb backup history information */
 														[ll].[Value] Is Null
 													AND NOT EXISTS ( SELECT *
 																	 FROM   msdb.dbo.backupset b
 																	 WHERE  d.name COLLATE SQL_Latin1_General_CP1_CI_AS = b.database_name COLLATE SQL_Latin1_General_CP1_CI_AS
-																				AND b.type = 'L'
+																				AND b.type = ''L''
 																				AND b.backup_finish_date >= DATEADD(dd,-7, GETDATE())
 																	)
 												)
@@ -1511,7 +1600,8 @@ without the GO at the end and with minor column order marked with "changes for P
 													Convert(datetime,ll.Value,21) < DATEADD(dd,-7, GETDATE())
 												)
 
-											);
+											);';
+						END;
 					END;
 
 				/*
@@ -1524,6 +1614,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 256) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1538,18 +1632,18 @@ without the GO at the end and with minor column order marked with "changes for P
 										256 AS CheckID ,
 										d.name AS DatabaseName,
 										1 AS Priority ,
-										'Backup' AS FindingsGroup ,
-										'Log Backups to NUL' AS Finding ,
-										'https://www.brentozar.com/go/nul' AS URL ,
-										N'The transaction log file has been backed up ' +  CAST((SELECT count(*)
+										''Backup'' AS FindingsGroup ,
+										''Log Backups to NUL'' AS Finding ,
+										''https://www.brentozar.com/go/nul'' AS URL ,
+										N''The transaction log file has been backed up '' +  CAST((SELECT count(*)
 														 FROM   msdb.dbo.backupset AS b INNER JOIN
 																msdb.dbo.backupmediafamily AS bmf
 																	ON	b.media_set_id = bmf.media_set_id
 														 WHERE  b.database_name COLLATE SQL_Latin1_General_CP1_CI_AS = d.name COLLATE SQL_Latin1_General_CP1_CI_AS
-																AND bmf.physical_device_name = 'NUL'
-																AND b.type = 'L'
+																AND bmf.physical_device_name = ''NUL''
+																AND b.type = ''L''
 																AND b.backup_finish_date >= DATEADD(dd,
-																  -7, GETDATE())) AS NVARCHAR(8)) + ' time(s) to ''NUL'' in the last week, which means the backup does not exist. This breaks point-in-time recovery.' AS Details
+																  -7, GETDATE())) AS NVARCHAR(8)) + '' time(s) to ''''NUL'''' in the last week, which means the backup does not exist. This breaks point-in-time recovery.'' AS Details
 								FROM    master.sys.databases AS d
 								WHERE   d.recovery_model IN ( 1, 2 )
 										AND d.database_id NOT IN ( 2, 3 )
@@ -1566,46 +1660,36 @@ without the GO at the end and with minor column order marked with "changes for P
 																msdb.dbo.backupmediafamily AS bmf
 																	ON	b.media_set_id = bmf.media_set_id
 														 WHERE  d.name COLLATE SQL_Latin1_General_CP1_CI_AS = b.database_name COLLATE SQL_Latin1_General_CP1_CI_AS
-																AND bmf.physical_device_name = 'NUL'
-																AND b.type = 'L'
+																AND bmf.physical_device_name = ''NUL''
+																AND b.type = ''L''
 																AND b.backup_finish_date >= DATEADD(dd,
-																  -7, GETDATE()) );
+																  -7, GETDATE()) );';
+						END;
 					END;
-
-				/*
-				Next up, we've got CheckID 8. (These don't have to go in order.) This one
-				won't work on SQL Server 2005 because it relies on a new DMV that didn't
-				exist prior to SQL Server 2008. This means we have to check the SQL Server
-				version first, then build a dynamic string with the query we want to run:
-				*/
 
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 8 )
 					BEGIN
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-							BEGIN
 
-							IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 8) WITH NOWAIT;
+						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 8) WITH NOWAIT;
 
-								SET @StringToExecute = 'INSERT INTO #BlitzResults
-							(CheckID, Priority,
-							FindingsGroup,
-							Finding, URL,
-							Details)
-					  SELECT 8 AS CheckID,
-					  230 AS Priority,
-					  ''Security'' AS FindingsGroup,
-					  ''Server Audits Running'' AS Finding,
-					  ''https://www.brentozar.com/go/audits'' AS URL,
-					  (''SQL Server built-in audit functionality is being used by server audit: '' + [name]) AS Details FROM sys.dm_server_audit_status  OPTION (RECOMPILE);';
-								
-								IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
-								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
-								
-								EXECUTE(@StringToExecute);
-							END;
+							SET @StringToExecute = 'INSERT INTO #BlitzResults
+						(CheckID, Priority,
+						FindingsGroup,
+						Finding, URL,
+						Details)
+				  SELECT 8 AS CheckID,
+				  230 AS Priority,
+				  ''Security'' AS FindingsGroup,
+				  ''Server Audits Running'' AS Finding,
+				  ''https://www.brentozar.com/go/audits'' AS URL,
+				  (''SQL Server built-in audit functionality is being used by server audit: '' + [name]) AS Details FROM sys.dm_server_audit_status  OPTION (RECOMPILE);';
+
+							IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
+							IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
+
+							EXECUTE(@StringToExecute);
 					END;
 
 				/*
@@ -1627,6 +1711,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 93) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1639,20 +1727,20 @@ without the GO at the end and with minor column order marked with "changes for P
 								SELECT
 										93 AS CheckID ,
 										1 AS Priority ,
-										'Backup' AS FindingsGroup ,
-										'Backing Up to Same Drive Where Databases Reside' AS Finding ,
-										'https://www.brentozar.com/go/backup' AS URL ,
-										CAST(COUNT(1) AS VARCHAR(50)) + ' backups done on drive '
+										''Backup'' AS FindingsGroup ,
+										''Backing Up to Same Drive Where Databases Reside'' AS Finding ,
+										''https://www.brentozar.com/go/backup'' AS URL ,
+										CAST(COUNT(1) AS VARCHAR(50)) + '' backups done on drive ''
 										+ UPPER(LEFT(bmf.physical_device_name, 3))
-										+ ' in the last two weeks, where database files also live. This represents a serious risk if that array fails.' Details
+										+ '' in the last two weeks, where database files also live. This represents a serious risk if that array fails.'' Details
 								FROM    msdb.dbo.backupmediafamily AS bmf
 										INNER JOIN msdb.dbo.backupset AS bs ON bmf.media_set_id = bs.media_set_id
 																  AND bs.backup_start_date >= ( DATEADD(dd,
 																  -14, GETDATE()) )
 										/* Filter out databases that were recently restored: */
 										LEFT OUTER JOIN msdb.dbo.restorehistory rh ON bs.database_name = rh.destination_database_name AND rh.restore_date > DATEADD(dd, -14, GETDATE())
-								WHERE   UPPER(LEFT(bmf.physical_device_name, 3)) <> 'HTT' AND
-                                        bmf.physical_device_name NOT LIKE '\\%' AND -- GitHub Issue #2141
+								WHERE   UPPER(LEFT(bmf.physical_device_name, 3)) <> ''HTT'' AND
+                                        bmf.physical_device_name NOT LIKE ''\\%'' AND -- GitHub Issue #2141
                                         @IsWindowsOperatingSystem = 1 AND -- GitHub Issue #1995
                                         UPPER(LEFT(bmf.physical_device_name COLLATE SQL_Latin1_General_CP1_CI_AS, 3)) IN (
 										SELECT DISTINCT
@@ -1660,7 +1748,10 @@ without the GO at the end and with minor column order marked with "changes for P
 										FROM    sys.master_files AS mf
 									    WHERE mf.database_id <> 2 )
 										AND rh.destination_database_name IS NULL
-								GROUP BY UPPER(LEFT(bmf.physical_device_name, 3));
+								GROUP BY UPPER(LEFT(bmf.physical_device_name, 3));',
+							N'@IsWindowsOperatingSystem BIT',
+							@IsWindowsOperatingSystem = @IsWindowsOperatingSystem;
+						END;
 					END;
 
 					IF NOT EXISTS ( SELECT  1
@@ -1682,13 +1773,26 @@ without the GO at the end and with minor column order marked with "changes for P
 								''https://www.brentozar.com/go/tde'' AS URL,
 								''The certificate '' + c.name + '' is used to encrypt database '' + db_name(dek.database_id) + ''. Last backup date: '' + COALESCE(CAST(c.pvt_key_last_backup_date AS VARCHAR(100)), ''Never'') AS Details
 								FROM master.sys.certificates c INNER JOIN sys.dm_database_encryption_keys dek ON c.thumbprint = dek.encryptor_thumbprint
-								WHERE pvt_key_last_backup_date IS NULL OR pvt_key_last_backup_date <= DATEADD(dd, -30, GETDATE())  OPTION (RECOMPILE);';
+								WHERE pvt_key_last_backup_date IS NULL OR pvt_key_last_backup_date <= DATEADD(dd, -30, (CASE WHEN SERVERPROPERTY(''EngineEdition'') = 5 THEN GETUTCDATE() ELSE GETDATE() END))  OPTION (RECOMPILE);';
 							
 							IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
 							IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
 							
 							EXECUTE(@StringToExecute);
 						END;
+                     /* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+                     SET @CrossDBExists = 0;
+                     IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+                     	AND NOT EXISTS ( SELECT  1
+                     	                 FROM    #SkipChecks
+                     	                 WHERE   DatabaseName IS NULL AND CheckID = 202 )
+                     BEGIN
+                     EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT *
+									 FROM   msdb.INFORMATION_SCHEMA.COLUMNS c
+									 WHERE  c.TABLE_NAME = ''backupset'' AND c.COLUMN_NAME = ''encryptor_thumbprint'' );',
+                         N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+                     END;
+
 
                      IF NOT EXISTS ( SELECT  1
 									FROM    #SkipChecks
@@ -1696,9 +1800,7 @@ without the GO at the end and with minor column order marked with "changes for P
 						AND EXISTS ( SELECT *
 									 FROM   sys.all_columns c
 									 WHERE  c.name = 'pvt_key_last_backup_date' )
-						AND EXISTS ( SELECT *
-									 FROM   msdb.INFORMATION_SCHEMA.COLUMNS c
-									 WHERE  c.TABLE_NAME = 'backupset' AND c.COLUMN_NAME = 'encryptor_thumbprint' )
+						AND (@CrossDBExists = 1)
 						BEGIN
 
 							IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 202) WITH NOWAIT;
@@ -1712,7 +1814,7 @@ without the GO at the end and with minor column order marked with "changes for P
 								''The certificate '' + c.name + '' is used to encrypt database backups. Last backup date: '' + COALESCE(CAST(c.pvt_key_last_backup_date AS VARCHAR(100)), ''Never'') AS Details
 								FROM sys.certificates c
                                 INNER JOIN msdb.dbo.backupset bs ON c.thumbprint = bs.encryptor_thumbprint
-                                WHERE pvt_key_last_backup_date IS NULL OR pvt_key_last_backup_date <= DATEADD(dd, -30, GETDATE()) OPTION (RECOMPILE);';
+                                WHERE pvt_key_last_backup_date IS NULL OR pvt_key_last_backup_date <= DATEADD(dd, -30, (CASE WHEN SERVERPROPERTY(''EngineEdition'') = 5 THEN GETUTCDATE() ELSE GETDATE() END)) OPTION (RECOMPILE);';
 							
 							IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
 							IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
@@ -1724,11 +1826,23 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 3 )
 					BEGIN
-						IF DATEADD(dd, -60, GETDATE()) > (SELECT TOP 1 backup_start_date FROM msdb.dbo.backupset ORDER BY backup_start_date)
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBDate = NULL;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = (SELECT TOP 1 backup_start_date FROM msdb.dbo.backupset ORDER BY backup_start_date);',
+						    N'@r DATETIME OUTPUT', @r = @CrossDBDate OUTPUT;
+						END;
+
+						IF DATEADD(dd, -60, GETDATE()) > @CrossDBDate
 
 						BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 3) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1741,17 +1855,18 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT TOP 1
 										3 AS CheckID ,
-										'msdb' ,
+										''msdb'' ,
 										200 AS Priority ,
-										'Backup' AS FindingsGroup ,
-										'MSDB Backup History Not Purged' AS Finding ,
-										'https://www.brentozar.com/go/history' AS URL ,
-										( 'Database backup history retained back to '
+										''Backup'' AS FindingsGroup ,
+										''MSDB Backup History Not Purged'' AS Finding ,
+										''https://www.brentozar.com/go/history'' AS URL ,
+										( ''Database backup history retained back to ''
 										  + CAST(bs.backup_start_date AS VARCHAR(20)) ) AS Details
 								FROM    msdb.dbo.backupset bs
                                 LEFT OUTER JOIN msdb.dbo.restorehistory rh ON bs.database_name = rh.destination_database_name
                                 WHERE rh.destination_database_name IS NULL
-								ORDER BY bs.backup_start_date ASC;
+								ORDER BY bs.backup_start_date ASC;';
+						END;
 						END;
 					END;
 
@@ -1759,11 +1874,23 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 186 )
 					BEGIN
-						IF DATEADD(dd, -2, GETDATE()) < (SELECT TOP 1 backup_start_date FROM msdb.dbo.backupset ORDER BY backup_start_date)
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBDate = NULL;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = (SELECT TOP 1 backup_start_date FROM msdb.dbo.backupset ORDER BY backup_start_date);',
+						    N'@r DATETIME OUTPUT', @r = @CrossDBDate OUTPUT;
+						END;
+
+						IF DATEADD(dd, -2, GETDATE()) < @CrossDBDate
 
 						BEGIN
 							
 							IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 186) WITH NOWAIT;
+							/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+							IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+							BEGIN
+							EXEC sys.sp_executesql N'
 							
 							INSERT  INTO #BlitzResults
 									( CheckID ,
@@ -1776,30 +1903,46 @@ without the GO at the end and with minor column order marked with "changes for P
 									)
 									SELECT TOP 1
 											186 AS CheckID ,
-											'msdb' ,
+											''msdb'' ,
 											200 AS Priority ,
-											'Backup' AS FindingsGroup ,
-											'MSDB Backup History Purged Too Frequently' AS Finding ,
-											'https://www.brentozar.com/go/history' AS URL ,
-											( 'Database backup history only retained back to '
+											''Backup'' AS FindingsGroup ,
+											''MSDB Backup History Purged Too Frequently'' AS Finding ,
+											''https://www.brentozar.com/go/history'' AS URL ,
+											( ''Database backup history only retained back to ''
 											  + CAST(bs.backup_start_date AS VARCHAR(20)) ) AS Details
 									FROM    msdb.dbo.backupset bs
-									ORDER BY backup_start_date ASC;
+									ORDER BY backup_start_date ASC;';
+							END;
 						END;
 					END;
+				/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+				SET @CrossDBExists = 0;
+				IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+					AND NOT EXISTS ( SELECT  1
+					                 FROM    #SkipChecks
+					                 WHERE   DatabaseName IS NULL AND CheckID = 178 )
+				BEGIN
+				EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS (SELECT *
+									FROM msdb.dbo.backupset bs
+									WHERE bs.type = ''D''
+									AND bs.backup_size >= 50000000000 /* At least 50GB */
+									AND DATEDIFF(SECOND, bs.backup_start_date, bs.backup_finish_date) <= 60 /* Backup took less than 60 seconds */
+									AND bs.backup_finish_date >= DATEADD(DAY, -14, GETDATE()) /* In the last 2 weeks */);',
+				    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+				END;
+
 
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 178 )
-					AND EXISTS (SELECT *
-									FROM msdb.dbo.backupset bs
-									WHERE bs.type = 'D'
-									AND bs.backup_size >= 50000000000 /* At least 50GB */
-									AND DATEDIFF(SECOND, bs.backup_start_date, bs.backup_finish_date) <= 60 /* Backup took less than 60 seconds */
-									AND bs.backup_finish_date >= DATEADD(DAY, -14, GETDATE()) /* In the last 2 weeks */)
+					AND (@CrossDBExists = 1)
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 178) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1811,15 +1954,16 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT 178 AS CheckID ,
 										200 AS Priority ,
-										'Performance' AS FindingsGroup ,
-										'Snapshot Backups Occurring' AS Finding ,
-										'https://www.brentozar.com/go/snaps' AS URL ,
-										( CAST(COUNT(*) AS VARCHAR(20)) + ' snapshot-looking backups have occurred in the last two weeks, indicating that IO may be freezing up.') AS Details
+										''Performance'' AS FindingsGroup ,
+										''Snapshot Backups Occurring'' AS Finding ,
+										''https://www.brentozar.com/go/snaps'' AS URL ,
+										( CAST(COUNT(*) AS VARCHAR(20)) + '' snapshot-looking backups have occurred in the last two weeks, indicating that IO may be freezing up.'') AS Details
 								FROM msdb.dbo.backupset bs
-								WHERE bs.type = 'D'
+								WHERE bs.type = ''D''
 								AND bs.backup_size >= 50000000000 /* At least 50GB */
 								AND DATEDIFF(SECOND, bs.backup_start_date, bs.backup_finish_date) <= 60 /* Backup took less than 60 seconds */
-								AND bs.backup_finish_date >= DATEADD(DAY, -14, GETDATE()); /* In the last 2 weeks */
+								AND bs.backup_finish_date >= DATEADD(DAY, -14, GETDATE());';
+						END; /* In the last 2 weeks */
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -1828,6 +1972,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 236) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1839,16 +1987,17 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT TOP 1 236 AS CheckID ,
 										50 AS Priority ,
-										'Performance' AS FindingsGroup ,
-										'Snapshotting Too Many Databases' AS Finding ,
-										'https://www.brentozar.com/go/toomanysnaps' AS URL ,
-										( CAST(SUM(1) AS VARCHAR(20)) + ' databases snapshotted at once in the last two weeks, indicating that IO may be freezing up. Microsoft does not recommend VSS snaps for 35 or more databases.') AS Details
+										''Performance'' AS FindingsGroup ,
+										''Snapshotting Too Many Databases'' AS Finding ,
+										''https://www.brentozar.com/go/toomanysnaps'' AS URL ,
+										( CAST(SUM(1) AS VARCHAR(20)) + '' databases snapshotted at once in the last two weeks, indicating that IO may be freezing up. Microsoft does not recommend VSS snaps for 35 or more databases.'') AS Details
 								FROM msdb.dbo.backupset bs
-								WHERE bs.type = 'D'
+								WHERE bs.type = ''D''
 								AND bs.backup_finish_date >= DATEADD(DAY, -14, GETDATE()) /* In the last 2 weeks */
 								GROUP BY bs.backup_finish_date
 								HAVING SUM(1) >= 35
-								ORDER BY SUM(1) DESC;
+								ORDER BY SUM(1) DESC;';
+						END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -1857,6 +2006,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 4) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1868,17 +2021,18 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT  4 AS CheckID ,
 										230 AS Priority ,
-										'Security' AS FindingsGroup ,
-										'Sysadmins' AS Finding ,
-										'https://www.brentozar.com/go/sa' AS URL ,
-										( 'Login [' + l.name
-										  + '] is a sysadmin - meaning they can do absolutely anything in SQL Server, including dropping databases or hiding their tracks.' ) AS Details
+										''Security'' AS FindingsGroup ,
+										''Sysadmins'' AS Finding ,
+										''https://www.brentozar.com/go/sa'' AS URL ,
+										( ''Login ['' + l.name
+										  + ''] is a sysadmin - meaning they can do absolutely anything in SQL Server, including dropping databases or hiding their tracks.'' ) AS Details
 								FROM    master.sys.syslogins l
 								WHERE   l.sysadmin = 1
 										AND l.name <> SUSER_SNAME(0x01)
 										AND l.denylogin = 0
-										AND l.name NOT LIKE 'NT SERVICE\%'
-										AND l.name <> 'l_certSignSmDetach'; /* Added in SQL 2016 */
+										AND l.name NOT LIKE ''NT SERVICE\%''
+										AND l.name <> ''l_certSignSmDetach'';';
+						END; /* Added in SQL 2016 */
 					END;
 
                     IF NOT EXISTS ( SELECT  1
@@ -1924,6 +2078,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 5) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1935,15 +2093,16 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT  5 AS CheckID ,
 										230 AS Priority ,
-										'Security' AS FindingsGroup ,
-										'Security Admins' AS Finding ,
-										'https://www.brentozar.com/go/sa' AS URL ,
-										( 'Login [' + l.name
-										  + '] is a security admin - meaning they can give themselves permission to do absolutely anything in SQL Server, including dropping databases or hiding their tracks.' ) AS Details
+										''Security'' AS FindingsGroup ,
+										''Security Admins'' AS Finding ,
+										''https://www.brentozar.com/go/sa'' AS URL ,
+										( ''Login ['' + l.name
+										  + ''] is a security admin - meaning they can give themselves permission to do absolutely anything in SQL Server, including dropping databases or hiding their tracks.'' ) AS Details
 								FROM    master.sys.syslogins l
 								WHERE   l.securityadmin = 1
 										AND l.name <> SUSER_SNAME(0x01)
-										AND l.denylogin = 0;
+										AND l.denylogin = 0;';
+						END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -1988,6 +2147,10 @@ without the GO at the end and with minor column order marked with "changes for P
 						
 						IF @UsualOwnerOfJobs IS NULL
 							SET @UsualOwnerOfJobs = SUSER_SNAME(0x01);
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -1999,15 +2162,18 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT  6 AS CheckID ,
 										230 AS Priority ,
-										'Security' AS FindingsGroup ,
-										'Jobs Owned By Users' AS Finding ,
-										'https://www.brentozar.com/go/owners' AS URL ,
-										( 'Job [' + j.name + '] is owned by ['
+										''Security'' AS FindingsGroup ,
+										''Jobs Owned By Users'' AS Finding ,
+										''https://www.brentozar.com/go/owners'' AS URL ,
+										( ''Job ['' + j.name + ''] is owned by [''
 										  + SUSER_SNAME(j.owner_sid)
-										  + '] - meaning if their login is disabled or not available due to Active Directory problems, the job will stop working.' ) AS Details
+										  + ''] - meaning if their login is disabled or not available due to Active Directory problems, the job will stop working.'' ) AS Details
 								FROM    msdb.dbo.sysjobs j
 								WHERE   j.enabled = 1
-										AND SUSER_SNAME(j.owner_sid) <> @UsualOwnerOfJobs;
+										AND SUSER_SNAME(j.owner_sid) <> @UsualOwnerOfJobs;',
+						    N'@UsualOwnerOfJobs SYSNAME',
+						    @UsualOwnerOfJobs = @UsualOwnerOfJobs;
+						END;
 					END;
 
 				/* --TOURSTOP06-- */
@@ -2018,6 +2184,10 @@ without the GO at the end and with minor column order marked with "changes for P
 						/* --TOURSTOP02-- */
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 7) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -2029,28 +2199,26 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT  7 AS CheckID ,
 										230 AS Priority ,
-										'Security' AS FindingsGroup ,
-										'Stored Procedure Runs at Startup' AS Finding ,
-										'https://www.brentozar.com/go/startup' AS URL ,
-										( 'Stored procedure [master].['
-										  + r.SPECIFIC_SCHEMA + '].['
+										''Security'' AS FindingsGroup ,
+										''Stored Procedure Runs at Startup'' AS Finding ,
+										''https://www.brentozar.com/go/startup'' AS URL ,
+										( ''Stored procedure [master].[''
+										  + r.SPECIFIC_SCHEMA + ''].[''
 										  + r.SPECIFIC_NAME
-										  + '] runs automatically when SQL Server starts up.  Make sure you know exactly what this stored procedure is doing, because it could pose a security risk.' ) AS Details
+										  + ''] runs automatically when SQL Server starts up.  Make sure you know exactly what this stored procedure is doing, because it could pose a security risk.'' ) AS Details
 								FROM    master.INFORMATION_SCHEMA.ROUTINES r
 								WHERE   OBJECTPROPERTY(OBJECT_ID(ROUTINE_NAME),
-													   'ExecIsStartup') = 1;
+													   ''ExecIsStartup'') = 1;';
+						END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 10 )
 					BEGIN
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-							BEGIN
-								
+
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 10) WITH NOWAIT;
-								
+
 								SET @StringToExecute = 'INSERT INTO #BlitzResults
 							(CheckID,
 							Priority,
@@ -2069,18 +2237,15 @@ without the GO at the end and with minor column order marked with "changes for P
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
 
 								EXECUTE(@StringToExecute);
-							END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 11 )
 					BEGIN
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							BEGIN
-								
+
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 11) WITH NOWAIT;
-								
+
 								SET @StringToExecute = 'INSERT INTO #BlitzResults
 							(CheckID,
 							Priority,
@@ -2101,7 +2266,6 @@ without the GO at the end and with minor column order marked with "changes for P
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
 
 								EXECUTE(@StringToExecute);
-							END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -2173,9 +2337,7 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 14 )
 					BEGIN
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							BEGIN
-								
+
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 14) WITH NOWAIT;
 
 								SET @StringToExecute = 'INSERT INTO #BlitzResults
@@ -2198,12 +2360,11 @@ without the GO at the end and with minor column order marked with "changes for P
 					  AND name <> ''tempdb''
 					  AND state NOT IN (1, 6) /* Restoring, Offline */
 					  and name not in (select distinct DatabaseName from #SkipChecks WHERE CheckID IS NULL OR CheckID = 14) OPTION (RECOMPILE);';
-								
+
 								IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
-								
+
 								EXECUTE(@StringToExecute);
-							END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -2339,12 +2500,9 @@ without the GO at the end and with minor column order marked with "changes for P
 								WHERE   DatabaseName IS NULL AND CheckID = 21 )
 					BEGIN
 						/* --TOURSTOP04-- */
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-							BEGIN
-								
+
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 21) WITH NOWAIT;
-								
+
 								SET @StringToExecute = 'INSERT INTO #BlitzResults
 							(CheckID,
 							DatabaseName,
@@ -2363,12 +2521,11 @@ without the GO at the end and with minor column order marked with "changes for P
 					  FROM sys.databases
 					  WHERE is_encrypted = 1
 					  and name not in (select distinct DatabaseName from #SkipChecks WHERE CheckID IS NULL OR CheckID = 21) OPTION (RECOMPILE);';
-								
+
 								IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
-								
+
 								EXECUTE(@StringToExecute);
-							END;
 					END;
 
 				/*
@@ -2437,11 +2594,7 @@ without the GO at the end and with minor column order marked with "changes for P
 					( 'recovery interval (min)', 0, 1047 ),
 					( 'remote access', 1, 1048 ),
 					( 'remote admin connections', 0, 1049 ),
-					( 'remote login timeout (s)', CASE
-						WHEN @@VERSION LIKE '%Microsoft SQL Server 2005%'
-						  OR @@VERSION LIKE '%Microsoft SQL Server 2008%' THEN 20
-						ELSE 10
-					  END, 1069 ),
+					( 'remote login timeout (s)', 10, 1069 ),
 					( 'remote proc trans', 0, 1050 ),
 					( 'remote query timeout (s)', 600, 1051 ),
 					( 'Replication XPs', 0, 1052 ),
@@ -2465,8 +2618,6 @@ without the GO at the end and with minor column order marked with "changes for P
 					( 'tempdb metadata memory-optimized', 0, 269),
 					( 'ADR cleaner retry timeout (min)', 15, 269),
 					( 'ADR Preallocation Factor', 4, 269),
-					( 'version high part of SQL Server', 1114112, 269),
-					( 'version low part of SQL Server', 52428803, 269),
 					( 'Data processed daily limit in TB', 2147483647, 269),
 					( 'Data processed weekly limit in TB', 2147483647, 269),
 					( 'Data processed monthly limit in TB', 2147483647, 269),
@@ -2534,10 +2685,10 @@ without the GO at the end and with minor column order marked with "changes for P
 										'Non-Default Server Config' AS FindingsGroup ,
 										cr.name AS Finding ,
 										'https://www.brentozar.com/go/conf' AS URL ,
-										( 'This sp_configure option has been changed.  Its default value is '
+										( 'Default value: '
 										  + COALESCE(CAST(cd.[DefaultValue] AS VARCHAR(100)),
 													 '(unknown)')
-										  + ' and it has been set to '
+										  + '. It has been set to '
 										  + CAST(cr.value_in_use AS VARCHAR(100))
 										  + '.' ) AS Details
 								FROM    sys.configurations cr
@@ -2732,6 +2883,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 27) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -2743,19 +2898,20 @@ without the GO at the end and with minor column order marked with "changes for P
 								  Details
 								)
 								SELECT  27 AS CheckID ,
-										'master' AS DatabaseName ,
+										''master'' AS DatabaseName ,
 										200 AS Priority ,
-										'Informational' AS FindingsGroup ,
-										'Tables in the Master Database' AS Finding ,
-										'https://www.brentozar.com/go/mastuser' AS URL ,
-										( 'The ' + name
-										  + ' table in the master database was created by end users on '
+										''Informational'' AS FindingsGroup ,
+										''Tables in the Master Database'' AS Finding ,
+										''https://www.brentozar.com/go/mastuser'' AS URL ,
+										( ''The '' + name
+										  + '' table in the master database was created by end users on ''
 										  + CAST(create_date AS VARCHAR(20))
-										  + '. Tables in the master database may not be restored in the event of a disaster.' ) AS Details
+										  + ''. Tables in the master database may not be restored in the event of a disaster.'' ) AS Details
 								FROM    master.sys.tables
 								WHERE   is_ms_shipped = 0
-                                  AND   name NOT IN ('CommandLog','SqlServerVersions','$ndo$srvproperty')
-								  AND	name NOT LIKE 'rds^_%' ESCAPE '^';
+                                  AND   name NOT IN (''CommandLog'',''SqlServerVersions'',''$ndo$srvproperty'')
+								  AND	name NOT LIKE ''rds^_%'' ESCAPE ''^'';';
+						END;
 								  /* That last one is the Dynamics NAV licensing table: https://github.com/BrentOzarULTD/SQL-Server-First-Responder-Kit/issues/2426 */
 					END;
 
@@ -2765,6 +2921,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 28) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -2776,17 +2936,18 @@ without the GO at the end and with minor column order marked with "changes for P
 								  Details
 								)
 								SELECT  28 AS CheckID ,
-								        'msdb' AS DatabaseName ,
+								        ''msdb'' AS DatabaseName ,
 										200 AS Priority ,
-										'Informational' AS FindingsGroup ,
-										'Tables in the MSDB Database' AS Finding ,
-										'https://www.brentozar.com/go/msdbuser' AS URL ,
-										( 'The ' + name
-										  + ' table in the msdb database was created by end users on '
+										''Informational'' AS FindingsGroup ,
+										''Tables in the MSDB Database'' AS Finding ,
+										''https://www.brentozar.com/go/msdbuser'' AS URL ,
+										( ''The '' + name
+										  + '' table in the msdb database was created by end users on ''
 										  + CAST(create_date AS VARCHAR(20))
-										  + '. Tables in the msdb database may not be restored in the event of a disaster.' ) AS Details
+										  + ''. Tables in the msdb database may not be restored in the event of a disaster.'' ) AS Details
 								FROM    msdb.sys.tables
-								WHERE   is_ms_shipped = 0 AND name NOT LIKE '%DTA_%';
+								WHERE   is_ms_shipped = 0 AND name NOT LIKE ''%DTA_%'';';
+						END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -2795,6 +2956,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 29) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -2806,27 +2971,36 @@ without the GO at the end and with minor column order marked with "changes for P
 								  Details
 								)
 								SELECT  29 AS CheckID ,
-								        'model' AS DatabaseName ,
+								        ''model'' AS DatabaseName ,
 										200 AS Priority ,
-										'Informational' AS FindingsGroup ,
-										'Tables in the Model Database' AS Finding ,
-										'https://www.brentozar.com/go/model' AS URL ,
-										( 'The ' + name
-										  + ' table in the model database was created by end users on '
+										''Informational'' AS FindingsGroup ,
+										''Tables in the Model Database'' AS Finding ,
+										''https://www.brentozar.com/go/model'' AS URL ,
+										( ''The '' + name
+										  + '' table in the model database was created by end users on ''
 										  + CAST(create_date AS VARCHAR(20))
-										  + '. Tables in the model database are automatically copied into all new databases.' ) AS Details
+										  + ''. Tables in the model database are automatically copied into all new databases.'' ) AS Details
 								FROM    model.sys.tables
-								WHERE   is_ms_shipped = 0;
+								WHERE   is_ms_shipped = 0;';
+						END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 30 )
 					BEGIN
-						IF ( SELECT COUNT(*)
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBCount = NULL;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = ( SELECT COUNT(*)
 							 FROM   msdb.dbo.sysalerts
 							 WHERE  severity BETWEEN 19 AND 25
-						   ) < 7
+						   );',
+						    N'@r INT OUTPUT', @r = @CrossDBCount OUTPUT;
+						END;
+
+						IF @CrossDBCount < 7
 
 						   BEGIN
 
@@ -2853,11 +3027,19 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 59 )
 					BEGIN
-						IF EXISTS ( SELECT  *
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBExists = 0;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT  *
 									FROM    msdb.dbo.sysalerts
 									WHERE   enabled = 1
 											AND COALESCE(has_notification, 0) = 0
-											AND (job_id IS NULL OR job_id = 0x))
+											AND (job_id IS NULL OR job_id = 0x));',
+						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+						END;
+
+						IF (@CrossDBExists = 1)
 
 							BEGIN
 							
@@ -2885,9 +3067,17 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 96 )
 					BEGIN
-						IF NOT EXISTS ( SELECT  *
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBExists = 0;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT  *
 										FROM    msdb.dbo.sysalerts
-										WHERE   message_id IN ( 823, 824, 825 ) )
+										WHERE   message_id IN ( 823, 824, 825 ) );',
+						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+						END;
+
+						IF NOT (@CrossDBExists = 1)
 							
 							BEGIN;
 							
@@ -2915,9 +3105,17 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 61 )
 					BEGIN
-						IF NOT EXISTS ( SELECT  *
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBExists = 0;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT  *
 										FROM    msdb.dbo.sysalerts
-										WHERE   severity BETWEEN 19 AND 25 )
+										WHERE   severity BETWEEN 19 AND 25 );',
+						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+						END;
+
+						IF NOT (@CrossDBExists = 1)
 							
 							BEGIN
 							
@@ -2947,13 +3145,25 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 98 )
 					BEGIN
-						IF EXISTS ( SELECT  name
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBExists = 0;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT  name
 									FROM    msdb.dbo.sysalerts
-									WHERE   enabled = 0 )
+									WHERE   enabled = 0 );',
+						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+						END;
+
+						IF (@CrossDBExists = 1)
 							
 							BEGIN
 							
 							IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 98) WITH NOWAIT;
+							/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+							IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+							BEGIN
+							EXEC sys.sp_executesql N'
 							
 							INSERT  INTO #BlitzResults
 									( CheckID ,
@@ -2965,13 +3175,14 @@ without the GO at the end and with minor column order marked with "changes for P
 									)
 									SELECT  98 AS CheckID ,
 											200 AS Priority ,
-											'Monitoring' AS FindingsGroup ,
-											'Alerts Disabled' AS Finding ,
-											'https://www.brentozar.com/go/alert' AS URL ,
-											( 'The following Alert is disabled, please review and enable if desired: '
+											''Monitoring'' AS FindingsGroup ,
+											''Alerts Disabled'' AS Finding ,
+											''https://www.brentozar.com/go/alert'' AS URL ,
+											( ''The following Alert is disabled, please review and enable if desired: ''
 											  + name ) AS Details
 									FROM    msdb.dbo.sysalerts
-									WHERE   enabled = 0;
+									WHERE   enabled = 0;';
+							END;
 			END;
 		END;
 
@@ -2987,6 +3198,10 @@ without the GO at the end and with minor column order marked with "changes for P
 			BEGIN;
 				RAISERROR ('Running CheckId [%d].', 0, 1, 219) WITH NOWAIT;
 			END;
+			/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+			IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+			BEGIN
+			EXEC sys.sp_executesql N'
 
 			INSERT INTO #BlitzResults (
 				CheckID
@@ -2998,15 +3213,16 @@ without the GO at the end and with minor column order marked with "changes for P
 				)
 			SELECT 219 AS CheckID
 				,200 AS [Priority]
-				,'Monitoring' AS FindingsGroup
-				,'Alerts Without Event Descriptions' AS Finding
-				,'https://www.brentozar.com/go/alert' AS [URL]
-				,('The following Alert is not including detailed event descriptions in its output messages: ' + QUOTENAME([name])
-				+ '. You can fix it by ticking the relevant boxes in its Properties --> Options page.') AS Details
+				,''Monitoring'' AS FindingsGroup
+				,''Alerts Without Event Descriptions'' AS Finding
+				,''https://www.brentozar.com/go/alert'' AS [URL]
+				,(''The following Alert is not including detailed event descriptions in its output messages: '' + QUOTENAME([name])
+				+ ''. You can fix it by ticking the relevant boxes in its Properties --> Options page.'') AS Details
 			FROM msdb.dbo.sysalerts
 			WHERE [enabled] = 1
 			  AND include_event_description = 0 --bitmask: 1 = email, 2 = pager, 4 = net send
-			;
+			;';
+			END;
 		END;
 
 		--check whether we have NO ENABLED operators!
@@ -3014,9 +3230,17 @@ without the GO at the end and with minor column order marked with "changes for P
 						FROM    #SkipChecks
 						WHERE   DatabaseName IS NULL AND CheckID = 31 )
 		BEGIN;
-						IF NOT EXISTS ( SELECT  *
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBExists = 0;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT  *
 										FROM    msdb.dbo.sysoperators
-										WHERE   enabled = 1 )
+										WHERE   enabled = 1 );',
+						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+						END;
+
+						IF NOT (@CrossDBExists = 1)
 							
 							BEGIN
 							
@@ -3075,7 +3299,7 @@ without the GO at the end and with minor column order marked with "changes for P
 			WHERE db2.[state] = 1
 			) ) as rp
 		  INNER JOIN master.sys.databases db ON rp.database_id = db.database_id
-		  WHERE   rp.modification_time >= DATEADD(dd, -30, GETDATE())  OPTION (RECOMPILE);';
+		  WHERE   rp.modification_time >= DATEADD(dd, -30, (CASE WHEN SERVERPROPERTY(''EngineEdition'') = 5 THEN GETUTCDATE() ELSE GETDATE() END))  OPTION (RECOMPILE);';
 
 								IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
@@ -3113,7 +3337,7 @@ without the GO at the end and with minor column order marked with "changes for P
 		  ( ''Availability Groups has automatically repaired at least one corrupt page in the last 30 days. For more information, query the DMV sys.dm_hadr_auto_page_repair.'' ) AS Details
 		  FROM    sys.dm_hadr_auto_page_repair rp
 		  INNER JOIN master.sys.databases db ON rp.database_id = db.database_id
-		  WHERE   rp.modification_time >= DATEADD(dd, -30, GETDATE()) OPTION (RECOMPILE) ;';
+		  WHERE   rp.modification_time >= DATEADD(dd, -30, (CASE WHEN SERVERPROPERTY(''EngineEdition'') = 5 THEN GETUTCDATE() ELSE GETDATE() END)) OPTION (RECOMPILE) ;';
 								
 								IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
@@ -3126,9 +3350,17 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 90 )
 					BEGIN
-						IF EXISTS ( SELECT  *
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBExists = 0;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT  *
 									FROM    msdb.sys.all_objects
-									WHERE   name = 'suspect_pages' )
+									WHERE   name = ''suspect_pages'' );',
+						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+						END;
+
+						IF (@CrossDBExists = 1)
 							BEGIN
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 90) WITH NOWAIT;
@@ -3151,7 +3383,7 @@ without the GO at the end and with minor column order marked with "changes for P
 		  ( ''SQL Server has detected at least one corrupt page in the last 30 days. For more information, query the system table msdb.dbo.suspect_pages.'' ) AS Details
 		  FROM    msdb.dbo.suspect_pages sp
 		  INNER JOIN master.sys.databases db ON sp.database_id = db.database_id
-		  WHERE   sp.last_update_date >= DATEADD(dd, -30, GETDATE())  OPTION (RECOMPILE);';
+		  WHERE   sp.last_update_date >= DATEADD(dd, -30, (CASE WHEN SERVERPROPERTY(''EngineEdition'') = 5 THEN GETUTCDATE() ELSE GETDATE() END))  OPTION (RECOMPILE);';
 
 								IF @Debug = 2 AND @StringToExecute IS NOT NULL PRINT @StringToExecute;
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
@@ -3380,9 +3612,6 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 50 )
 					BEGIN
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-							BEGIN
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 50) WITH NOWAIT;
 
@@ -3405,16 +3634,12 @@ without the GO at the end and with minor column order marked with "changes for P
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
 
 								EXECUTE(@StringToExecute);
-							END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 51 )
 					BEGIN
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-							BEGIN
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 51) WITH NOWAIT
 
@@ -3433,16 +3658,12 @@ without the GO at the end and with minor column order marked with "changes for P
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
 
 								EXECUTE(@StringToExecute);
-							END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 159 )
 					BEGIN
-						IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-							BEGIN
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 159) WITH NOWAIT;
 
@@ -3460,7 +3681,6 @@ without the GO at the end and with minor column order marked with "changes for P
 								IF @Debug = 2 AND @StringToExecute IS NULL PRINT '@StringToExecute has gone NULL, for some reason.';
 
 								EXECUTE(@StringToExecute);
-							END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -3670,6 +3890,10 @@ without the GO at the end and with minor column order marked with "changes for P
 					BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 57) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -3681,16 +3905,17 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT  57 AS CheckID ,
 										230 AS Priority ,
-										'Security' AS FindingsGroup ,
-										'SQL Agent Job Runs at Startup' AS Finding ,
-										'https://www.brentozar.com/go/startup' AS URL ,
-										( 'Job [' + j.name
-										  + '] runs automatically when SQL Server Agent starts up.  Make sure you know exactly what this job is doing, because it could pose a security risk.' ) AS Details
+										''Security'' AS FindingsGroup ,
+										''SQL Agent Job Runs at Startup'' AS Finding ,
+										''https://www.brentozar.com/go/startup'' AS URL ,
+										( ''Job ['' + j.name
+										  + ''] runs automatically when SQL Server Agent starts up.  Make sure you know exactly what this job is doing, because it could pose a security risk.'' ) AS Details
 								FROM    msdb.dbo.sysschedules sched
 										JOIN msdb.dbo.sysjobschedules jsched ON sched.schedule_id = jsched.schedule_id
 										JOIN msdb.dbo.sysjobs j ON jsched.job_id = j.job_id
 								WHERE   sched.freq_type = 64
-								        AND sched.enabled = 1;
+								        AND sched.enabled = 1;';
+						END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -3726,7 +3951,7 @@ without the GO at the end and with minor column order marked with "changes for P
 				IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 154 )
-                    AND SERVERPROPERTY('EngineEdition') <> 8
+                    AND SERVERPROPERTY('EngineEdition') NOT IN (5, 8) /* Azure SQL DB and Managed Instance */
 					BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 154) WITH NOWAIT;
@@ -3789,7 +4014,11 @@ without the GO at the end and with minor column order marked with "changes for P
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 94) WITH NOWAIT;
 
-						;WITH las_job_run AS (
+						;
+/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+BEGIN
+EXEC sys.sp_executesql N'WITH las_job_run AS (
 											SELECT  MAX(instance_id) AS instance_id, 
 													job_id, COUNT_BIG(*) AS job_executions,
 													SUM(CASE WHEN run_status = 0 THEN 1 ELSE 0 END) AS failed_executions
@@ -3807,30 +4036,30 @@ without the GO at the end and with minor column order marked with "changes for P
 								)
 								SELECT  94 AS CheckID ,
 										200 AS [Priority] ,
-										'Monitoring' AS FindingsGroup ,
-										'Agent Jobs Without Failure Emails' AS Finding ,
-										'https://www.brentozar.com/go/alerts' AS URL ,
-										'The job ' + [name]
-										+ ' has not been set up to notify an operator if it fails.' 
+										''Monitoring'' AS FindingsGroup ,
+										''Agent Jobs Without Failure Emails'' AS Finding ,
+										''https://www.brentozar.com/go/alerts'' AS URL ,
+										''The job '' + [name]
+										+ '' has not been set up to notify an operator if it fails.'' 
 										+ CASE 
-											WHEN jh.run_date IS NULL OR jh.run_time IS NULL OR jh.run_status IS NULL THEN ''
-											ELSE N' Executions: '+ CAST(ljr.job_executions AS VARCHAR(30)) 
+											WHEN jh.run_date IS NULL OR jh.run_time IS NULL OR jh.run_status IS NULL THEN ''''
+											ELSE N'' Executions: ''+ CAST(ljr.job_executions AS VARCHAR(30)) 
 												+ CASE ljr.failed_executions
-													WHEN 0 THEN N''
-													ELSE N' ('+CAST(ljr.failed_executions AS NVARCHAR(10)) + N' failed)'
+													WHEN 0 THEN N''''
+													ELSE N'' (''+CAST(ljr.failed_executions AS NVARCHAR(10)) + N'' failed)''
 													END
-												+ N' - last execution started on '
+												+ N'' - last execution started on ''
 												+ CAST(CONVERT(DATE,CAST(jh.run_date AS NVARCHAR(8)),113) AS NVARCHAR(10)) 
-												+ N', at ' 
-												+ STUFF(STUFF(RIGHT(N'000000' + CAST(jh.run_time AS varchar(6)),6),3,0,N':'),6,0,N':')
-												+ N', with status "'
+												+ N'', at '' 
+												+ STUFF(STUFF(RIGHT(N''000000'' + CAST(jh.run_time AS varchar(6)),6),3,0,N'':''),6,0,N'':'')
+												+ N'', with status "''
 												+ CASE jh.run_status 
-														WHEN 0 THEN N'Failed'
-														WHEN 1 THEN N'Succeeded'
-														WHEN 2 THEN N'Retry'
-														WHEN 3 THEN N'Canceled'
-														WHEN 4 THEN N'In Progress'
-													END +N'".'
+														WHEN 0 THEN N''Failed''
+														WHEN 1 THEN N''Succeeded''
+														WHEN 2 THEN N''Retry''
+														WHEN 3 THEN N''Canceled''
+														WHEN 4 THEN N''In Progress''
+													END +N''".''
 											END	AS Details
 								FROM    msdb.[dbo].[sysjobs] j
 										LEFT JOIN las_job_run ljr 
@@ -3841,7 +4070,8 @@ without the GO at the end and with minor column order marked with "changes for P
 										AND j.notify_email_operator_id = 0
 										AND j.notify_netsend_operator_id = 0
 										AND j.notify_page_operator_id = 0
-										AND j.category_id <> 100; /* Exclude SSRS category */
+										AND j.category_id <> 100;';
+END; /* Exclude SSRS category */
 					END;
 
 				IF EXISTS ( SELECT  1
@@ -3900,7 +4130,7 @@ without the GO at the end and with minor column order marked with "changes for P
 					IF NOT EXISTS ( SELECT  1
 									FROM    #SkipChecks
 									WHERE   DatabaseName IS NULL AND CheckID = 110 )
-								AND EXISTS (SELECT * FROM master.sys.all_objects WHERE name = 'dm_os_memory_nodes')
+								AND EXISTS (SELECT * FROM sys.all_objects WHERE name = 'dm_os_memory_nodes')
 						BEGIN
 
 							IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 110) WITH NOWAIT;
@@ -3959,15 +4189,30 @@ without the GO at the end and with minor column order marked with "changes for P
 								FROM    sys.databases
 								WHERE   state > 1;
 					END;
+				/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+				SET @CrossDBExists = 0;
+				IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+					AND NOT EXISTS ( SELECT  1
+					                 FROM    #SkipChecks
+					                 WHERE   DatabaseName IS NULL AND CheckID = 105 )
+				BEGIN
+				EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT  *
+							FROM    master.sys.extended_procedures );',
+				    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+				END;
 
-				IF EXISTS ( SELECT  *
-							FROM    master.sys.extended_procedures )
+
+				IF (@CrossDBExists = 1)
 					AND NOT EXISTS ( SELECT 1
 									 FROM   #SkipChecks
 									 WHERE  DatabaseName IS NULL AND CheckID = 105 )
 					BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 105) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -3979,14 +4224,15 @@ without the GO at the end and with minor column order marked with "changes for P
 								  Details
 								)
 								SELECT  105 AS CheckID ,
-										'master' ,
+										''master'' ,
 										200 AS Priority ,
-										'Reliability' AS FindingGroup ,
-										'Extended Stored Procedures in Master' AS Finding ,
-										'https://www.brentozar.com/go/clr' AS URL ,
-										'The [' + name
-										+ '] extended stored procedure is in the master database. CLR may be in use, and the master database now needs to be part of your backup/recovery planning.'
-								FROM    master.sys.extended_procedures;
+										''Reliability'' AS FindingGroup ,
+										''Extended Stored Procedures in Master'' AS Finding ,
+										''https://www.brentozar.com/go/clr'' AS URL ,
+										''The ['' + name
+										+ ''] extended stored procedure is in the master database. CLR may be in use, and the master database now needs to be part of your backup/recovery planning.''
+								FROM    master.sys.extended_procedures;';
+						END;
 					END;
 
 					IF NOT EXISTS ( SELECT 1
@@ -4013,7 +4259,7 @@ without the GO at the end and with minor column order marked with "changes for P
 									FROM sys.[dm_os_wait_stats]
 									WHERE wait_type IN('IO_QUEUE_LIMIT', 'IO_RETRY', 'LOG_RATE_GOVERNOR', 'POOL_LOG_RATE_GOVERNOR', 'PREEMPTIVE_DEBUG', 'RESMGR_THROTTLED', 'RESOURCE_SEMAPHORE', 'RESOURCE_SEMAPHORE_QUERY_COMPILE','SE_REPL_CATCHUP_THROTTLE','SE_REPL_COMMIT_ACK','SE_REPL_COMMIT_TURN','SE_REPL_ROLLBACK_ACK','SE_REPL_SLOW_SECONDARY_THROTTLE','THREADPOOL')
 									GROUP BY wait_type
-								    HAVING SUM([wait_time_ms]) > (SELECT 5000 * datediff(HH,create_date,CURRENT_TIMESTAMP) AS hours_since_startup FROM sys.databases WHERE name='tempdb')
+								    HAVING SUM([wait_time_ms]) > (SELECT 5000 * datediff(HH,create_date,(CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE CURRENT_TIMESTAMP END)) AS hours_since_startup FROM sys.databases WHERE name='tempdb')
 									AND SUM([wait_time_ms]) > 60000;
 						END;
 
@@ -4042,7 +4288,7 @@ without the GO at the end and with minor column order marked with "changes for P
 											+ N' severity level memory issues reported in the last 4 hours in sys.dm_os_memory_health_history.'
 									FROM sys.dm_os_memory_health_history
 									WHERE severity_level > 1
-									AND snapshot_time >= DATEADD(HOUR, -4, GETDATE())
+									AND snapshot_time >= DATEADD(HOUR, -4, (CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE GETDATE() END))
 									GROUP BY severity_level, severity_level_desc;
 						END;
 
@@ -4073,7 +4319,7 @@ without the GO at the end and with minor column order marked with "changes for P
 											CONVERT(VARCHAR(10), (SUM([wait_time_ms]) / 1000) / 86400) + ':' + CONVERT(VARCHAR(20), DATEADD(s, (SUM([wait_time_ms]) / 1000), 0), 108) + ' of LCK_M_R% waits have been recorded. This wait often indicates killer performance problems.'
 									FROM sys.[dm_os_wait_stats]
 									WHERE wait_type IN ('LCK_M_RS_S', 'LCK_M_RS_U', 'LCK_M_RIn_NL','LCK_M_RIn_S', 'LCK_M_RIn_U','LCK_M_RIn_X', 'LCK_M_RX_S', 'LCK_M_RX_U','LCK_M_RX_X')
-								    HAVING SUM([wait_time_ms]) > (SELECT 5000 * datediff(HH,create_date,CURRENT_TIMESTAMP) AS hours_since_startup FROM sys.databases WHERE name='tempdb')
+								    HAVING SUM([wait_time_ms]) > (SELECT 5000 * datediff(HH,create_date,(CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE CURRENT_TIMESTAMP END)) AS hours_since_startup FROM sys.databases WHERE name='tempdb')
 									AND SUM([wait_time_ms]) > 60000;
 						END;
 
@@ -4084,6 +4330,10 @@ without the GO at the end and with minor column order marked with "changes for P
 						BEGIN
 
 							IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 111) WITH NOWAIT;
+							/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+							IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+							BEGIN
+							EXEC sys.sp_executesql N'
 
 							INSERT  INTO #BlitzResults
 									( CheckID ,
@@ -4096,11 +4346,11 @@ without the GO at the end and with minor column order marked with "changes for P
 									)
 									SELECT  111 AS CheckID ,
 											50 AS Priority ,
-											'Reliability' AS FindingGroup ,
-											'Possibly Broken Log Shipping'  AS Finding ,
+											''Reliability'' AS FindingGroup ,
+											''Possibly Broken Log Shipping''  AS Finding ,
 											d.[name] ,
-											'https://www.brentozar.com/go/shipping' AS URL ,
-											d.[name] + ' is in a restoring state, but has not had a backup applied in the last two days. This is a possible indication of a broken transaction log shipping setup.'
+											''https://www.brentozar.com/go/shipping'' AS URL ,
+											d.[name] + '' is in a restoring state, but has not had a backup applied in the last two days. This is a possible indication of a broken transaction log shipping setup.''
 											FROM [master].sys.databases d
 											INNER JOIN [master].sys.database_mirroring dm ON d.database_id = dm.database_id
 												AND dm.mirroring_role IS NULL
@@ -4109,14 +4359,15 @@ without the GO at the end and with minor column order marked with "changes for P
 											AND NOT EXISTS(SELECT * FROM msdb.dbo.restorehistory rh
 											INNER JOIN msdb.dbo.backupset bs ON rh.backup_set_id = bs.backup_set_id
 											WHERE d.[name] COLLATE SQL_Latin1_General_CP1_CI_AS = rh.destination_database_name COLLATE SQL_Latin1_General_CP1_CI_AS
-											AND rh.restore_date >= DATEADD(dd, -2, GETDATE()));
+											AND rh.restore_date >= DATEADD(dd, -2, GETDATE()));';
+							END;
 
 						END;
 
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 112 )
-									AND EXISTS (SELECT * FROM master.sys.all_objects WHERE name = 'change_tracking_databases')
+									AND EXISTS (SELECT * FROM sys.all_objects WHERE name = 'change_tracking_databases')
 							BEGIN
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 112) WITH NOWAIT;
@@ -4142,11 +4393,22 @@ without the GO at the end and with minor column order marked with "changes for P
 										
 										EXECUTE(@StringToExecute);
 							END;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						SET @CrossDBExists = 0;
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+							AND NOT EXISTS ( SELECT  1
+							                 FROM    #SkipChecks
+							                 WHERE   DatabaseName IS NULL AND CheckID = 116 )
+						BEGIN
+						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS (SELECT * FROM msdb.sys.all_columns WHERE name = ''compressed_backup_size'');',
+						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+						END;
+
 
 						IF NOT EXISTS ( SELECT 1
 										 FROM   #SkipChecks
 										 WHERE  DatabaseName IS NULL AND CheckID = 116 )
-									AND EXISTS (SELECT * FROM msdb.sys.all_columns WHERE name = 'compressed_backup_size')
+									AND (@CrossDBExists = 1)
 						BEGIN
 
 							IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 116) WITH NOWAIT
@@ -4178,7 +4440,7 @@ without the GO at the end and with minor column order marked with "changes for P
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 117 )
-									AND EXISTS (SELECT * FROM master.sys.all_objects WHERE name = 'dm_exec_query_resource_semaphores')
+									AND EXISTS (SELECT * FROM sys.all_objects WHERE name = 'dm_exec_query_resource_semaphores')
 							BEGIN
 								
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 117) WITH NOWAIT;
@@ -4230,10 +4492,10 @@ without the GO at the end and with minor column order marked with "changes for P
 								WHERE RTRIM(p.counter_name) = 'Number of Deadlocks/sec'
 									AND RTRIM(p.instance_name) = '_Total'
 									AND p.cntr_value > 0
-									AND (1.0 * p.cntr_value / NULLIF(datediff(DD,create_date,CURRENT_TIMESTAMP),0)) > 10;
+									AND (1.0 * p.cntr_value / NULLIF(datediff(DD,create_date,(CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE CURRENT_TIMESTAMP END)),0)) > 10;
 							END;
 
-						IF DATEADD(mi, -15, GETDATE()) < (SELECT TOP 1 creation_time FROM sys.dm_exec_query_stats ORDER BY creation_time)
+						IF DATEADD(mi, -15, (CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE GETDATE() END)) < (SELECT TOP 1 creation_time FROM sys.dm_exec_query_stats ORDER BY creation_time)
 						AND NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 125 )
@@ -4244,10 +4506,6 @@ without the GO at the end and with minor column order marked with "changes for P
 								DECLARE @user_perm_sql NVARCHAR(MAX) = N'';
 								DECLARE @user_perm_gb_out DECIMAL(38,2);
 								
-								IF @ProductVersionMajor >= 11
-								
-								BEGIN
-								
 								SET @user_perm_sql += N'
 									SELECT @user_perm_gb = CASE WHEN (pages_kb / 1024. / 1024.) >= 2.
 											THEN CONVERT(DECIMAL(38, 2), (pages_kb / 1024. / 1024.))
@@ -4257,23 +4515,6 @@ without the GO at the end and with minor column order marked with "changes for P
 									WHERE type = ''USERSTORE_TOKENPERM''
 									AND    name = ''TokenAndPermUserStore''
 								';
-								
-								END
-								
-								IF @ProductVersionMajor < 11
-								
-								BEGIN
-								SET @user_perm_sql += N'
-									SELECT @user_perm_gb = CASE WHEN ((single_pages_kb + multi_pages_kb) / 1024.0 / 1024.) >= 2.
-											THEN CONVERT(DECIMAL(38, 2), ((single_pages_kb + multi_pages_kb)  / 1024.0 / 1024.))
-											ELSE NULL 
-										   END
-									FROM sys.dm_os_memory_clerks
-									WHERE type = ''USERSTORE_TOKENPERM''
-									AND    name = ''TokenAndPermUserStore''
-								';
-								
-								END
 
 								EXEC sys.sp_executesql @user_perm_sql, 
 								                       N'@user_perm_gb DECIMAL(38,2) OUTPUT', 
@@ -4323,71 +4564,19 @@ without the GO at the end and with minor column order marked with "changes for P
 
 							IF (@ProductVersionMajor = 15 AND @ProductVersionMinor < 2000) OR
 							   (@ProductVersionMajor = 14 AND @ProductVersionMinor < 1000) OR
-							   (@ProductVersionMajor = 13 AND @ProductVersionMinor < 6300) OR
-							   (@ProductVersionMajor = 12 AND @ProductVersionMinor < 6024) OR
-							   (@ProductVersionMajor = 11 /*AND @ProductVersionMinor < 7001)*/) OR
-							   (@ProductVersionMajor = 10.5 /*AND @ProductVersionMinor < 6000*/) OR
-							   (@ProductVersionMajor = 10 /*AND @ProductVersionMinor < 6000*/) OR
-							   (@ProductVersionMajor = 9 /*AND @ProductVersionMinor <= 5000*/)
+							   (@ProductVersionMajor = 13 AND @ProductVersionMinor < 6300)
 								BEGIN
-								
+
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 128) WITH NOWAIT;
-								
+
 								INSERT INTO #BlitzResults(CheckID, Priority, FindingsGroup, Finding, URL, Details)
 									VALUES(128, 20, 'Reliability', 'Unsupported Build of SQL Server', 'https://www.brentozar.com/go/unsupported',
-										'Version ' + CAST(@ProductVersionMajor AS VARCHAR(100)) + 
-										CASE WHEN @ProductVersionMajor >= 12 THEN
-										'.' + CAST(@ProductVersionMinor AS VARCHAR(100)) + ' is no longer supported by Microsoft. You need to apply a service pack.'
-										ELSE ' is no longer supported by Microsoft. You should be making plans to upgrade to a modern version of SQL Server.' END);
+										'Version ' + CAST(@ProductVersionMajor AS VARCHAR(100)) +
+										'.' + CAST(@ProductVersionMinor AS VARCHAR(100)) + ' is no longer supported by Microsoft. You need to apply a service pack.');
 								END;
 
 							END;
 							
-						/* Reliability - Dangerous Build of SQL Server (Corruption) */
-						IF NOT EXISTS ( SELECT  1
-										FROM    #SkipChecks
-										WHERE   DatabaseName IS NULL AND CheckID = 129 )
-                            AND SERVERPROPERTY('EngineEdition') <> 8 /* Azure Managed Instances */
-							BEGIN
-							IF (@ProductVersionMajor = 11 AND @ProductVersionMinor >= 3000 AND @ProductVersionMinor <= 3436) OR
-							   (@ProductVersionMajor = 11 AND @ProductVersionMinor = 5058) OR
-							   (@ProductVersionMajor = 12 AND @ProductVersionMinor >= 2000 AND @ProductVersionMinor <= 2342)
-								BEGIN
-								
-								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 129) WITH NOWAIT;
-								
-								INSERT INTO #BlitzResults(CheckID, Priority, FindingsGroup, Finding, URL, Details)
-									VALUES(129, 20, 'Reliability', 'Dangerous Build of SQL Server (Corruption)', 'http://sqlperformance.com/2014/06/sql-indexes/hotfix-sql-2012-rebuilds',
-										'There are dangerous known bugs with version ' + CAST(@ProductVersionMajor AS VARCHAR(100)) + '.' + CAST(@ProductVersionMinor AS VARCHAR(100)) + '. Check the URL for details and apply the right service pack or hotfix.');
-								END;
-
-							END;
-
-						/* Reliability - Dangerous Build of SQL Server (Security) */
-						IF NOT EXISTS ( SELECT  1
-										FROM    #SkipChecks
-										WHERE   DatabaseName IS NULL AND CheckID = 157 )
-                            AND SERVERPROPERTY('EngineEdition') <> 8 /* Azure Managed Instances */
-							BEGIN
-							IF (@ProductVersionMajor = 10 AND @ProductVersionMinor >= 5500 AND @ProductVersionMinor <= 5512) OR
-							   (@ProductVersionMajor = 10 AND @ProductVersionMinor >= 5750 AND @ProductVersionMinor <= 5867) OR
-							   (@ProductVersionMajor = 10.5 AND @ProductVersionMinor >= 4000 AND @ProductVersionMinor <= 4017) OR
-							   (@ProductVersionMajor = 10.5 AND @ProductVersionMinor >= 4251 AND @ProductVersionMinor <= 4319) OR
-							   (@ProductVersionMajor = 11 AND @ProductVersionMinor >= 3000 AND @ProductVersionMinor <= 3129) OR
-							   (@ProductVersionMajor = 11 AND @ProductVersionMinor >= 3300 AND @ProductVersionMinor <= 3447) OR
-							   (@ProductVersionMajor = 12 AND @ProductVersionMinor >= 2000 AND @ProductVersionMinor <= 2253) OR
-							   (@ProductVersionMajor = 12 AND @ProductVersionMinor >= 2300 AND @ProductVersionMinor <= 2370)
-								BEGIN
-								
-								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 157) WITH NOWAIT;
-								
-								INSERT INTO #BlitzResults(CheckID, Priority, FindingsGroup, Finding, URL, Details)
-									VALUES(157, 20, 'Reliability', 'Dangerous Build of SQL Server (Security)', 'https://technet.microsoft.com/en-us/library/security/MS14-044',
-										'There are dangerous known bugs with version ' + CAST(@ProductVersionMajor AS VARCHAR(100)) + '.' + CAST(@ProductVersionMinor AS VARCHAR(100)) + '. Check the URL for details and apply the right service pack or hotfix.');
-								END;
-
-							END;
-						
 						/* Check if SQL 2016 Standard Edition but not SP1 */
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
@@ -5017,8 +5206,7 @@ IF EXISTS (SELECT * FROM sys.all_columns WHERE name = 'is_optimized_locking_on' 
 
 /* Check if target recovery interval <> 60 */
 IF
-    @ProductVersionMajor >= 10
-    AND NOT EXISTS
+    NOT EXISTS
         (
             SELECT
                 1/0
@@ -5090,8 +5278,7 @@ IF
 							
 
 /*This checks to see if Agent is Offline*/
-IF @ProductVersionMajor >= 10
-			   AND NOT EXISTS ( SELECT  1
+IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 167 )
 					BEGIN
@@ -5121,13 +5308,13 @@ IF @ProductVersionMajor >= 10
 						  FROM
 							[sys].[dm_server_services]
 						  WHERE [status_desc] <> 'Running'
-						  AND [servicename] LIKE 'SQL Server Agent%'
+						  AND [servicename] LIKE 'SQL Server_Agent%'
 						  AND CAST(SERVERPROPERTY('Edition') AS VARCHAR(1000)) NOT LIKE '%xpress%';
 
 					END;
 				END;
 /* CheckID 258 - Security - SQL Server Service is running as LocalSystem or NT AUTHORITY\SYSTEM */
-IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
+IF @IsWindowsOperatingSystem = 1
 			   AND NOT EXISTS ( SELECT  1
 							    FROM    #SkipChecks
 							    WHERE   DatabaseName IS NULL AND CheckID = 258 )
@@ -5159,12 +5346,12 @@ IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
 						  WHERE ([service_account] = 'LocalSystem'
 						    OR LOWER([service_account]) = 'nt authority\system')
 						  AND [servicename] LIKE 'SQL Server%'
-						  AND [servicename] NOT LIKE 'SQL Server Agent%';
+						  AND [servicename] NOT LIKE 'SQL Server_Agent%';
 					END;
 				END;
 
 /* CheckID 259 - Security - SQL Server Agent Service is running as LocalSystem or NT AUTHORITY\SYSTEM */
-IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
+IF @IsWindowsOperatingSystem = 1
 			   AND NOT EXISTS ( SELECT  1
 							    FROM    #SkipChecks
 							    WHERE   DatabaseName IS NULL AND CheckID = 259 )
@@ -5195,13 +5382,12 @@ IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
 							[sys].[dm_server_services]
 						  WHERE ([service_account] = 'LocalSystem'
 						    OR LOWER([service_account]) = 'nt authority\system')
-						  AND [servicename] LIKE 'SQL Server Agent%';
+						  AND [servicename] LIKE 'SQL Server_Agent%';
 					END;
 				END;
 
 /*This checks to see if the Full Text thingy is offline*/
-IF @ProductVersionMajor >= 10
-			   AND NOT EXISTS ( SELECT  1
+IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 168 )
 					BEGIN
@@ -5237,7 +5423,7 @@ IF @ProductVersionMajor >= 10
 					END;
 
 /*This checks which service account SQL Server is running as.*/
-IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
+IF @IsWindowsOperatingSystem = 1
 			   AND NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 169 )
@@ -5270,14 +5456,14 @@ IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
 							[sys].[dm_server_services]
 						  WHERE [service_account] LIKE 'NT Service%'
 						  AND [servicename] LIKE 'SQL Server%'
-						  AND [servicename] NOT LIKE 'SQL Server Agent%'
+						  AND [servicename] NOT LIKE 'SQL Server_Agent%'
 						  AND [servicename] NOT LIKE 'SQL Server Launchpad%';
 
 					END;
 					END;
 
 /*This checks which service account SQL Agent is running as.*/
-IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
+IF @IsWindowsOperatingSystem = 1
 			   AND NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 170 )
@@ -5309,7 +5495,7 @@ IF (@ProductVersionMajor >= 10 AND @IsWindowsOperatingSystem = 1)
 						  FROM
 							[sys].[dm_server_services]
 						  WHERE [service_account] LIKE 'NT Service%'
-						  AND [servicename] LIKE 'SQL Server Agent%';
+						  AND [servicename] LIKE 'SQL Server_Agent%';
 
 					END;
 					END;
@@ -5369,10 +5555,6 @@ BEGIN
                 '    MandatoryComponent' + @crlf +
                 ')' + @crlf +
                 'AS (' + @crlf +
-                '    SELECT ''sp_AllNightLog'',''P'' ,0' + @crlf +
-                '    UNION ALL' + @crlf +
-                '    SELECT ''sp_AllNightLog_Setup'', ''P'',0' + @crlf +
-                '    UNION ALL ' + @crlf +
                 '    SELECT ''sp_Blitz'',''P'',0' + @crlf +
                 '    UNION ALL ' + @crlf +
                 '    SELECT ''sp_BlitzBackups'',''P'',0' + @crlf +
@@ -5385,14 +5567,10 @@ BEGIN
                 '    UNION ALL ' + @crlf +
                 '    SELECT ''sp_BlitzLock'',''P'',0' + @crlf +
                 '    UNION ALL ' + @crlf +
-                '    SELECT ''sp_BlitzQueryStore'',''P'',0' + @crlf +
-                '    UNION ALL ' + @crlf +
                 '    SELECT ''sp_BlitzWho'',''P'',0' + @crlf +
                 '    UNION ALL ' + @crlf +
                 '    SELECT ''sp_DatabaseRestore'',''P'',0' + @crlf +
                 '    UNION ALL ' + @crlf +
-                '    SELECT ''sp_ineachdb'',''P'',0' + @crlf +
-                '    UNION ALL' + @crlf +
                 '    SELECT ''SqlServerVersions'',''U'',0' + @crlf +
                 ')' + @crlf +
                 'INSERT INTO #FRKObjects (' + @crlf +
@@ -5608,7 +5786,7 @@ BEGIN
                     'Version Check Failed (unexpectedly modified checks ordering)' AS Finding ,
                     'http://FirstResponderKit.org' AS URL ,
                     'Download an updated First Responder Kit. Version check failed because "Mandatory" check has not been completed before for current component' + @crlf +
-                    'Error: version check mode happenned before "Mandatory" check for component called "' + @CurrentComponentFullName + '"'
+                    'Error: version check mode happened before "Mandatory" check for component called "' + @CurrentComponentFullName + '"'
                 ;
                 
                 -- we will stop the test because it's possible to get the same message for other components
@@ -5691,7 +5869,7 @@ BEGIN
                     'Version Check Failed (unexpectedly modified checks ordering)' AS Finding ,
                     'http://FirstResponderKit.org' AS URL ,
                     'Download an updated First Responder Kit. Version check failed because "VersionCheckMode" check has not been completed before for component called "' + @CurrentComponentFullName + '"' + @crlf +
-                    'Error: VersionCheck happenned before "VersionCheckMode" check for component called "' + @CurrentComponentFullName + '"'
+                    'Error: VersionCheck happened before "VersionCheckMode" check for component called "' + @CurrentComponentFullName + '"'
                 ;
                 
                 -- we will stop the test because it's possible to get the same message for other components
@@ -5823,9 +6001,7 @@ END;
 
 
 /*This counts memory dumps and gives min and max date of in view*/
-IF @ProductVersionMajor >= 10
-               AND NOT (@ProductVersionMajor = 10.5 AND @ProductVersionMinor < 4297) /* Skip due to crash bug: https://support.microsoft.com/en-us/help/2908087 */
-			   AND NOT EXISTS ( SELECT  1
+IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 171 )
 					BEGIN
@@ -5900,8 +6076,7 @@ IF @ProductVersionMajor >= 10
 					END;
 
 /*Checks to see if Buffer Pool Extensions are in use*/
-			IF @ProductVersionMajor >= 12
-			   AND NOT EXISTS ( SELECT  1
+			IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 174 )
 					BEGIN
@@ -5938,6 +6113,44 @@ IF @ProductVersionMajor >= 10
 
 					END;
 
+/* CheckID 278 - Performance - TempDB Over Half Full. #4150 */
+			IF NOT EXISTS ( SELECT  1
+								FROM    #SkipChecks
+								WHERE   DatabaseName IS NULL AND CheckID = 278 )
+					BEGIN
+
+						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 278) WITH NOWAIT;
+
+						INSERT  INTO #BlitzResults
+								( CheckID ,
+								  DatabaseName ,
+								  Priority ,
+								  FindingsGroup ,
+								  Finding ,
+								  URL ,
+								  Details
+								)
+								SELECT  278 AS CheckID ,
+										'tempdb' AS DatabaseName ,
+										1 AS Priority ,
+										'Performance' AS FindingsGroup ,
+										'TempDB Over Half Full' AS Finding ,
+										'https://www.brentozar.com/archive/2025/10/tempdb-filling-up-try-resource-governor/' AS URL ,
+										CAST(CAST(u.used_pct AS DECIMAL(5,1)) AS VARCHAR(10)) + '% of TempDB''s ' + CAST(u.total_mb AS VARCHAR(30)) + ' MB of data file space is in use right now: '
+											+ CAST(u.user_mb AS VARCHAR(30)) + ' MB user objects (temp tables, table variables), '
+											+ CAST(u.internal_mb AS VARCHAR(30)) + ' MB internal objects (sorts, hashes, spools), '
+											+ CAST(u.version_mb AS VARCHAR(30)) + ' MB version store. '
+											+ 'Run sp_BlitzWho to find the sessions allocating TempDB space before it fills up. SQL Server 2025 and newer can cap TempDB usage per workload group with Resource Governor - see the URL.' AS Details
+								FROM    ( SELECT  SUM(fsu.total_page_count) * 8 / 1024 AS total_mb ,
+													SUM(fsu.user_object_reserved_page_count) * 8 / 1024 AS user_mb ,
+													SUM(fsu.internal_object_reserved_page_count) * 8 / 1024 AS internal_mb ,
+													SUM(fsu.version_store_reserved_page_count) * 8 / 1024 AS version_mb ,
+													100.0 * (SUM(fsu.total_page_count) - SUM(fsu.unallocated_extent_page_count)) / NULLIF(SUM(fsu.total_page_count), 0) AS used_pct
+										  FROM    tempdb.sys.dm_db_file_space_usage fsu
+										) u
+								WHERE   u.used_pct > 50;
+					END;
+
 /*Check for too many tempdb files*/
 			IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
@@ -5960,12 +6173,14 @@ IF @ProductVersionMajor >= 10
 										'TempDB' AS DatabaseName ,
 										170 AS Priority ,
 										'File Configuration' AS FindingsGroup ,
-										'TempDB Has >16 Data Files' AS Finding ,
+										'TempDB Has a Lot of Data Files' AS Finding ,
 										'https://www.brentozar.com/go/tempdb' AS URL ,
-										'Woah, Nelly! TempDB has ' + CAST(COUNT_BIG(*) AS VARCHAR(30)) + '. Did you forget to terminate a loop somewhere?' AS Details
+										'This server has ' + CAST(MAX(si.cpu_count) AS VARCHAR(30)) + ' cores and ' + CAST(COUNT_BIG(*) AS VARCHAR(30)) + ' TempDB data files.' AS Details
 								  FROM sys.[master_files] AS [mf]
+								  CROSS JOIN sys.dm_os_sys_info AS [si]
 								  WHERE [mf].[database_id] = 2 AND [mf].[type] = 0
-								  HAVING COUNT_BIG(*) > 16;
+								  HAVING COUNT_BIG(*) > 8
+									AND COUNT_BIG(*) * 2 > MAX([si].[cpu_count]);
 					END;	
 
 			IF NOT EXISTS ( SELECT  1
@@ -5999,7 +6214,7 @@ IF @ProductVersionMajor >= 10
 													'https://www.brentozar.com/go/xe' AS URL ,
 													'Hey big spender, you have ' + CAST(COUNT_BIG(*) AS VARCHAR(30)) + ' Extended Events sessions running. You sure you meant to do that?' AS Details
 											    FROM sys.dm_xe_sessions
-												WHERE [name] NOT IN
+												WHERE [name] COLLATE SQL_Latin1_General_CP1_CI_AS NOT IN
 												( 'AlwaysOn_health', 
 												  'system_health', 
 												  'telemetry_xevents', 
@@ -6008,6 +6223,45 @@ IF @ProductVersionMajor >= 10
 												  'hkenginexesession' )
 												AND name NOT LIKE '%$A%'
 											  HAVING COUNT_BIG(*) >= 2;
+								END;	
+								END;
+			
+/*Check for availability groups existing while AlwaysOn_health is either disabled or missing*/
+			IF NOT EXISTS ( SELECT  1
+											FROM    #SkipChecks
+											WHERE   DatabaseName IS NULL AND CheckID = 276 )
+								BEGIN
+			
+			IF EXISTS ( SELECT  1
+														FROM    sys.all_objects
+														WHERE   name = 'dm_xe_sessions' )
+            AND EXISTS ( SELECT  1
+														FROM    sys.all_objects
+														WHERE   name = 'availability_groups' )
+								
+								BEGIN
+									
+									IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 276) WITH NOWAIT;
+
+                                    IF NOT EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE [name] COLLATE SQL_Latin1_General_CP1_CI_AS = 'AlwaysOn_health')
+                                    AND EXISTS (SELECT 1 FROM sys.availability_groups) 
+									INSERT  INTO #BlitzResults
+											( CheckID ,
+											  DatabaseName ,
+											  Priority ,
+											  FindingsGroup ,
+											  Finding ,
+											  URL ,
+											  Details
+											)
+													SELECT
+													276 AS CheckID ,
+													'' AS DatabaseName ,
+													200 AS Priority ,
+													'Monitoring' AS FindingsGroup ,
+													'Availability Group Without AlwaysOn_health' AS Finding ,
+													'https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/always-on-extended-events#the-alwayson_health-session' AS URL ,
+													'This server has availability groups, but the AlwaysOn_health Extended Event is either missing or disabled. Do you have what you need to debug an outage?' AS Details
 								END;	
 								END;
 			
@@ -6096,11 +6350,15 @@ IF @ProductVersionMajor >= 10
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 180) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 					
-						WITH XMLNAMESPACES ('www.microsoft.com/SqlServer/Dts' AS [dts])
+						WITH XMLNAMESPACES (''www.microsoft.com/SqlServer/Dts'' AS [dts])
 						,[maintenance_plan_steps] AS (
 							SELECT [name]
-								, [id] -- ID required to link maintenace plan with jobs and jobhistory (sp_Blitz Issue #776)							
+								, [id] -- ID required to link maintenance plan with jobs and jobhistory (sp_Blitz Issue #776)									
 								, CAST(CAST([packagedata] AS VARBINARY(MAX)) AS XML) AS [maintenance_plan_xml]
 							FROM [msdb].[dbo].[sysssispackages]
 							WHERE [packagetype] = 6
@@ -6116,18 +6374,18 @@ IF @ProductVersionMajor >= 10
 						180 AS [CheckID] ,
 						-- sp_Blitz Issue #776
 						-- Job has history and was executed in the last 30 days
-						CASE WHEN (cast(datediff(dd, substring(cast(sjh.run_date as nvarchar(10)), 1, 4) + '-' + substring(cast(sjh.run_date as nvarchar(10)), 5, 2) + '-' + substring(cast(sjh.run_date as nvarchar(10)), 7, 2), GETDATE()) AS INT) < 30) OR (j.[enabled] = 1 AND ssc.[enabled] = 1 )THEN
+						CASE WHEN (cast(datediff(dd, substring(cast(sjh.run_date as nvarchar(10)), 1, 4) + ''-'' + substring(cast(sjh.run_date as nvarchar(10)), 5, 2) + ''-'' + substring(cast(sjh.run_date as nvarchar(10)), 7, 2), GETDATE()) AS INT) < 30) OR (j.[enabled] = 1 AND ssc.[enabled] = 1 )THEN
 						    100
 						ELSE -- no job history (implicit) AND job not run in the past 30 days AND (Job disabled OR Job Schedule disabled)
 					        200
 						END AS Priority,
-						'Performance' AS [FindingsGroup] ,
-						'Shrink Database Step In Maintenance Plan' AS [Finding] ,
-						'https://www.brentozar.com/go/autoshrink' AS [URL] ,									
-						'The maintenance plan ' + [mps].[name] + ' has a step to shrink databases in it. Shrinking databases is as outdated as maintenance plans.'
-						+ CASE WHEN COALESCE(ssc.name,'0') != '0' THEN + ' (Schedule: [' + ssc.name + '])' ELSE + '' END AS [Details]
+						''Performance'' AS [FindingsGroup] ,
+						''Shrink Database Step In Maintenance Plan'' AS [Finding] ,
+						''https://www.brentozar.com/go/autoshrink'' AS [URL] ,									
+						''The maintenance plan '' + [mps].[name] + '' has a step to shrink databases in it. Shrinking databases is as outdated as maintenance plans.''
+						+ CASE WHEN COALESCE(ssc.name,''0'') != ''0'' THEN + '' (Schedule: ['' + ssc.name + ''])'' ELSE + '''' END AS [Details]
 						FROM [maintenance_plan_steps] [mps]
-							CROSS APPLY [maintenance_plan_xml].[nodes]('//dts:Executables/dts:Executable') [t]([c])
+							CROSS APPLY [maintenance_plan_xml].[nodes](''//dts:Executables/dts:Executable'') [t]([c])
                     	join msdb.dbo.sysmaintplan_subplans as sms
                     		on mps.id = sms.plan_id
                     	JOIN msdb.dbo.sysjobs j
@@ -6144,7 +6402,8 @@ IF @ProductVersionMajor >= 10
                     		AND step.step_id = sjh.step_id
                     		AND sjh.run_date IN (SELECT max(sjh2.run_date) FROM msdb.dbo.sysjobhistory AS sjh2 WHERE sjh2.job_id = j.job_id) -- get the latest entry date
                     		AND sjh.run_time IN (SELECT max(sjh3.run_time) FROM msdb.dbo.sysjobhistory AS sjh3 WHERE sjh3.job_id = j.job_id AND sjh3.run_date = sjh.run_date) -- get the latest entry time
-						WHERE [c].[value]('(@dts:ObjectName)', 'VARCHAR(128)') = 'Shrink Database Task';
+						WHERE [c].[value](''(@dts:ObjectName)'', ''VARCHAR(128)'') = ''Shrink Database Task'';';
+						END;
 
 						END;
 
@@ -6155,8 +6414,12 @@ IF @ProductVersionMajor >= 10
 						AND CONVERT(VARCHAR(128), SERVERPROPERTY ('productversion')) LIKE '1%' /* Only run on 2008+ */
 				BEGIN
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 181) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
-						WITH XMLNAMESPACES ('www.microsoft.com/SqlServer/Dts' AS [dts])
+						WITH XMLNAMESPACES (''www.microsoft.com/SqlServer/Dts'' AS [dts])
 						,[maintenance_plan_steps] AS (
 							SELECT [name]
 								, CAST(CAST([packagedata] AS VARBINARY(MAX)) AS XML) AS [maintenance_plan_xml]
@@ -6164,12 +6427,12 @@ IF @ProductVersionMajor >= 10
 							WHERE [packagetype] = 6
 							), [maintenance_plan_table] AS (
 						SELECT [mps].[name]
-							,[c].[value]('(@dts:ObjectName)', 'NVARCHAR(128)') AS [step_name]
+							,[c].[value](''(@dts:ObjectName)'', ''NVARCHAR(128)'') AS [step_name]
 						FROM [maintenance_plan_steps] [mps]
-							CROSS APPLY [maintenance_plan_xml].[nodes]('//dts:Executables/dts:Executable') [t]([c])
+							CROSS APPLY [maintenance_plan_xml].[nodes](''//dts:Executables/dts:Executable'') [t]([c])
 						), [mp_steps_pretty] AS (SELECT DISTINCT [m1].[name] ,
-								STUFF((SELECT N', ' + [m2].[step_name]  FROM [maintenance_plan_table] AS [m2] WHERE [m1].[name] = [m2].[name]
-								FOR XML PATH(N'')), 1, 2, N'') AS [maintenance_plan_steps]
+								STUFF((SELECT N'', '' + [m2].[step_name]  FROM [maintenance_plan_table] AS [m2] WHERE [m1].[name] = [m2].[name]
+								FOR XML PATH(N'''')), 1, 2, N'''') AS [maintenance_plan_steps]
 						FROM [maintenance_plan_table] AS [m1])
 						
 							INSERT    INTO [#BlitzResults]
@@ -6183,13 +6446,14 @@ IF @ProductVersionMajor >= 10
 						SELECT
 						181 AS [CheckID] ,
 						100 AS [Priority] ,
-						'Performance' AS [FindingsGroup] ,
-						'Repetitive Steps In Maintenance Plans' AS [Finding] ,
-						'https://ola.hallengren.com/' AS [URL] ,
-						'The maintenance plan ' + [m].[name] + ' is doing repetitive work on indexes and statistics. Perhaps it''s time to try something more modern?' AS [Details]
+						''Performance'' AS [FindingsGroup] ,
+						''Repetitive Steps In Maintenance Plans'' AS [Finding] ,
+						''https://ola.hallengren.com/'' AS [URL] ,
+						''The maintenance plan '' + [m].[name] + '' is doing repetitive work on indexes and statistics. Perhaps it''''s time to try something more modern?'' AS [Details]
 						FROM [mp_steps_pretty] m
-						WHERE m.[maintenance_plan_steps] LIKE '%Rebuild%Reorganize%'
-						OR m.[maintenance_plan_steps] LIKE '%Rebuild%Update%';
+						WHERE m.[maintenance_plan_steps] LIKE ''%Rebuild%Reorganize%''
+						OR m.[maintenance_plan_steps] LIKE ''%Rebuild%Update%'';';
+						END;
 
 						END;
 			
@@ -6224,12 +6488,22 @@ IF @ProductVersionMajor >= 10
 					END;
 
 		/* Reliability - TempDB File Error */
+		SET @CrossDBCount = 0;
+		IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+			AND NOT EXISTS ( SELECT  1
+			                 FROM    #SkipChecks
+			                 WHERE   DatabaseName IS NULL AND CheckID = 191 )
+		BEGIN
+			EXEC sys.sp_executesql
+			    N'SELECT @r = (SELECT COUNT(*) FROM sys.master_files WHERE database_id = 2);',
+			    N'@r INT OUTPUT', @r = @CrossDBCount OUTPUT;
+		END;
 		IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 191 )
-			AND (SELECT COUNT(*) FROM sys.master_files WHERE database_id = 2) <> (SELECT COUNT(*) FROM tempdb.sys.database_files)
+			AND @CrossDBCount <> (SELECT COUNT(*) FROM tempdb.sys.database_files)
 			/* User may have no permissions to see tempdb files in sys.master_files. In that case count returned will be 0 and we want to skip the check */
-			AND (SELECT COUNT(*) FROM sys.master_files WHERE database_id = 2) <> 0
+			AND @CrossDBCount <> 0
 				BEGIN
 					
 					IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 191) WITH NOWAIT
@@ -6741,10 +7015,7 @@ IF @ProductVersionMajor >= 10
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 233) WITH NOWAIT;
 						
 
-						IF EXISTS (SELECT * FROM sys.all_columns WHERE object_id = OBJECT_ID('sys.dm_os_memory_clerks') AND name = 'pages_kb')
-							BEGIN
-							/* SQL 2012+ version */
-							SET @StringToExecute = N'
+						SET @StringToExecute = N'
 							INSERT  INTO #BlitzResults
 									( CheckID ,
 									  Priority ,
@@ -6752,45 +7023,19 @@ IF @ProductVersionMajor >= 10
 									  Finding ,
 									  URL ,
 									  Details
-									)														
+									)
 							SELECT 233 AS CheckID,
 							       50 AS Priority,
 							       ''Performance'' AS FindingsGroup,
 							       ''Memory Leak in USERSTORE_TOKENPERM Cache'' AS Finding,
 							       ''https://www.BrentOzar.com/go/userstore'' AS URL,
-							       N''UserStore_TokenPerm clerk is using '' + CAST(CAST(SUM(CASE WHEN type = ''USERSTORE_TOKENPERM'' AND name = ''TokenAndPermUserStore'' THEN pages_kb * 1.0 ELSE 0.0 END) / 1024.0 / 1024.0 AS INT) AS NVARCHAR(100)) 
+							       N''UserStore_TokenPerm clerk is using '' + CAST(CAST(SUM(CASE WHEN type = ''USERSTORE_TOKENPERM'' AND name = ''TokenAndPermUserStore'' THEN pages_kb * 1.0 ELSE 0.0 END) / 1024.0 / 1024.0 AS INT) AS NVARCHAR(100))
 								   		+ N''GB RAM, total buffer pool is '' + CAST(CAST(SUM(pages_kb) / 1024.0 / 1024.0 AS INT) AS NVARCHAR(100)) + N''GB.''
 								   AS details
 							FROM sys.dm_os_memory_clerks
-							HAVING SUM(CASE WHEN type = ''USERSTORE_TOKENPERM'' AND name = ''TokenAndPermUserStore'' THEN pages_kb * 1.0 ELSE 0.0 END) / SUM(pages_kb) >= 0.1					
+							HAVING SUM(CASE WHEN type = ''USERSTORE_TOKENPERM'' AND name = ''TokenAndPermUserStore'' THEN pages_kb * 1.0 ELSE 0.0 END) / SUM(pages_kb) >= 0.1
 							  AND SUM(pages_kb) / 1024.0 / 1024.0 >= 1; /* At least 1GB RAM overall */';
 							EXEC sp_executesql @StringToExecute;
-							END
-						ELSE
-							BEGIN
-							/* Antiques Roadshow SQL 2008R2 - version */
-							SET @StringToExecute = N'
-							INSERT  INTO #BlitzResults
-									( CheckID ,
-									  Priority ,
-									  FindingsGroup ,
-									  Finding ,
-									  URL ,
-									  Details
-									)														
-							SELECT 233 AS CheckID,
-							       50 AS Priority,
-							       ''Performance'' AS FindingsGroup,
-							       ''Memory Leak in USERSTORE_TOKENPERM Cache'' AS Finding,
-							       ''https://www.BrentOzar.com/go/userstore'' AS URL,
-							       N''UserStore_TokenPerm clerk is using '' + CAST(CAST(SUM(CASE WHEN type = ''USERSTORE_TOKENPERM'' AND name = ''TokenAndPermUserStore'' THEN single_pages_kb + multi_pages_kb * 1.0 ELSE 0.0 END) / 1024.0 / 1024.0 AS INT) AS NVARCHAR(100)) 
-								   		+ N''GB RAM, total buffer pool is '' + CAST(CAST(SUM(single_pages_kb + multi_pages_kb) / 1024.0 / 1024.0 AS INT) AS NVARCHAR(100)) + N''GB.''
-								   AS details
-							FROM sys.dm_os_memory_clerks
-							HAVING SUM(CASE WHEN type = ''USERSTORE_TOKENPERM'' AND name = ''TokenAndPermUserStore'' THEN single_pages_kb + multi_pages_kb * 1.0 ELSE 0.0 END) / SUM(single_pages_kb + multi_pages_kb) >= 0.1
-							  AND SUM(single_pages_kb + multi_pages_kb) / 1024.0 / 1024.0 >= 1; /* At least 1GB RAM overall */';
-							EXEC sp_executesql @StringToExecute;
-							END
 
 					END;
 
@@ -6804,6 +7049,10 @@ IF @ProductVersionMajor >= 10
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 234) WITH NOWAIT;
+							/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+							IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+							BEGIN
+							EXEC sys.sp_executesql N'
 						
 							INSERT  INTO #BlitzResults
 									( CheckID ,
@@ -6817,14 +7066,15 @@ IF @ProductVersionMajor >= 10
 							SELECT 234 AS CheckID,
 							       100 AS Priority,
 								   db_name(f.database_id) AS DatabaseName,
-							       'Reliability' AS FindingsGroup,
-							       'SQL Server Update May Fail' AS Finding,
-							       'https://desertdba.com/failovers-cant-serve-two-masters/' AS URL,
-							       'This database has a file with a logical name of ''master'', which can break SQL Server updates. Rename it in SSMS by right-clicking on the database, go into Properties, and rename the file. Takes effect instantly.' AS details
+							       ''Reliability'' AS FindingsGroup,
+							       ''SQL Server Update May Fail'' AS Finding,
+							       ''https://desertdba.com/failovers-cant-serve-two-masters/'' AS URL,
+							       ''This database has a file with a logical name of ''''master'''', which can break SQL Server updates. Rename it in SSMS by right-clicking on the database, go into Properties, and rename the file. Takes effect instantly.'' AS details
 							FROM master.sys.master_files f
-							WHERE (f.name = N'master')
+							WHERE (f.name = N''master'')
 							  AND f.database_id > 4
-							  AND db_name(f.database_id) <> 'master'; /* Thanks Michaels3 for catching this */
+							  AND db_name(f.database_id) <> ''master'';';
+							END; /* Thanks Michaels3 for catching this */
 					END;
 
 
@@ -6887,31 +7137,45 @@ IF @ProductVersionMajor >= 10
 						EXEC @ExecRet = sp_executesql @tsql, N'@ExecRet_Out INT OUTPUT', @ExecRet_Out = @ExecRet OUTPUT;
 						IF @ExecRet > 0
 							BEGIN
-							DECLARE @TempDBfiles TABLE (config VARCHAR(50), data_files INT)
+							IF OBJECT_ID('tempdb..#BlitzTempDBfiles') IS NOT NULL DROP TABLE #BlitzTempDBfiles;
+							CREATE TABLE #BlitzTempDBfiles (config VARCHAR(50), data_files INT);
+							/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+							IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+							BEGIN
+							EXEC sys.sp_executesql N'
 							/* Valid configs */
-							INSERT INTO @TempDBfiles
-								SELECT 'Fixed predictable growth' AS config, SUM(1) AS data_files
+							INSERT INTO #BlitzTempDBfiles
+								SELECT ''Fixed predictable growth'' AS config, SUM(1) AS data_files
 									FROM master.sys.master_files
-									WHERE database_id = DB_ID('tempdb')
+									WHERE database_id = DB_ID(''tempdb'')
 									  AND type = 0 /* data */
 									  AND max_size <> -1 /* only limited ones */
 									  AND growth <> 0 /* growth is set */
 									HAVING SUM(1) > 0
 								UNION ALL
-								SELECT 'Growth turned off' AS config, SUM(1) AS data_files
+								SELECT ''Growth turned off'' AS config, SUM(1) AS data_files
 									FROM master.sys.master_files
-									WHERE database_id = DB_ID('tempdb')
+									WHERE database_id = DB_ID(''tempdb'')
 									  AND type = 0 /* data */
 									  AND max_size = -1 /* unlimited */
 									  AND growth = 0
-									HAVING SUM(1) > 0;
-
-							IF 1 <> (SELECT COUNT(*) FROM @TempDBfiles)
-								OR (SELECT SUM(data_files) FROM @TempDBfiles) <> 
-									(SELECT SUM(1)
+									HAVING SUM(1) > 0;';
+							END;
+							/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+							SET @CrossDBCount = NULL;
+							IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+							BEGIN
+							EXEC sys.sp_executesql N'SELECT @r = (SELECT SUM(1)
 										FROM master.sys.master_files
-										WHERE database_id = DB_ID('tempdb')
-										  AND type = 0 /* data */)
+										WHERE database_id = DB_ID(''tempdb'')
+										  AND type = 0 /* data */);',
+							    N'@r INT OUTPUT', @r = @CrossDBCount OUTPUT;
+							END;
+
+
+							IF 1 <> (SELECT COUNT(*) FROM #BlitzTempDBfiles)
+								OR (SELECT SUM(data_files) FROM #BlitzTempDBfiles) <> 
+									@CrossDBCount
 								BEGIN
 									INSERT INTO #BlitzResults
 										( CheckID ,
@@ -7030,6 +7294,59 @@ IF @ProductVersionMajor >= 10
 									  OPTION (RECOMPILE)';
 							END;
                     
+						IF ( NOT EXISTS ( SELECT  1
+								FROM    #SkipChecks
+								WHERE   DatabaseName IS NULL AND CheckID = 263 )
+							OR NOT EXISTS ( SELECT  1
+								FROM    #SkipChecks
+								WHERE   DatabaseName IS NULL AND CheckID = 264 ) )
+                            AND EXISTS(SELECT * FROM sys.all_objects WHERE name = 'database_query_store_options')
+							BEGIN
+
+								IF @Debug IN (1, 2) RAISERROR('Collecting Query Store states (used in checks 263 and 264).', 0, 1) WITH NOWAIT;
+
+								IF OBJECT_ID('tempdb..#QueryStoreStates') IS NOT NULL DROP TABLE #QueryStoreStates;
+
+								CREATE TABLE #QueryStoreStates
+								(
+									DatabaseName NVARCHAR(256),
+									desired_state SMALLINT,
+									actual_state SMALLINT,
+									readonly_reason INT,
+									desired_state_desc NVARCHAR(60),
+									actual_state_desc NVARCHAR(60),
+									ReadOnlyReasons NVARCHAR(MAX)
+								);
+
+								EXEC dbo.sp_MSforeachdb 'USE [?];
+                                        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+                                        INSERT INTO #QueryStoreStates
+                                        (DatabaseName, desired_state, actual_state, readonly_reason, desired_state_desc, actual_state_desc)
+                                        SELECT TOP 1 N''?'', desired_state, actual_state, readonly_reason, desired_state_desc, actual_state_desc
+                                        FROM [?].sys.database_query_store_options
+                                        WHERE desired_state <> 0
+                                        AND ''?'' NOT IN (''gcloud_cloudsqladmin'', ''rdsadmin'')
+                                        OPTION (RECOMPILE)';
+
+								UPDATE #QueryStoreStates
+								SET ReadOnlyReasons = ' Read-only reasons (readonly_reason = ' + CONVERT(NVARCHAR(20), readonly_reason) + '): '
+									+ CASE WHEN readonly_reason = 0 THEN
+										CASE WHEN desired_state = 1 THEN 'Query Store is configured READ_ONLY.'
+											 ELSE 'No automatic read-only reason is reported.' END
+									  ELSE STUFF(
+										  CASE WHEN (readonly_reason & 1) = 1 THEN '; Database is read-only' ELSE '' END
+										+ CASE WHEN (readonly_reason & 2) = 2 THEN '; Database is in single-user mode' ELSE '' END
+										+ CASE WHEN (readonly_reason & 4) = 4 THEN '; Database is in emergency mode' ELSE '' END
+										+ CASE WHEN (readonly_reason & 8) = 8 THEN '; Database is a secondary replica' ELSE '' END
+										+ CASE WHEN (readonly_reason & 65536) = 65536 THEN '; Query Store reached MAX_STORAGE_SIZE_MB' ELSE '' END
+										+ CASE WHEN (readonly_reason & 131072) = 131072 THEN '; Distinct statements reached the internal memory limit' ELSE '' END
+										+ CASE WHEN (readonly_reason & 262144) = 262144 THEN '; In-memory items awaiting persistence reached the internal memory limit (temporary)' ELSE '' END
+										+ CASE WHEN (readonly_reason & 524288) = 524288 THEN '; Database reached its disk size limit' ELSE '' END
+										+ CASE WHEN (readonly_reason & ~983055) <> 0 THEN '; Unrecognized read-only reason bits (see readonly_reason)' ELSE '' END,
+										1, 2, '') END
+								WHERE actual_state = 1;
+							END;
+
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 263 )
@@ -7038,28 +7355,18 @@ IF @ProductVersionMajor >= 10
               
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 263) WITH NOWAIT;
 
-								EXEC dbo.sp_MSforeachdb 'USE [?];
-                                        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
-			                            INSERT INTO #BlitzResults
-			                            (CheckID,
-			                            DatabaseName,
-			                            Priority,
-			                            FindingsGroup,
-			                            Finding,
-			                            URL,
-			                            Details)
-		                              SELECT TOP 1 263,
-		                              N''?'',
-		                              200,
-		                              ''Performance'',
-		                              ''Query Store Effectively Disabled'',
-		                              ''https://learn.microsoft.com/en-us/sql/relational-databases/performance/best-practice-with-the-query-store#Verify'',
-		                              (''Query Store is not in a state where it is writing, so it is effectively disabled. Check your Query Store settings.'')
-		                              FROM [?].sys.database_query_store_options
-									  WHERE desired_state <> 0
-									  AND actual_state <> 2
-									  AND ''?'' NOT IN (''gcloud_cloudsqladmin'', ''rdsadmin'')
-									  OPTION (RECOMPILE)';
+								INSERT INTO #BlitzResults
+								(CheckID, DatabaseName, Priority, FindingsGroup, Finding, URL, Details)
+								SELECT 263,
+								DatabaseName,
+								200,
+								'Performance',
+								'Query Store Effectively Disabled',
+								'https://learn.microsoft.com/en-us/sql/relational-databases/performance/best-practice-with-the-query-store#Verify',
+								('Query Store is not in a state where it is writing, so it is effectively disabled. Check your Query Store settings.' + COALESCE(ReadOnlyReasons, ''))
+								FROM #QueryStoreStates
+								WHERE actual_state <> 2
+								OPTION (RECOMPILE);
 							END;
 
 						IF NOT EXISTS ( SELECT  1
@@ -7070,28 +7377,20 @@ IF @ProductVersionMajor >= 10
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 264) WITH NOWAIT;
 
-								EXEC dbo.sp_MSforeachdb 'USE [?];
-                                        SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
-			                            INSERT INTO #BlitzResults
-			                            (CheckID,
-			                            DatabaseName,
-			                            Priority,
-			                            FindingsGroup,
-			                            Finding,
-			                            URL,
-			                            Details)
-		                              SELECT TOP 1 264,
-		                              N''?'',
-		                              200,
-		                              ''Performance'',
-		                              ''Undesired Query Store State'',
-		                              ''https://learn.microsoft.com/en-us/sql/relational-databases/performance/best-practice-with-the-query-store#Verify'',
-		                              (''You have asked for Query Store to be in '' + desired_state_desc + '' mode, but it is in '' + actual_state_desc + '' mode.'')
-		                              FROM [?].sys.database_query_store_options
-									  WHERE desired_state <> 0
-									  AND desired_state <> actual_state 
-									  AND ''?'' NOT IN (''gcloud_cloudsqladmin'', ''rdsadmin'')
-									  OPTION (RECOMPILE)';
+								INSERT INTO #BlitzResults
+								(CheckID, DatabaseName, Priority, FindingsGroup, Finding, URL, Details)
+								SELECT 264,
+								DatabaseName,
+								200,
+								'Performance',
+								'Undesired Query Store State',
+								'https://learn.microsoft.com/en-us/sql/relational-databases/performance/best-practice-with-the-query-store#Verify',
+								('You have asked for Query Store to be in ' + desired_state_desc + ' mode, but it is in ' + actual_state_desc + ' mode.' + COALESCE(ReadOnlyReasons, ''))
+								FROM #QueryStoreStates
+								WHERE desired_state <> actual_state
+								OPTION (RECOMPILE);
+
+								IF OBJECT_ID('tempdb..#QueryStoreStates') IS NOT NULL DROP TABLE #QueryStoreStates;
 							END;
 
 						IF NOT EXISTS ( SELECT  1
@@ -7152,7 +7451,7 @@ IF @ProductVersionMajor >= 10
 		                              ''AI'',
 		                              ''Constitution.md Present'',
 		                              ''https://www.brentozar.com/go/constitution'',
-		                              ''The instructions in the Consitution.md extended property will influence the behavior of AI agents like Copilot, and change the advice they give to end users querying this database. To see the instructions, run the query in the URL.''
+		                              ''The instructions in the Constitution.md extended property will influence the behavior of AI agents like Copilot, and change the advice they give to end users querying this database. To see the instructions, run the query in the URL.''
 		                              FROM [?].sys.extended_properties
 									  WHERE class = 0 AND class_desc = ''DATABASE'' AND UPPER(name) = ''CONSTITUTION.MD''
 									  OPTION (RECOMPILE)';
@@ -7323,7 +7622,7 @@ IF @ProductVersionMajor >= 10
 
 									IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 82) WITH NOWAIT;
 
-						            EXEC sp_MSforeachdb 'use [?];
+						            EXEC dbo.sp_MSforeachdb 'use [?];
 		                                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                                         INSERT INTO #BlitzResults
 		                                (CheckID,
@@ -7353,7 +7652,7 @@ IF @ProductVersionMajor >= 10
 
 									IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 158) WITH NOWAIT;
 
-						            EXEC sp_MSforeachdb 'use [?];
+						            EXEC dbo.sp_MSforeachdb 'use [?];
 		                                SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                                         INSERT INTO #BlitzResults
 		                                (CheckID,
@@ -7379,9 +7678,7 @@ IF @ProductVersionMajor >= 10
 								        FROM    #SkipChecks
 								        WHERE   DatabaseName IS NULL AND CheckID = 33 )
 					        BEGIN
-						        IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-							        AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-									AND @SkipBlockingChecks = 0
+						        IF @SkipBlockingChecks = 0
 							        BEGIN
 								
 										IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 33) WITH NOWAIT;
@@ -7604,16 +7901,17 @@ IF @ProductVersionMajor >= 10
 				Finding,
 				URL,
 				Details)
-		  SELECT DISTINCT 48,
+		  SELECT 48,
 		  N''?'',
 		  150,
 		  ''Performance'',
 		  ''Foreign Keys Not Trusted'',
 		  ''https://www.brentozar.com/go/trust'',
-		  (''The ['' + DB_NAME() + ''] database has foreign keys that were probably disabled, data was changed, and then the key was enabled again.  Simply enabling the key is not enough for the optimizer to use this key - we have to alter the table using the WITH CHECK CHECK CONSTRAINT parameter.'')
+		  (''The ['' + DB_NAME() + ''] database has '' + CAST(COUNT(*) AS NVARCHAR(20)) + '' foreign keys that were probably disabled, data was changed, and then the key was enabled again.  Simply enabling the key is not enough for the optimizer to use this key - we have to alter the table using the WITH CHECK CHECK CONSTRAINT parameter.'')
 		  from [?].sys.foreign_keys i INNER JOIN [?].sys.objects o ON i.parent_object_id = o.object_id INNER JOIN [?].sys.schemas s ON o.schema_id = s.schema_id
 		  WHERE i.is_not_trusted = 1 AND i.is_not_for_replication = 0 AND i.is_disabled = 0 AND ''?''
 		  NOT IN (''gcloud_cloudsqladmin'', ''master'', ''model'', ''msdb'', ''rdsadmin'', ''ReportServer'', ''ReportServerTempDB'')
+		  HAVING COUNT(*) > 0
 		  OPTION (RECOMPILE);';
 							END;
 
@@ -7650,12 +7948,9 @@ IF @ProductVersionMajor >= 10
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 95 )
 							BEGIN
-								IF @@VERSION NOT LIKE '%Microsoft SQL Server 2000%'
-									AND @@VERSION NOT LIKE '%Microsoft SQL Server 2005%'
-									BEGIN
-										
+
 										IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 95) WITH NOWAIT;
-										
+
 										EXEC dbo.sp_MSforeachdb 'USE [?];
 			SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
             INSERT INTO #BlitzResults
@@ -7674,7 +7969,6 @@ IF @ProductVersionMajor >= 10
 			''https://www.brentozar.com/go/guides'' AS URL,
 			(''Database ['' + DB_NAME() + ''] has query plan guides so a query will always get a specific execution plan. If you are having trouble getting query performance to improve, it might be due to a frozen plan. Review the DMV sys.plan_guides to learn more about the plan guides in place on this server.'') AS Details
 			FROM [?].sys.plan_guides WHERE is_disabled = 0 OPTION (RECOMPILE);';
-									END;
 							END;
 
 						IF NOT EXISTS ( SELECT  1
@@ -7684,7 +7978,7 @@ IF @ProductVersionMajor >= 10
 								
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 60) WITH NOWAIT;
 								
-								EXEC sp_MSforeachdb 'USE [?];
+								EXEC dbo.sp_MSforeachdb 'USE [?];
 		  SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
           INSERT INTO #BlitzResults
 				(CheckID,
@@ -7700,10 +7994,18 @@ IF @ProductVersionMajor >= 10
 		  ''Performance'' AS FindingsGroup,
 		  ''Fill Factor Changed'',
 		  ''https://www.brentozar.com/go/fillfactor'' AS URL,
-		  ''The ['' + DB_NAME() + ''] database has '' + CAST(SUM(1) AS NVARCHAR(50)) + '' objects with fill factor = '' + CAST(fill_factor AS NVARCHAR(5)) + ''%. This can cause memory and storage performance problems, but may also prevent page splits.''
-		  FROM    [?].sys.indexes
-		  WHERE   fill_factor <> 0 AND fill_factor < 80 AND is_disabled = 0 AND is_hypothetical = 0
-		  GROUP BY fill_factor OPTION (RECOMPILE);';
+		  ''The ['' + DB_NAME() + ''] database has '' + CAST(SUM(1) AS NVARCHAR(50)) + '' objects with fill factor = '' + CAST(i.fill_factor AS NVARCHAR(5)) + ''%, taking up a total size of '' + CAST(CAST(SUM(ISNULL(ps.reserved_page_count, 0)) * 8.0 / 1024 / 1024 AS DECIMAL(18,2)) AS NVARCHAR(50)) + '' GB. This can cause memory and storage performance problems.''
+		  FROM    [?].sys.indexes AS i
+		  LEFT JOIN
+		  		(
+				SELECT ps.object_id, ps.index_id, SUM(ps.reserved_page_count) AS reserved_page_count
+				FROM [?].sys.dm_db_partition_stats AS ps
+				GROUP BY ps.object_id, ps.index_id
+			) AS ps ON i.object_id = ps.object_id AND i.index_id = ps.index_id
+		  WHERE   i.fill_factor <> 0 AND i.fill_factor < 80 AND i.is_disabled = 0 AND i.is_hypothetical = 0
+		  GROUP BY i.fill_factor
+		  HAVING SUM(ISNULL(ps.reserved_page_count, 0)) >= 2560
+		  OPTION (RECOMPILE);';
 							END;
 
 						IF NOT EXISTS ( SELECT  1
@@ -7713,13 +8015,13 @@ IF @ProductVersionMajor >= 10
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 78) WITH NOWAIT;
 								
-								EXECUTE master.sys.sp_MSforeachdb 'USE [?];
+								EXECUTE dbo.sp_MSforeachdb 'USE [?];
                                     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                                     INSERT INTO #Recompile
-                                    SELECT DISTINCT DBName = DB_Name(), SPName = SO.name, SM.is_recompiled, ISR.SPECIFIC_SCHEMA
+                                    SELECT DBName = DB_Name(), SPName = SO.name, SM.is_recompiled, S.name
                                     FROM sys.sql_modules AS SM
-                                    LEFT OUTER JOIN dbo.sysobjects AS SO ON SM.object_id = SO.id and type = ''P''
-                                    LEFT OUTER JOIN INFORMATION_SCHEMA.ROUTINES AS ISR on ISR.Routine_Name = SO.name AND ISR.SPECIFIC_CATALOG = DB_Name()
+                                    INNER JOIN sys.procedures AS SO ON SM.object_id = SO.object_id
+                                    INNER JOIN sys.schemas AS S ON SO.schema_id = S.schema_id
                                     WHERE SM.is_recompiled=1  OPTION (RECOMPILE); /* oh the rich irony of recompile here */
                                     ';
                                 INSERT INTO #BlitzResults
@@ -7753,7 +8055,7 @@ IF @ProductVersionMajor >= 10
 								EXEC dbo.sp_MSforeachdb 'USE [?]; INSERT INTO #BlitzResults (CheckID, DatabaseName, Priority, FindingsGroup, Finding, URL, Details) SELECT DISTINCT 86, DB_NAME(), 230, ''Security'', ''Elevated Permissions on a Database'', ''https://www.brentozar.com/go/elevated'', (''In ['' + DB_NAME() + ''], user ['' + u.name + '']  has the role ['' + g.name + ''].  This user can perform tasks beyond just reading and writing data.'') FROM (SELECT memberuid = convert(int, member_principal_id), groupuid = convert(int, role_principal_id) FROM [?].sys.database_role_members) m inner join [?].dbo.sysusers u on m.memberuid = u.uid inner join sysusers g on m.groupuid = g.uid where u.name <> ''dbo'' and g.name in (''db_owner'' , ''db_accessadmin'' , ''db_securityadmin'' , ''db_ddladmin'') OPTION (RECOMPILE);';
 							END;
 
-							/*Check for non-aligned indexes in partioned databases*/
+							/*Check for non-aligned indexes in partitioned databases*/
 
 										IF NOT EXISTS ( SELECT  1
 														FROM    #SkipChecks
@@ -7829,7 +8131,7 @@ IF @ProductVersionMajor >= 10
 							  ''Full Text Indexes Not Updating'',
 							  ''https://www.brentozar.com/go/fulltext'',
 							  (''At least one full text index in this database has not been crawled in the last week.'')
-							  from [?].sys.fulltext_indexes i WHERE change_tracking_state_desc <> ''AUTO'' AND i.is_enabled = 1 AND i.crawl_end_date < DATEADD(dd, -7, GETDATE())  OPTION (RECOMPILE);';
+							  from [?].sys.fulltext_indexes i WHERE change_tracking_state_desc <> ''AUTO'' AND i.is_enabled = 1 AND i.crawl_end_date < DATEADD(dd, -7, (CASE WHEN SERVERPROPERTY(''EngineEdition'') = 5 THEN GETUTCDATE() ELSE GETDATE() END))  OPTION (RECOMPILE);';
 												END;
 
 						IF NOT EXISTS ( SELECT  1
@@ -7921,46 +8223,10 @@ IF @ProductVersionMajor >= 10
 								        FROM    #SkipChecks
 								        WHERE   DatabaseName IS NULL AND CheckID = 69 )
 					        BEGIN
-						        IF @ProductVersionMajor >= 11
 
-							        BEGIN
-								
-										IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d] (2012 version of Log Info).', 0, 1, 69) WITH NOWAIT;
+										IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 69) WITH NOWAIT;
 										
-										EXEC sp_MSforeachdb N'USE [?];
-		                                      SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
-                                              INSERT INTO #LogInfo2012
-		                                      EXEC sp_executesql N''DBCC LogInfo() WITH NO_INFOMSGS'';
-		                                      IF    @@ROWCOUNT > 999
-		                                      BEGIN
-			                                    INSERT  INTO #BlitzResults
-			                                    ( CheckID
-			                                    ,DatabaseName
-			                                    ,Priority
-			                                    ,FindingsGroup
-			                                    ,Finding
-			                                    ,URL
-			                                    ,Details)
-			                                    SELECT      69
-			                                    ,DB_NAME()
-			                                    ,170
-			                                    ,''File Configuration''
-			                                    ,''High VLF Count''
-			                                    ,''https://www.brentozar.com/go/vlf''
-			                                    ,''The ['' + DB_NAME() + ''] database has '' +  CAST(COUNT(*) as VARCHAR(20)) + '' virtual log files (VLFs). This may be slowing down startup, restores, and even inserts/updates/deletes.''
-			                                    FROM #LogInfo2012
-			                                    WHERE EXISTS (SELECT name FROM master.sys.databases
-					                                    WHERE source_database_id is null)  OPTION (RECOMPILE);
-		                                      END
-		                                    TRUNCATE TABLE #LogInfo2012;';
-								        DROP TABLE #LogInfo2012;
-							        END;
-						        ELSE
-							        BEGIN
-								
-										IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d] (pre-2012 version of Log Info).', 0, 1, 69) WITH NOWAIT;
-										
-										EXEC sp_MSforeachdb N'USE [?];
+										EXEC dbo.sp_MSforeachdb N'USE [?];
 		                                      SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                                               INSERT INTO #LogInfo
 		                                      EXEC sp_executesql N''DBCC LogInfo() WITH NO_INFOMSGS'';
@@ -7983,11 +8249,10 @@ IF @ProductVersionMajor >= 10
 			                                    ,''The ['' + DB_NAME() + ''] database has '' +  CAST(COUNT(*) as VARCHAR(20)) + '' virtual log files (VLFs). This may be slowing down startup, restores, and even inserts/updates/deletes.''
 			                                    FROM #LogInfo
 			                                    WHERE EXISTS (SELECT name FROM master.sys.databases
-			                                    WHERE source_database_id is null) OPTION (RECOMPILE);
+					                                    WHERE source_database_id is null)  OPTION (RECOMPILE);
 		                                      END
-		                                      TRUNCATE TABLE #LogInfo;';
+		                                    TRUNCATE TABLE #LogInfo;';
 								        DROP TABLE #LogInfo;
-							        END;
 					        END;
 
 				        IF NOT EXISTS ( SELECT  1
@@ -8014,7 +8279,7 @@ IF @ProductVersionMajor >= 10
 
 								DELETE br
 								FROM #BlitzResults br
-								INNER JOIN #SkipChecks sc ON sc.CheckID = 80 AND br.DatabaseName = sc.DatabaseName;
+								INNER JOIN #SkipChecks sc ON sc.CheckID = 80 AND br.CheckID = sc.CheckID AND br.DatabaseName = sc.DatabaseName;
 					        END;
                             
 	
@@ -8122,7 +8387,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 					RAISERROR ('Running CheckId [%d].',0,1,275) WITH NOWAIT;
 				END
 
-				EXECUTE sp_MSforeachdb 'USE [?];
+				EXECUTE dbo.sp_MSforeachdb 'USE [?];
 					SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                     INSERT INTO #BlitzResults (CheckID, DatabaseName, Priority, FindingsGroup, Finding, URL, Details)
 					SELECT 275 AS CheckID
@@ -8156,7 +8421,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 					RAISERROR ('Running CheckId [%d].',0,1,218) WITH NOWAIT;
 				END
 
-				EXECUTE sp_MSforeachdb 'USE [?];
+				EXECUTE dbo.sp_MSforeachdb 'USE [?];
 					SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                     INSERT INTO #BlitzResults (CheckID, DatabaseName, Priority, FindingsGroup, Finding, URL, Details)
 					SELECT 218 AS CheckID
@@ -8195,7 +8460,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 					RAISERROR ('Running CheckId [%d].',0,1,225) WITH NOWAIT;
 				END
 
-				EXECUTE sp_MSforeachdb 'USE [?];
+				EXECUTE dbo.sp_MSforeachdb 'USE [?];
 					SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
                     INSERT INTO #BlitzResults (CheckID, DatabaseName, Priority, FindingsGroup, Finding, URL, Details)
 					SELECT 225 AS CheckID
@@ -8228,7 +8493,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 			--		RAISERROR ('Running CheckId [%d].',0,1,220) WITH NOWAIT;
 			--	END
 
-			--	EXECUTE sp_MSforeachdb 'USE [?];
+			--	EXECUTE dbo.sp_MSforeachdb 'USE [?];
             --      SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 			--		INSERT INTO #BlitzResults (CheckID, DatabaseName, Priority, FindingsGroup, Finding, URL, Details)
 			--		SELECT 220 AS CheckID
@@ -8258,7 +8523,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 				IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 68) WITH NOWAIT;
 				
 				/* Removed as populating the #DBCCs table now done in advance as data is uses for multiple checks*/
-				--EXEC sp_MSforeachdb N'USE [?];
+				--EXEC dbo.sp_MSforeachdb N'USE [?];
 				--SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 				--INSERT #DBCCs
 				--	(ParentObject,
@@ -8276,7 +8541,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 								FROM     #DBCCs
 								INNER JOIN sys.databases d ON #DBCCs.DbName = d.name
 								WHERE    Field = 'dbi_dbccLastKnownGood'
-									AND d.create_date < DATEADD(dd, -14, GETDATE())
+									AND d.create_date < DATEADD(dd, -14, (CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE GETDATE() END))
 								)
 					INSERT  INTO #BlitzResults
 							( CheckID ,
@@ -8311,7 +8576,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 															WHERE   is_read_only = 1)
 									AND CONVERT(DATETIME, DB2.Value, 121) < DATEADD(DD,
 															-14,
-															CURRENT_TIMESTAMP);
+															(CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE CURRENT_TIMESTAMP END));
 			END;
 
 		END; /* IF @CheckUserDatabaseObjects = 1 */
@@ -8358,72 +8623,6 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 										HAVING  COUNT(*) > 1;
 							END;
 
-		  /* Set up the cache tables. Different on 2005 since it doesn't support query_hash, query_plan_hash. */
-						IF @@VERSION LIKE '%Microsoft SQL Server 2005%'
-							BEGIN
-								IF @CheckProcedureCacheFilter = 'CPU'
-									OR @CheckProcedureCacheFilter IS NULL
-									BEGIN
-										SET @StringToExecute = 'WITH queries ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-			  AS (SELECT TOP 20 qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-			  FROM sys.dm_exec_query_stats qs
-			  ORDER BY qs.total_worker_time DESC)
-			  INSERT INTO #dm_exec_query_stats ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-			  SELECT qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-			  FROM queries qs
-			  LEFT OUTER JOIN #dm_exec_query_stats qsCaught ON qs.sql_handle = qsCaught.sql_handle AND qs.plan_handle = qsCaught.plan_handle AND qs.statement_start_offset = qsCaught.statement_start_offset
-			  WHERE qsCaught.sql_handle IS NULL OPTION (RECOMPILE);';
-										EXECUTE(@StringToExecute);
-									END;
-
-								IF @CheckProcedureCacheFilter = 'Reads'
-									OR @CheckProcedureCacheFilter IS NULL
-									BEGIN
-										SET @StringToExecute = 'WITH queries ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-		  AS (SELECT TOP 20 qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-		  FROM sys.dm_exec_query_stats qs
-		  ORDER BY qs.total_logical_reads DESC)
-		  INSERT INTO #dm_exec_query_stats ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-		  SELECT qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-		  FROM queries qs
-		  LEFT OUTER JOIN #dm_exec_query_stats qsCaught ON qs.sql_handle = qsCaught.sql_handle AND qs.plan_handle = qsCaught.plan_handle AND qs.statement_start_offset = qsCaught.statement_start_offset
-		  WHERE qsCaught.sql_handle IS NULL OPTION (RECOMPILE);';
-										EXECUTE(@StringToExecute);
-									END;
-
-								IF @CheckProcedureCacheFilter = 'ExecCount'
-									OR @CheckProcedureCacheFilter IS NULL
-									BEGIN
-										SET @StringToExecute = 'WITH queries ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-		  AS (SELECT TOP 20 qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-		  FROM sys.dm_exec_query_stats qs
-		  ORDER BY qs.execution_count DESC)
-		  INSERT INTO #dm_exec_query_stats ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-		  SELECT qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-		  FROM queries qs
-		  LEFT OUTER JOIN #dm_exec_query_stats qsCaught ON qs.sql_handle = qsCaught.sql_handle AND qs.plan_handle = qsCaught.plan_handle AND qs.statement_start_offset = qsCaught.statement_start_offset
-		  WHERE qsCaught.sql_handle IS NULL OPTION (RECOMPILE);';
-										EXECUTE(@StringToExecute);
-									END;
-
-								IF @CheckProcedureCacheFilter = 'Duration'
-									OR @CheckProcedureCacheFilter IS NULL
-									BEGIN
-										SET @StringToExecute = 'WITH queries ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-			AS (SELECT TOP 20 qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-			FROM sys.dm_exec_query_stats qs
-			ORDER BY qs.total_elapsed_time DESC)
-			INSERT INTO #dm_exec_query_stats ([sql_handle],[statement_start_offset],[statement_end_offset],[plan_generation_num],[plan_handle],[creation_time],[last_execution_time],[execution_count],[total_worker_time],[last_worker_time],[min_worker_time],[max_worker_time],[total_physical_reads],[last_physical_reads],[min_physical_reads],[max_physical_reads],[total_logical_writes],[last_logical_writes],[min_logical_writes],[max_logical_writes],[total_logical_reads],[last_logical_reads],[min_logical_reads],[max_logical_reads],[total_clr_time],[last_clr_time],[min_clr_time],[max_clr_time],[total_elapsed_time],[last_elapsed_time],[min_elapsed_time],[max_elapsed_time])
-			SELECT qs.[sql_handle],qs.[statement_start_offset],qs.[statement_end_offset],qs.[plan_generation_num],qs.[plan_handle],qs.[creation_time],qs.[last_execution_time],qs.[execution_count],qs.[total_worker_time],qs.[last_worker_time],qs.[min_worker_time],qs.[max_worker_time],qs.[total_physical_reads],qs.[last_physical_reads],qs.[min_physical_reads],qs.[max_physical_reads],qs.[total_logical_writes],qs.[last_logical_writes],qs.[min_logical_writes],qs.[max_logical_writes],qs.[total_logical_reads],qs.[last_logical_reads],qs.[min_logical_reads],qs.[max_logical_reads],qs.[total_clr_time],qs.[last_clr_time],qs.[min_clr_time],qs.[max_clr_time],qs.[total_elapsed_time],qs.[last_elapsed_time],qs.[min_elapsed_time],qs.[max_elapsed_time]
-			FROM queries qs
-			LEFT OUTER JOIN #dm_exec_query_stats qsCaught ON qs.sql_handle = qsCaught.sql_handle AND qs.plan_handle = qsCaught.plan_handle AND qs.statement_start_offset = qsCaught.statement_start_offset
-			WHERE qsCaught.sql_handle IS NULL OPTION (RECOMPILE);';
-										EXECUTE(@StringToExecute);
-									END;
-
-							END;
-						IF @ProductVersionMajor >= 10
-							BEGIN
 								IF @CheckProcedureCacheFilter = 'CPU'
 									OR @CheckProcedureCacheFilter IS NULL
 									BEGIN
@@ -8492,8 +8691,6 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 																  qs.statement_start_offset,
 																  qs.statement_end_offset)
 										AS qp;
-
-							END;
 
 		/* Populate the additional query_plan, text, and text_filtered fields */
 						UPDATE  #dm_exec_query_stats
@@ -8712,8 +8909,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 				END;
 									
 		/*Check to see if the HA endpoint account is set at the same as the SQL Server Service Account*/
-		IF @ProductVersionMajor >= 10
-								AND NOT EXISTS ( SELECT 1
+		IF NOT EXISTS ( SELECT 1
 								FROM #SkipChecks
 								WHERE DatabaseName IS NULL AND CheckID = 187 )
 
@@ -8808,9 +9004,14 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 					BEGIN
 
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 73) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 
 						INSERT INTO #AlertInfo
-						EXEC [master].[dbo].[sp_MSgetalertinfo] @includeaddresses = 0;
+						EXEC [master].[dbo].[sp_MSgetalertinfo] @includeaddresses = 0;';
+						END;
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -8877,9 +9078,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 											 WHEN [T].[TraceFlag] = '7745' AND @CheckUserDatabaseObjects = 0 THEN '7745 enabled globally, which makes shutdowns/failovers quicker by not waiting for Query Store to flush to disk. This good idea loses you the non-flushed Query Store data. @CheckUserDatabaseObjects was set to 0, so we skipped checking if any databases have Query Store enabled.'
 											 WHEN [T].[TraceFlag] = '7745' AND @QueryStoreInUse = 1 THEN '7745 enabled globally, which makes shutdowns/failovers quicker by not waiting for Query Store to flush to disk. This good idea loses you the non-flushed Query Store data.'
 											 WHEN [T].[TraceFlag] = '7745' AND  @ProductVersionMajor > 12 THEN '7745 enabled globally, which is for Query Store. None of your databases have Query Store enabled, so why do you have this turned on?'
-											 WHEN [T].[TraceFlag] = '7745' AND  @ProductVersionMajor <= 12 THEN '7745 enabled globally, which is for Query Store. Query Store does not exist on your SQL Server version, so why do you have this turned on?'
 											 WHEN [T].[TraceFlag] = '7752' AND  @ProductVersionMajor > 14 THEN '7752 enabled globally, which is for Query Store. However, it has no effect in your SQL Server version. Consider turning it off.'
-											 WHEN [T].[TraceFlag] = '7752' AND  @ProductVersionMajor <= 12 THEN '7752 enabled globally, which is for Query Store. Query Store does not exist on your SQL Server version, so why do you have this turned on?'
 											 WHEN [T].[TraceFlag] = '7752' AND @CheckUserDatabaseObjects = 0 THEN '7752 enabled globally, which stops queries needing to wait on Query Store loading up after database recovery. @CheckUserDatabaseObjects was set to 0, so we skipped checking if any databases have Query Store enabled.'
 											 WHEN [T].[TraceFlag] = '7752' AND @QueryStoreInUse = 1 THEN '7752 enabled globally, which stops queries needing to wait on Query Store loading up after database recovery.'
 											 WHEN [T].[TraceFlag] = '7752' AND  @ProductVersionMajor > 12 THEN '7752 enabled globally, which is for Query Store. None of your databases have Query Store enabled, so why do you have this turned on?'
@@ -8942,7 +9141,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
                This check has to be run AFTER the globally enabled trace flag check,
                since it uses the #TraceStatus table to know if flags are enabled.
             */
-			IF @ProductVersionMajor >= 11 AND NOT EXISTS ( SELECT 1
+			IF NOT EXISTS ( SELECT 1
 									FROM   #SkipChecks
 									WHERE  DatabaseName IS NULL AND CheckID = 162 )
 				BEGIN
@@ -8972,7 +9171,7 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 							WHERE n.node_id = 0 AND n.online_scheduler_count >= 8
 								AND EXISTS (SELECT * FROM sys.dm_os_nodes WHERE node_id > 0 AND node_state_desc NOT LIKE '%DAC')
 							GROUP BY w.wait_type, ts.status
-							HAVING SUM([wait_time_ms]) > (SELECT 5000 * datediff(HH,create_date,CURRENT_TIMESTAMP) AS hours_since_startup FROM sys.databases WHERE name='tempdb')
+							HAVING SUM([wait_time_ms]) > (SELECT 5000 * datediff(HH,create_date,(CASE WHEN SERVERPROPERTY('EngineEdition') = 5 THEN GETUTCDATE() ELSE CURRENT_TIMESTAMP END)) AS hours_since_startup FROM sys.databases WHERE name='tempdb')
 							AND SUM([wait_time_ms]) > 60000;
 				END;
 
@@ -9101,6 +9300,10 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 79) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -9113,18 +9316,18 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 								SELECT  79 AS CheckID ,
 										-- sp_Blitz Issue #776
 										-- Job has history and was executed in the last 30 days OR Job is enabled AND Job Schedule is enabled
-                						CASE WHEN (cast(datediff(dd, substring(cast(sjh.run_date as nvarchar(10)), 1, 4) + '-' + substring(cast(sjh.run_date as nvarchar(10)), 5, 2) + '-' + substring(cast(sjh.run_date as nvarchar(10)), 7, 2), GETDATE()) AS INT) < 30) OR (j.[enabled] = 1 AND ssc.[enabled] = 1 )THEN
+                						CASE WHEN (cast(datediff(dd, substring(cast(sjh.run_date as nvarchar(10)), 1, 4) + ''-'' + substring(cast(sjh.run_date as nvarchar(10)), 5, 2) + ''-'' + substring(cast(sjh.run_date as nvarchar(10)), 7, 2), GETDATE()) AS INT) < 30) OR (j.[enabled] = 1 AND ssc.[enabled] = 1 )THEN
                 						    100
                 						ELSE -- no job history (implicit) AND job not run in the past 30 days AND (Job disabled OR Job Schedule disabled)
             						        200
                 						END AS Priority,
-										'Performance' AS FindingsGroup ,
-										'Shrink Database Job' AS Finding ,
-										'https://www.brentozar.com/go/autoshrink' AS URL ,
-										'In the [' + j.[name] + '] job, step ['
+										''Performance'' AS FindingsGroup ,
+										''Shrink Database Job'' AS Finding ,
+										''https://www.brentozar.com/go/autoshrink'' AS URL ,
+										''In the ['' + j.[name] + ''] job, step [''
 										+ step.[step_name]
-										+ '] has SHRINKDATABASE or SHRINKFILE, which may be causing database fragmentation.'
-										+ CASE WHEN COALESCE(ssc.name,'0') != '0' THEN + ' (Schedule: [' + ssc.name + '])' ELSE + '' END AS Details
+										+ ''] has SHRINKDATABASE or SHRINKFILE, which may be causing database fragmentation.''
+										+ CASE WHEN COALESCE(ssc.name,''0'') != ''0'' THEN + '' (Schedule: ['' + ssc.name + ''])'' ELSE + '''' END AS Details
 								FROM    msdb.dbo.sysjobs j
 										INNER JOIN msdb.dbo.sysjobsteps step ON j.job_id = step.job_id
 										LEFT OUTER JOIN msdb.dbo.sysjobschedules AS sjsc
@@ -9137,8 +9340,9 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 										    AND step.step_id = sjh.step_id
 										    AND sjh.run_date IN (SELECT max(sjh2.run_date) FROM msdb.dbo.sysjobhistory AS sjh2 WHERE sjh2.job_id = j.job_id) -- get the latest entry date
 										    AND sjh.run_time IN (SELECT max(sjh3.run_time) FROM msdb.dbo.sysjobhistory AS sjh3 WHERE sjh3.job_id = j.job_id AND sjh3.run_date = sjh.run_date) -- get the latest entry time
-								WHERE   step.command LIKE N'%SHRINKDATABASE%'
-										OR step.command LIKE N'%SHRINKFILE%';
+								WHERE   step.command LIKE N''%SHRINKDATABASE%''
+										OR step.command LIKE N''%SHRINKFILE%'';';
+						END;
 					END;
 
 				IF NOT EXISTS ( SELECT  1
@@ -9177,6 +9381,10 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 					BEGIN
 						
 						IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 123) WITH NOWAIT;
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'
 						
 						INSERT  INTO #BlitzResults
 								( CheckID ,
@@ -9188,21 +9396,21 @@ EXEC dbo.sp_MSforeachdb 'USE [?]; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITT
 								)
 								SELECT TOP 1 123 AS CheckID ,
 										200 AS Priority ,
-										'Informational' AS FindingsGroup ,
-										'Agent Jobs Starting Simultaneously' AS Finding ,
-										'https://www.brentozar.com/go/busyagent/' AS URL ,
-										( 'Multiple SQL Server Agent jobs are configured to start simultaneously. For detailed schedule listings, see the query in the URL.' ) AS Details
+										''Informational'' AS FindingsGroup ,
+										''Agent Jobs Starting Simultaneously'' AS Finding ,
+										''https://www.brentozar.com/go/busyagent/'' AS URL ,
+										( ''Multiple SQL Server Agent jobs are configured to start simultaneously. For detailed schedule listings, see the query in the URL.'' ) AS Details
 								FROM    msdb.dbo.sysjobactivity
 								WHERE start_execution_date > DATEADD(dd, -14, GETDATE())
-								GROUP BY start_execution_date HAVING COUNT(*) > 1;
+								GROUP BY start_execution_date HAVING COUNT(*) > 1;';
+						END;
 					END;
 
 				IF @CheckServerInfo = 1
 					BEGIN
 
 /*This checks Windows version. It would be better if Microsoft gave everything a separate build number, but whatever.*/
-IF @ProductVersionMajor >= 10
-			   AND NOT EXISTS ( SELECT  1
+IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 172 )
 					BEGIN
@@ -9287,7 +9495,7 @@ This check hits the dm_os_process_memory system view
 to see if locked_page_allocations_kb is > 0,
 which could indicate that locked pages in memory is enabled.
 */
-IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
+IF NOT EXISTS ( SELECT  1
 								FROM    #SkipChecks
 								WHERE   DatabaseName IS NULL AND CheckID = 166 )
 					BEGIN
@@ -9394,18 +9602,31 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 						/* We couldn't get the instant_file_initialization_enabled column from sys.dm_server_services, fall back to read error log */
     					BEGIN
        						SET @IFIReadDMVFailed = 1;
+       						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+       						SET @CrossDBExists = 0;
+       						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+       						BEGIN
+       						EXEC sys.sp_executesql N'SELECT @r = 1 WHERE EXISTS ( SELECT 1/0
+       					    			 FROM   master.sys.all_objects
+       					    			 WHERE  name IN (''rds_startup_tasks'', ''rds_help_revlogin'', ''rds_hexadecimal'', ''rds_failover_tracking'', ''rds_database_tracking'', ''rds_track_change'')
+       								   );',
+       						    N'@r BIT OUTPUT', @r = @CrossDBExists OUTPUT;
+       						END;
+
        						/* If this is Amazon RDS, we'll use the rdsadmin.dbo.rds_read_error_log */
        						IF LEFT(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(8000)), 8) = 'EC2AMAZ-'
        						AND LEFT(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(8000)), 8) = 'EC2AMAZ-'
        						AND db_id('rdsadmin') IS NOT NULL
-       						AND EXISTS ( SELECT 1/0
-       					    			 FROM   master.sys.all_objects
-       					    			 WHERE  name IN ('rds_startup_tasks', 'rds_help_revlogin', 'rds_hexadecimal', 'rds_failover_tracking', 'rds_database_tracking', 'rds_track_change')
-       								   )
+       						AND (@CrossDBExists = 1)
        						BEGIN
+           						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+           						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+           						BEGIN
+           						EXEC sys.sp_executesql N'
            						/* Amazon RDS detected, read rdsadmin.dbo.rds_read_error_log */
            						INSERT INTO #ErrorLog
-           						EXEC rdsadmin.dbo.rds_read_error_log 0, 1, N'Database Instant File Initialization: enabled';
+           						EXEC rdsadmin.dbo.rds_read_error_log 0, 1, N''Database Instant File Initialization: enabled'';';
+           						END;
        						END
        						ELSE
        						BEGIN
@@ -9692,10 +9913,15 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 							BEGIN
 								
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 92) WITH NOWAIT;
+								/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+								IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+								BEGIN
+								EXEC sys.sp_executesql N'
 								
 								INSERT  INTO #driveInfo
 										( drive, available_MB )
-										EXEC master..xp_fixeddrives;
+										EXEC master..xp_fixeddrives;';
+								END;
 								
 								IF EXISTS (SELECT * FROM sys.all_objects WHERE name = 'dm_os_volume_stats')
 								BEGIN
@@ -9752,11 +9978,8 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 												 AS Details
 										FROM    #driveInfo AS i;'
 
-									IF (@ProductVersionMajor >= 11)
-									BEGIN
-										SET @StringToExecute=REPLACE(@StringToExecute,'CAST(i.available_MB/1024 AS NUMERIC(18,2))','FORMAT(i.available_MB/1024,''N2'')');
-										SET @StringToExecute=REPLACE(@StringToExecute,'CAST(i.total_MB/1024 AS NUMERIC(18,2))','FORMAT(i.total_MB/1024,''N2'')');
-									END;
+									SET @StringToExecute=REPLACE(@StringToExecute,'CAST(i.available_MB/1024 AS NUMERIC(18,2))','FORMAT(i.available_MB/1024,''N2'')');
+									SET @StringToExecute=REPLACE(@StringToExecute,'CAST(i.total_MB/1024 AS NUMERIC(18,2))','FORMAT(i.total_MB/1024,''N2'')');
 
 									EXECUTE(@StringToExecute);
 
@@ -9861,6 +10084,9 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 							END;
 								
 
+						/* Resolve the Windows registry reader only when a registry check runs. */
+						DECLARE @RegistryReader sysname = N'xp_regread';
+
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 211 )
@@ -9877,20 +10103,20 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 								IF @sa = 0 RAISERROR('The errors: ''xp_regread() returned error 5, ''Access is denied.'''' can be safely ignored', 0, 1) WITH NOWAIT;
 
 									/* Get power plan if set by group policy [Git Hub Issue #1620] */						
-									EXEC xp_regread @rootkey	= N'HKEY_LOCAL_MACHINE',
+									EXEC @RegistryReader @rootkey	= N'HKEY_LOCAL_MACHINE',
 													@key		= N'SOFTWARE\Policies\Microsoft\Power\PowerSettings',
 													@value_name	= N'ActivePowerScheme',
 													@value		= @powerScheme OUTPUT,
 													@no_output	= N'no_output';
 
 									IF @powerScheme IS NULL /* If power plan was not set by group policy, get local value [Git Hub Issue #1620]*/
-									EXEC xp_regread @rootkey	= N'HKEY_LOCAL_MACHINE',
+									EXEC @RegistryReader @rootkey	= N'HKEY_LOCAL_MACHINE',
 													@key		= N'SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes',
 													@value_name	= N'ActivePowerScheme',
 													@value		= @powerScheme OUTPUT;
 								
 									/* Get the cpu speed*/
-									EXEC @ExecResult = xp_regread @rootkey		= N'HKEY_LOCAL_MACHINE',
+									EXEC @ExecResult = @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
 					                							  @key			= N'HARDWARE\DESCRIPTION\System\CentralProcessor\0',
 					                							  @value_name	= N'~MHz',
 					                							  @value		= @cpu_speed_mhz OUTPUT;
@@ -9930,18 +10156,141 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 								
 								END;
 
+						/* CheckID 277 - Server Info - Virtualization-Based Security (VBS). #4136 */
+						IF NOT EXISTS ( SELECT  1
+										FROM    #SkipChecks
+										WHERE   DatabaseName IS NULL AND CheckID = 277 )
+								BEGIN
+
+								DECLARE
+									@vbs_policy_enabled int
+									,@vbs_hvci_enabled int
+									,@vbs_secure_kernel_running int
+									,@vbs_credguard_enabled int
+									,@vbs_lsa_cfg_flags int
+									,@vbs_gpo_enabled int
+									,@vbs_gpo_hvci int
+									,@vbs_gpo_lsa_cfg_flags int
+									,@vbs_features nvarchar(400);
+
+								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 277) WITH NOWAIT;
+
+								/* With @no_output passed, xp_regread returns 0 and leaves @value NULL when the key or value is missing,
+								   so test the outputs rather than the return code. Windows only exposes the running state via WMI,
+								   which we can't reach from T-SQL, so we read the policy values plus the secure kernel status flag. */
+
+								/* VBS turned on by policy (Group Policy / Intune / manual) */
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SYSTEM\CurrentControlSet\Control\DeviceGuard',
+															@value_name	= N'EnableVirtualizationBasedSecurity',
+															@value		= @vbs_policy_enabled OUTPUT,
+															@no_output	= N'no_output';
+
+								/* Memory Integrity (HVCI) - on by default on new installs of Windows Server 2022+ and Windows 11 */
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity',
+															@value_name	= N'Enabled',
+															@value		= @vbs_hvci_enabled OUTPUT,
+															@no_output	= N'no_output';
+
+								/* The secure kernel only runs when VBS is actually running (Windows Server 2025+) */
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\KeyGuard\Status',
+															@value_name	= N'IsSecureKernelRunning',
+															@value		= @vbs_secure_kernel_running OUTPUT,
+															@no_output	= N'no_output';
+
+								/* Credential Guard, both the DeviceGuard scenario flag and the LSA flag (1 = on with UEFI lock, 2 = on without lock) */
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\CredentialGuard',
+															@value_name	= N'Enabled',
+															@value		= @vbs_credguard_enabled OUTPUT,
+															@no_output	= N'no_output';
+
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SYSTEM\CurrentControlSet\Control\Lsa',
+															@value_name	= N'LsaCfgFlags',
+															@value		= @vbs_lsa_cfg_flags OUTPUT,
+															@no_output	= N'no_output';
+
+								/* The same settings as pushed by Group Policy / Intune live under the Policies hive, which the power plan check also reads first.
+								   HypervisorEnforcedCodeIntegrity and LsaCfgFlags there are 0 = off, 1 = on with UEFI lock, 2 = on without lock. */
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SOFTWARE\Policies\Microsoft\Windows\DeviceGuard',
+															@value_name	= N'EnableVirtualizationBasedSecurity',
+															@value		= @vbs_gpo_enabled OUTPUT,
+															@no_output	= N'no_output';
+
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SOFTWARE\Policies\Microsoft\Windows\DeviceGuard',
+															@value_name	= N'HypervisorEnforcedCodeIntegrity',
+															@value		= @vbs_gpo_hvci OUTPUT,
+															@no_output	= N'no_output';
+
+								EXEC @RegistryReader @rootkey		= N'HKEY_LOCAL_MACHINE',
+															@key		= N'SOFTWARE\Policies\Microsoft\Windows\DeviceGuard',
+															@value_name	= N'LsaCfgFlags',
+															@value		= @vbs_gpo_lsa_cfg_flags OUTPUT,
+															@no_output	= N'no_output';
+
+								IF @vbs_policy_enabled = 1
+									OR @vbs_hvci_enabled = 1
+									OR @vbs_secure_kernel_running = 1
+									OR @vbs_credguard_enabled = 1
+									OR @vbs_lsa_cfg_flags IN (1, 2)
+									OR @vbs_gpo_enabled = 1
+									OR @vbs_gpo_hvci IN (1, 2)
+									OR @vbs_gpo_lsa_cfg_flags IN (1, 2)
+									BEGIN
+										SET @vbs_features = STUFF(
+											  CASE WHEN @vbs_policy_enabled = 1 OR @vbs_gpo_enabled = 1 THEN N', VBS enabled by policy' ELSE N'' END
+											+ CASE WHEN @vbs_hvci_enabled = 1 OR @vbs_gpo_hvci IN (1, 2) THEN N', Memory Integrity (HVCI)' ELSE N'' END
+											+ CASE WHEN @vbs_credguard_enabled = 1 OR @vbs_lsa_cfg_flags IN (1, 2) OR @vbs_gpo_lsa_cfg_flags IN (1, 2) THEN N', Credential Guard' ELSE N'' END
+											+ CASE WHEN @vbs_secure_kernel_running = 1 THEN N', secure kernel running' ELSE N'' END
+											, 1, 2, N'');
+
+										INSERT  INTO #BlitzResults
+											( CheckID ,
+											  Priority ,
+											  FindingsGroup ,
+											  Finding ,
+											  URL ,
+											  Details
+											)
+										SELECT  277 AS CheckId,
+												250 AS Priority,
+												'Server Info' AS FindingsGroup,
+												'Virtualization-Based Security (VBS) Enabled' AS Finding,
+												'https://www.brentozar.com/go/vbs' AS URL,
+												N'Windows Virtualization-Based Security is '
+												+ CASE WHEN @vbs_secure_kernel_running = 1 THEN N'running' ELSE N'configured' END
+												+ N' on this server ('
+												+ @vbs_features
+												+ N'). '
+												+ CASE WHEN @vbs_secure_kernel_running = 1 THEN N''
+													   ELSE N'The registry only shows configuration, so confirm it is actually running: msinfo32 should say Virtualization-based security: Running. ' END
+												+ N'VBS runs Windows itself under Hyper-V, and the extra layer can cost SQL Server noticeable CPU throughput. Benchmark with it off before deciding whether the security tradeoff is worth it.' AS Details;
+									END;
+
+								END;
+
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
 										WHERE   DatabaseName IS NULL AND CheckID = 212 )
 								BEGIN																		
 								
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 212) WITH NOWAIT;
+						        /* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						        IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						        BEGIN
+						        EXEC sys.sp_executesql N'
 
 						        INSERT INTO #Instances (Instance_Number, Instance_Name, Data_Field)
-								EXEC master.sys.xp_regread @rootkey = 'HKEY_LOCAL_MACHINE',
-								                           @key = 'SOFTWARE\Microsoft\Microsoft SQL Server',
-								                           @value_name = 'InstalledInstances'
-								
+								EXEC master.sys.xp_regread @rootkey = ''HKEY_LOCAL_MACHINE'',
+								                           @key = ''SOFTWARE\Microsoft\Microsoft SQL Server'',
+								                           @value_name = ''InstalledInstances'';';
+						        END;
+
                                 IF (SELECT COUNT(*) FROM #Instances) > 1
                                 BEGIN
 
@@ -9977,6 +10326,7 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 106) WITH NOWAIT;
 								
+								BEGIN TRY
 								INSERT  INTO #BlitzResults
 										( CheckID ,
 										  Priority ,
@@ -9997,6 +10347,15 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 												) as Details
 										FROM    ::fn_trace_gettable( @base_tracefilename, default )
 										WHERE EventClass BETWEEN 65500 and 65600;
+                                END TRY
+                                BEGIN CATCH
+                                    /* The live trace can roll over or be mid-write after the earlier read succeeded. */
+                                    SET @TraceFileIssue = 1;
+                                    INSERT INTO #BlitzResults (CheckID, Priority, FindingsGroup, Finding, URL, Details)
+                                    VALUES (106, 250, 'Server Info', 'Default Trace Could Not Be Read',
+                                        'https://www.brentozar.com/go/trace',
+                                        'Unable to read the default trace. Other checks will continue. Error: ' + ERROR_MESSAGE());
+                                END CATCH;
 							END; /* CheckID 106 */
 
 							IF NOT EXISTS ( SELECT  1
@@ -10157,11 +10516,10 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 								
 								IF @Debug IN (1, 2) RAISERROR('Running CheckId [%d].', 0, 1, 232) WITH NOWAIT;
                                 
-								IF OBJECT_ID('tempdb..#MasterFiles') IS NOT NULL
-									DROP TABLE #MasterFiles;
+								IF OBJECT_ID('tempdb..#MasterFiles') IS NOT NULL DROP TABLE #MasterFiles;
 								CREATE TABLE #MasterFiles (database_id INT, file_id INT, type_desc NVARCHAR(50), name NVARCHAR(255), physical_name NVARCHAR(255), size BIGINT);
 								/* Azure SQL Database doesn't have sys.master_files, so we have to build our own. */
-								IF ((SERVERPROPERTY('Edition')) = 'SQL Azure' 
+								IF (@IsAzureSQLDB = 1
 									 AND (OBJECT_ID('sys.master_files') IS NULL))
 									SET @StringToExecute = 'INSERT INTO #MasterFiles (database_id, file_id, type_desc, name, physical_name, size) SELECT DB_ID(), file_id, type_desc, name, physical_name, size FROM sys.database_files;';
 								ELSE
@@ -10191,7 +10549,7 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
                         /* CheckID 260 - Security - SQL Server service account is member of Administrators */
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
-										WHERE   DatabaseName IS NULL AND CheckID = 260 ) AND @ProductVersionMajor >= 10 
+										WHERE   DatabaseName IS NULL AND CheckID = 260 )
 							BEGIN
                                 
 								IF (SELECT value_in_use FROM  sys.configurations WHERE [name] = 'xp_cmdshell') = 1
@@ -10236,7 +10594,7 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
                         /* CheckID 261 - Security - SQL Server Agent service account is member of Administrators */
 						IF NOT EXISTS ( SELECT  1
 										FROM    #SkipChecks
-										WHERE   DatabaseName IS NULL AND CheckID = 261 ) AND @ProductVersionMajor >= 10 
+										WHERE   DatabaseName IS NULL AND CheckID = 261 )
 							BEGIN
 								
 								IF (SELECT value_in_use FROM  sys.configurations WHERE [name] = 'xp_cmdshell') = 1
@@ -10355,7 +10713,7 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 					END; /* IF @CheckServerInfo = 1 */
 			END; /* IF ( ( SERVERPROPERTY('ServerName') NOT IN ( SELECT ServerName */
 
-				/* Delete priorites they wanted to skip. */
+				/* Delete priorities they wanted to skip. */
 				IF @IgnorePrioritiesAbove IS NOT NULL
 					DELETE  #BlitzResults
 					WHERE   [Priority] > @IgnorePrioritiesAbove AND CheckID <> -1;
@@ -10451,44 +10809,59 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 						
 				IF @EmailRecipients IS NOT NULL
 					BEGIN
-					
-					IF @Debug IN (1, 2) RAISERROR('Sending an email.', 0, 1) WITH NOWAIT;
-					
-					/* Database mail won't work off a local temp table. I'm not happy about this hacky workaround either. */
-					IF (OBJECT_ID('tempdb..##BlitzResults', 'U') IS NOT NULL) DROP TABLE ##BlitzResults;
-					SELECT * INTO ##BlitzResults FROM #BlitzResults;
-					SET @query_result_separator = char(9);
-					SET @StringToExecute = 'SET NOCOUNT ON;SELECT [Priority] , [FindingsGroup] , [Finding] , [DatabaseName] , [URL] ,  [Details] , CheckID FROM ##BlitzResults ORDER BY Priority , FindingsGroup , Finding , DatabaseName , Details; SET NOCOUNT OFF;';
-					SET @EmailSubject = 'sp_Blitz Results for ' + @@SERVERNAME;
-					SET @EmailBody = 'sp_Blitz ' + CAST(CONVERT(DATETIME, @VersionDate, 102) AS VARCHAR(100)) + '. http://FirstResponderKit.org';
-					IF @EmailProfile IS NULL
-						EXEC msdb.dbo.sp_send_dbmail
-							@recipients = @EmailRecipients,
-							@subject = @EmailSubject,
-							@body = @EmailBody,
-							@query_attachment_filename = 'sp_Blitz-Results.csv',
-							@attach_query_result_as_file = 1,
-							@query_result_header = 1,
-							@query_result_width = 32767,
-							@append_query_error = 1,
-							@query_result_no_padding = 1,
-							@query_result_separator = @query_result_separator,
-							@query = @StringToExecute;
+
+					IF @IsAzureSQLDB = 1
+						BEGIN
+							IF @Debug IN (1, 2) RAISERROR('Skipping email - Database Mail is not available on Azure SQL Database.', 0, 1) WITH NOWAIT;
+							PRINT 'Email output is not supported on Azure SQL Database (Database Mail / msdb.dbo.sp_send_dbmail is unavailable). Skipping email send.';
+						END;
 					ELSE
-						EXEC msdb.dbo.sp_send_dbmail
-							@profile_name = @EmailProfile,
-							@recipients = @EmailRecipients,
-							@subject = @EmailSubject,
-							@body = @EmailBody,
-							@query_attachment_filename = 'sp_Blitz-Results.csv',
-							@attach_query_result_as_file = 1,
-							@query_result_header = 1,
-							@query_result_width = 32767,
-							@append_query_error = 1,
-							@query_result_no_padding = 1,
-							@query_result_separator = @query_result_separator,
-							@query = @StringToExecute;
-					IF (OBJECT_ID('tempdb..##BlitzResults', 'U') IS NOT NULL) DROP TABLE ##BlitzResults;
+						BEGIN
+
+						IF @Debug IN (1, 2) RAISERROR('Sending an email.', 0, 1) WITH NOWAIT;
+
+						/* Database mail won't work off a local temp table. I'm not happy about this hacky workaround either. */
+						IF (OBJECT_ID('tempdb..##BlitzResults', 'U') IS NOT NULL) DROP TABLE ##BlitzResults;
+						SELECT * INTO ##BlitzResults FROM #BlitzResults;
+						SET @query_result_separator = char(9);
+						SET @StringToExecute = 'SET NOCOUNT ON;SELECT [Priority] , [FindingsGroup] , [Finding] , [DatabaseName] , [URL] ,  [Details] , CheckID FROM ##BlitzResults ORDER BY Priority , FindingsGroup , Finding , DatabaseName , Details; SET NOCOUNT OFF;';
+						SET @EmailSubject = 'sp_Blitz Results for ' + @@SERVERNAME;
+						SET @EmailBody = 'sp_Blitz ' + CAST(CONVERT(DATETIME, @VersionDate, 102) AS VARCHAR(100)) + '. http://FirstResponderKit.org';
+						/* Cross-database read: Azure SQL DB rejects these names at compile time, so this runs dynamically. #4040 */
+						IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 5 /* not Azure SQL DB */
+						BEGIN
+						EXEC sys.sp_executesql N'IF @EmailProfile IS NULL
+							EXEC msdb.dbo.sp_send_dbmail
+								@recipients = @EmailRecipients,
+								@subject = @EmailSubject,
+								@body = @EmailBody,
+								@query_attachment_filename = ''sp_Blitz-Results.csv'',
+								@attach_query_result_as_file = 1,
+								@query_result_header = 1,
+								@query_result_width = 32767,
+								@append_query_error = 1,
+								@query_result_no_padding = 1,
+								@query_result_separator = @query_result_separator,
+								@query = @StringToExecute;
+						ELSE
+							EXEC msdb.dbo.sp_send_dbmail
+								@profile_name = @EmailProfile,
+								@recipients = @EmailRecipients,
+								@subject = @EmailSubject,
+								@body = @EmailBody,
+								@query_attachment_filename = ''sp_Blitz-Results.csv'',
+								@attach_query_result_as_file = 1,
+								@query_result_header = 1,
+								@query_result_width = 32767,
+								@append_query_error = 1,
+								@query_result_no_padding = 1,
+								@query_result_separator = @query_result_separator,
+								@query = @StringToExecute;',
+						    N'@EmailProfile SYSNAME, @EmailRecipients VARCHAR(MAX), @EmailSubject NVARCHAR(255), @EmailBody NVARCHAR(MAX), @StringToExecute NVARCHAR(4000), @query_result_separator CHAR(1)',
+						    @EmailProfile = @EmailProfile, @EmailRecipients = @EmailRecipients, @EmailSubject = @EmailSubject, @EmailBody = @EmailBody, @StringToExecute = @StringToExecute, @query_result_separator = @query_result_separator;
+						END;
+						IF (OBJECT_ID('tempdb..##BlitzResults', 'U') IS NOT NULL) DROP TABLE ##BlitzResults;
+						END;
 				END;
 
 				/* Checks if @OutputServerName is populated with a valid linked server, and that the database name specified is valid */
@@ -10497,14 +10870,21 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 				DECLARE @LinkedServerDBCheck NVARCHAR(2000);
 				DECLARE @ValidLinkedServerDB INT;
 				DECLARE @tmpdbchk table (cnt int);
-				IF @OutputServerName IS NOT NULL
+				IF @OutputServerName IS NOT NULL AND @IsAzureSQLDB = 1
 					BEGIN
-						
+						IF @Debug IN (1, 2) RAISERROR('Skipping linked server output - not supported on Azure SQL Database.', 0, 1) WITH NOWAIT;
+						PRINT 'Linked server output (@OutputServerName) is not supported on Azure SQL Database. Skipping remote output.';
+						SET @ValidOutputServer = 0;
+						SET @ValidOutputLocation = 0;
+					END;
+				ELSE IF @OutputServerName IS NOT NULL
+					BEGIN
+
 						IF @Debug IN (1, 2) RAISERROR('Outputting to a remote server.', 0, 1) WITH NOWAIT;
-						
+
 						IF EXISTS (SELECT server_id FROM sys.servers WHERE QUOTENAME([name]) = @OutputServerName)
 							BEGIN
-								SET @LinkedServerDBCheck = 'SELECT 1 WHERE EXISTS (SELECT * FROM '+@OutputServerName+'.master.sys.databases WHERE QUOTENAME([name]) = '''+@OutputDatabaseName+''')';
+								SET @LinkedServerDBCheck = 'SELECT 1 WHERE EXISTS (SELECT * FROM '+@OutputServerName+'.master.sys.databases WHERE QUOTENAME([name]) = N'''+REPLACE(@OutputDatabaseName, N'''', N'''''')+''')';
 								INSERT INTO @tmpdbchk EXEC sys.sp_executesql @LinkedServerDBCheck;
 								SET @ValidLinkedServerDB = (SELECT COUNT(*) FROM @tmpdbchk);
 								IF (@ValidLinkedServerDB > 0)
@@ -10553,13 +10933,13 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 							+ @OutputDatabaseName
 							+ '; IF EXISTS(SELECT * FROM '
 							+ @OutputDatabaseName
-							+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = '''
-							+ @OutputSchemaName
+							+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = N'''
+							+ REPLACE(@OutputSchemaName, N'''', N'''''')
 							+ ''') AND NOT EXISTS (SELECT * FROM '
 							+ @OutputDatabaseName
-							+ '.INFORMATION_SCHEMA.TABLES WHERE QUOTENAME(TABLE_SCHEMA) = '''
-							+ @OutputSchemaName + ''' AND QUOTENAME(TABLE_NAME) = '''
-							+ @OutputTableName + ''') CREATE TABLE '
+							+ '.INFORMATION_SCHEMA.TABLES WHERE QUOTENAME(TABLE_SCHEMA) = N'''
+							+ REPLACE(@OutputSchemaName, N'''', N'''''') + ''' AND QUOTENAME(TABLE_NAME) = N'''
+							+ REPLACE(@OutputTableName, N'''', N'''''') + ''') CREATE TABLE '
 							+ @OutputSchemaName + '.'
 							+ @OutputTableName
 							+ ' (ID INT IDENTITY(1,1) NOT NULL,
@@ -10577,10 +10957,9 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 								CONSTRAINT [PK_' + CAST(NEWID() AS CHAR(36)) + '] PRIMARY KEY CLUSTERED (ID ASC));';
 						IF @ValidOutputServer = 1
 							BEGIN
-								SET @StringToExecute = REPLACE(@StringToExecute,''''+@OutputSchemaName+'''',''''''+@OutputSchemaName+'''''');
-								SET @StringToExecute = REPLACE(@StringToExecute,''''+@OutputTableName+'''',''''''+@OutputTableName+'''''');
+								SET @StringToExecute = REPLACE(@StringToExecute, N'''', N'''''');
 								SET @StringToExecute = REPLACE(@StringToExecute,'[XML]','[NVARCHAR](MAX)');
-								EXEC('EXEC('''+@StringToExecute+''') AT ' + @OutputServerName);
+								EXEC(N'EXEC(N'''+@StringToExecute+''') AT ' + @OutputServerName);
 							END;
 						ELSE
 							BEGIN
@@ -10595,8 +10974,8 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 								SET @StringToExecute = N' IF EXISTS(SELECT * FROM '
 								+ @OutputServerName + '.'
 								+ @OutputDatabaseName
-								+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = '''
-								+ @OutputSchemaName + ''') INSERT '
+								+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = N'''
+								+ REPLACE(@OutputSchemaName, N'''', N'''''') + ''') INSERT '
 								+ @OutputServerName + '.'
 								+ @OutputDatabaseName + '.'
 								+ @OutputSchemaName + '.'
@@ -10613,8 +10992,8 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 								BEGIN
 									SET @StringToExecute = N' IF EXISTS(SELECT * FROM '
 								+ @OutputDatabaseName
-								+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = '''
-								+ @OutputSchemaName + ''') INSERT '
+								+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = N'''
+								+ REPLACE(@OutputSchemaName, N'''', N'''''') + ''') INSERT '
 								+ @OutputDatabaseName + '.'
 								+ @OutputSchemaName + '.'
 								+ @OutputTableName
@@ -10626,8 +11005,8 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
                                 begin
 								SET @StringToExecute = N' IF EXISTS(SELECT * FROM '
 								+ @OutputDatabaseName
-								+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = '''
-								+ @OutputSchemaName + ''') INSERT '
+								+ '.INFORMATION_SCHEMA.SCHEMATA WHERE QUOTENAME(SCHEMA_NAME) = N'''
+								+ REPLACE(@OutputSchemaName, N'''', N'''''') + ''') INSERT '
 								+ @OutputDatabaseName + '.'
 								+ @OutputSchemaName + '.'
 								+ @OutputTableName
@@ -10647,8 +11026,8 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 							END;
 						ELSE
 							BEGIN
-								SET @StringToExecute = N' IF (OBJECT_ID(''tempdb..'
-									+ @OutputTableName
+								SET @StringToExecute = N' IF (OBJECT_ID(N''tempdb..'
+									+ REPLACE(@OutputTableName, N'''', N'''''')
 									+ ''') IS NOT NULL) DROP TABLE ' + @OutputTableName + ';'
 									+ 'CREATE TABLE '
 									+ @OutputTableName
@@ -10676,7 +11055,7 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 					END;
 				ELSE IF (SUBSTRING(@OutputTableName, 2, 1) = '#')
 					BEGIN
-						RAISERROR('Due to the nature of Dymamic SQL, only global (i.e. double pound (##)) temp tables are supported for @OutputTableName', 16, 0);
+						RAISERROR('Due to the nature of Dynamic SQL, only global (i.e. double pound (##)) temp tables are supported for @OutputTableName', 16, 0);
 					END;
 
 				DECLARE @separator AS VARCHAR(1);
@@ -10741,8 +11120,8 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 																   END
 																   + CASE WHEN r.Finding <> COALESCE(rPrior.Finding,N'') AND r.Finding <> COALESCE(rNext.Finding,N'') THEN N'- ' + COALESCE(r.Finding,N'') + N' ' + COALESCE(r.DatabaseName, N'') + N' - ' + COALESCE(r.Details,N'') + @crlf
 																	      WHEN r.Finding <> COALESCE(rPrior.Finding,N'') AND r.Finding = rNext.Finding AND r.Details = rNext.Details THEN N'- ' + COALESCE(r.Finding,N'') + N' - ' + COALESCE(r.Details,N'') + @crlf + @crlf + N'    * ' + COALESCE(r.DatabaseName, N'') + @crlf
-																	      WHEN r.Finding <> COALESCE(rPrior.Finding,N'') AND r.Finding = rNext.Finding THEN N'- ' + COALESCE(r.Finding,N'') + @crlf + @crlf + CASE WHEN r.DatabaseName IS NULL THEN N'' ELSE  N'    * ' + COALESCE(r.DatabaseName,N'') END + CASE WHEN r.Details <> rPrior.Details THEN N'  - ' + COALESCE(r.Details,N'') + @crlf ELSE '' END
-																	      ELSE CASE WHEN r.DatabaseName IS NULL THEN N'' ELSE  N'    * ' + COALESCE(r.DatabaseName,N'') END + CASE WHEN r.Details <> rPrior.Details THEN N'  - ' + COALESCE(r.Details,N'') + @crlf ELSE N'' + @crlf END
+																	      WHEN r.Finding <> COALESCE(rPrior.Finding,N'') AND r.Finding = rNext.Finding THEN N'- ' + COALESCE(r.Finding,N'') + @crlf + @crlf + CASE WHEN r.DatabaseName IS NULL THEN N'' ELSE  N'    * ' + COALESCE(r.DatabaseName,N'') END + CASE WHEN COALESCE(r.Details, N'') <> COALESCE(rPrior.Details, N'') THEN N'  - ' + COALESCE(r.Details,N'') + @crlf ELSE '' END
+																	      ELSE CASE WHEN r.DatabaseName IS NULL THEN N'' ELSE  N'    * ' + COALESCE(r.DatabaseName,N'') END + CASE WHEN COALESCE(r.Details, N'') <> COALESCE(rPrior.Details, N'') THEN N'  - ' + COALESCE(r.Details,N'') + @crlf ELSE N'' + @crlf END
 																   END + @crlf
 															     FROM Results r
 															     LEFT OUTER JOIN Results rPrior ON r.rownum = rPrior.rownum + 1
@@ -10860,18 +11239,11 @@ IF @ProductVersionMajor >= 10 AND  NOT EXISTS ( SELECT  1
 	   Cleanups - drop temporary tables that have been created by this SP.													 
     */
 																 
-	IF(OBJECT_ID('tempdb..#InvalidLogins') IS NOT NULL)
-	BEGIN
-		EXEC sp_executesql N'DROP TABLE #InvalidLogins;';
-	END;
-
-	IF OBJECT_ID('tempdb..#AlertInfo') IS NOT NULL
-	BEGIN
-		EXEC sp_executesql N'DROP TABLE #AlertInfo;';
-	END;
+	IF OBJECT_ID('tempdb..#InvalidLogins') IS NOT NULL DROP TABLE #InvalidLogins;
+	IF OBJECT_ID('tempdb..#AlertInfo') IS NOT NULL DROP TABLE #AlertInfo;
 
 	/*
-	Reset the Nmumeric_RoundAbort session state back to enabled if it was disabled earlier. 
+	Reset the Numeric_RoundAbort session state back to enabled if it was disabled earlier. 
 	See Github issue #2302 for more info.
 	*/
 	IF @NeedToTurnNumericRoundabortBackOn = 1
