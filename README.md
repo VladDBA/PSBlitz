@@ -321,6 +321,8 @@ Note that parameters like `-DebugMode` and `-MaxTimeout` are only available in c
 
 As of version 6.0.0 you can also run PSBlitzUI.ps1 by simply right-clicking on the script and then clicking on "Run With PowerShell". This will open a GUI form to provide input parameters instead of running it from the command line.
 
+In `PSBlitzGUI.ps1`, the Options tab includes a **Remember settings for next time** checkbox, which is off by default. When enabled, GUI settings are saved to `%APPDATA%\PSBlitz\gui.json` after a successful launch and restored the next time the GUI opens. Passwords and Query Store interval dates are not saved. Unchecking the option deletes the saved settings.
+
 Otherwise you can navigate in PowerShell to the directory where the script is and execute it by providing parameters and appropriate values.
 
 - Examples:
