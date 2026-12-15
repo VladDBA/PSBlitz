@@ -20,6 +20,7 @@
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
 
 if (-not ([System.Management.Automation.PSTypeName]'User32Msg').Type) {
     Add-Type -Namespace '' -Name 'User32Msg' -MemberDefinition @'
@@ -87,7 +88,7 @@ function New-Txt {
             [User32Msg]::SendMessage($this.Handle, 0x00D3, [IntPtr]1, [IntPtr]4) | Out-Null
         })
     $t.Text = $Default
-    if ($Pw) {  $t.PasswordChar = [char]0x25CF }
+    if ($Pw) { $t.PasswordChar = [char]0x25CF }
     return $t
 }
 
@@ -127,12 +128,15 @@ function New-Dtp {
 
 ###Main form
 $form = New-Object System.Windows.Forms.Form
+$form.SuspendLayout()
 $form.Text = "PSBlitz $PSBlitzVersion"
 $form.Size = [System.Drawing.Size]::new(560, 675)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
 $form.MaximizeBox = $false
 $form.Font = $MainFont
+$form.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
 
 ###Tab control
 $tabs = New-Object System.Windows.Forms.TabControl
@@ -197,19 +201,19 @@ $noteTenantId.ForeColor = $GrayColor
 $tabConn.Controls.AddRange(@($lblTenantId, $tTenantId, $noteTenantId))
 
 $cAADAuth.Add_CheckedChanged({
-    $tLogin.Enabled = -not $cAADAuth.Checked
-    $tPass.Enabled = -not $cAADAuth.Checked
-    $cEncrypt.Enabled = -not $cAADAuth.Checked
-    $tAADLogin.Enabled = $cAADAuth.Checked
-    $tTenantId.Enabled = $cAADAuth.Checked
-    if ($cAADAuth.Checked) {
-        $tLogin.Text = ""
-        $tPass.Text = ""
-    } else {
-        $tAADLogin.Text = ""
-        $tTenantId.Text = ""
-    }
-})
+        $tLogin.Enabled = -not $cAADAuth.Checked
+        $tPass.Enabled = -not $cAADAuth.Checked
+        $cEncrypt.Enabled = -not $cAADAuth.Checked
+        $tAADLogin.Enabled = $cAADAuth.Checked
+        $tTenantId.Enabled = $cAADAuth.Checked
+        if ($cAADAuth.Checked) {
+            $tLogin.Text = ""
+            $tPass.Text = ""
+        } else {
+            $tAADLogin.Text = ""
+            $tTenantId.Text = ""
+        }
+    })
 
 $y += 52
 $tDB = New-Txt 155 $y 340
@@ -340,9 +344,9 @@ $dtQSEnd = New-Dtp 200 $y 180
 $tabAdv.Controls.AddRange(@((New-Lbl "QS interval end" 10 $y 185), $dtQSEnd))
 
 $cQSInterval.Add_CheckedChanged({
-    $dtQSStart.Enabled = $cQSInterval.Checked
-    $dtQSEnd.Enabled = $cQSInterval.Checked
-})
+        $dtQSStart.Enabled = $cQSInterval.Checked
+        $dtQSEnd.Enabled = $cQSInterval.Checked
+    })
 
 $y += 34
 $nMaxTO = New-Num 200 $y 90 10 3600 1000
@@ -366,6 +370,10 @@ $tabAdv.Controls.Add($cForceExcel)
 $y += 28
 $cRetryTimeout = New-Chk "Retry on timeout (up to 3 retries with 5s delay)" 10 $y 490
 $tabAdv.Controls.Add($cRetryTimeout)
+
+$y += 28
+$cDebugInfo = New-Chk "Include additional debug information" 10 $y 490
+$tabAdv.Controls.Add($cDebugInfo)
 
 # ---------------------------------------------------------------------------
 # Bottom bar: Help | [status] | Run PSBlitz | Close
@@ -407,6 +415,7 @@ ADVANCED TAB
   - Max user databases   Index database limit threshold (default 50, HTML only).
   - Force Excel app      Use Excel app for output even if ImportExcel module is installed.
   - Retry on timeout     Retry timed-out checks up to 3 times with a 5-second delay.
+  - Debug information    Include additional information for troubleshooting.
 "@,
             "PSBlitz GUI - Help",
             [System.Windows.Forms.MessageBoxButtons]::OK,
@@ -437,8 +446,8 @@ $lblCredit.Size = [System.Drawing.Size]::new(120, 16)
 $lblCredit.Font = $SmallFont
 $lblCredit.LinkColor = $BlueColor
 $lblCredit.Add_LinkClicked({
-    Start-Process "https://vladdba.com/"
-})
+        Start-Process "https://vladdba.com/"
+    })
 $form.Controls.Add($lblCredit)
 
 $btnRun = New-Object System.Windows.Forms.Button
@@ -569,19 +578,39 @@ $btnRun.Add_Click({
         }
         if ($cForceExcel.Checked) { [void]$cmd.Append(" -ForceExcelApp") }
         if ($cRetryTimeout.Checked) { [void]$cmd.Append(" -RetryOnTimeout") }
+        if ($cDebugInfo.Checked) { [void]$cmd.Append(" -DebugInfo") }
 
         ###Encode and launch in a new console window
         $encoded = [Convert]::ToBase64String(
             [System.Text.Encoding]::Unicode.GetBytes($cmd.ToString())
         )
 
-        Start-Process -FilePath $PSExe -ArgumentList @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-EncodedCommand", $encoded
-        )
+        $splatLaunch = @{
+            FilePath     = $PSExe
+            ArgumentList = @(
+                "-NoProfile",
+                "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", $encoded
+            )
+            ErrorAction  = "Stop"
+        }
+        try {
+            Start-Process @splatLaunch
+        } catch {
+            $lblStatus.Text = "Failed to launch PSBlitz."
+            $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(192, 0, 0)
+            [System.Windows.Forms.MessageBox]::Show(
+                "PSBlitz could not be launched:`n$($_.Exception.Message)",
+                "PSBlitz GUI - Launch Error",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+            return
+        }
 
+        $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(0, 128, 0)
         $lblStatus.Text = "PSBlitz launched - check the new console window."
     })
 
+$form.ResumeLayout($true)
 [void]$form.ShowDialog()
