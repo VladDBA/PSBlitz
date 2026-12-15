@@ -51,6 +51,10 @@ if ($versionLine -and $versionLine.Matches[0].Groups[1].Success) {
     $PSBlitzVersion = $versionLine.Matches[0].Groups[1].Value
 }
 
+###Saved GUI settings location
+$SettingsDir = Join-Path -Path ([Environment]::GetFolderPath("ApplicationData")) -ChildPath "PSBlitz"
+$SettingsFile = Join-Path -Path $SettingsDir -ChildPath "gui.json"
+
 ###Use the same PowerShell executable that launched this GUI
 $PSExe = if ($PSVersionTable.PSVersion.Major -ge 7) { "pwsh" } else { "powershell" }
 
@@ -307,6 +311,14 @@ $cSkipSec = New-Chk "Security" 240 82 215
 $grpSkip.Controls.AddRange(@($cSkipFrag, $cSkipStats, $cSkipDead, $cSkipCache, $cSkipQS, $cSkipSec))
 $tabOpts.Controls.Add($grpSkip)
 
+$y += 155
+$cRemember = New-Chk "Remember settings for next time" 10 $y 490
+$tabOpts.Controls.Add($cRemember)
+$noteRemember = New-Lbl "Saved to %APPDATA%\PSBlitz\gui.json on launch. Passwords are never saved." 30 ($y + 22) 470 16
+$noteRemember.Font = $SmallFont
+$noteRemember.ForeColor = $GrayColor
+$tabOpts.Controls.Add($noteRemember)
+
 # ---------------------------------------------------------------------------
 # Tab: Advanced
 # ---------------------------------------------------------------------------
@@ -376,6 +388,95 @@ $cDebugInfo = New-Chk "Include additional debug information" 10 $y 490
 $tabAdv.Controls.Add($cDebugInfo)
 
 # ---------------------------------------------------------------------------
+# Remembered settings
+# ---------------------------------------------------------------------------
+###AADAuth must come before the login fields because its CheckedChanged handler clears them.
+###Password, Query Store dates, and DebugInfo are intentionally not persisted.
+$PersistedControls = [ordered]@{
+    AADAuth          = $cAADAuth
+    Server           = $tServer
+    SQLLogin         = $tLogin
+    Encrypt          = $cEncrypt
+    AADLogin         = $tAADLogin
+    TenantId         = $tTenantId
+    Database         = $tDB
+    InDepth          = $cInDepth
+    ToHTML           = $cToHTML
+    ZipOutput        = $cZip
+    KeepPSOpen       = $cKeepOpen
+    BlitzWhoDelay    = $nDelay
+    OutputDir        = $tOutDir
+    SkipIndexFrag    = $cSkipFrag
+    SkipStatsInfo    = $cSkipStats
+    SkipDeadlock     = $cSkipDead
+    SkipPlanCache    = $cSkipCache
+    SkipQueryStore   = $cSkipQS
+    SkipSecurity     = $cSkipSec
+    CacheTop         = $nCacheTop
+    CacheMinutesBack = $nCacheMins
+    QueryStoreTop    = $nQSTop
+    UseQSInterval    = $cQSInterval
+    MaxTimeout       = $nMaxTO
+    ConnTimeout      = $nConnTO
+    MaxUsrDBs        = $nMaxDBs
+    ForceExcelApp    = $cForceExcel
+    RetryOnTimeout   = $cRetryTimeout
+}
+
+function Save-GuiSettings {
+    $settings = [ordered]@{ SchemaVersion = 1 }
+    foreach ($entry in $PersistedControls.GetEnumerator()) {
+        $ctl = $entry.Value
+        if ($ctl -is [System.Windows.Forms.CheckBox]) {
+            $settings[$entry.Key] = $ctl.Checked
+        } elseif ($ctl -is [System.Windows.Forms.NumericUpDown]) {
+            $settings[$entry.Key] = [int]$ctl.Value
+        } else {
+            $settings[$entry.Key] = $ctl.Text.Trim()
+        }
+    }
+    if (-not (Test-Path -Path $SettingsDir)) {
+        New-Item -ItemType Directory -Path $SettingsDir -Force -ErrorAction Stop | Out-Null
+    }
+    $splatSaveSettings = @{
+        Path        = $SettingsFile
+        Value       = ($settings | ConvertTo-Json)
+        Encoding    = "UTF8"
+        ErrorAction = "Stop"
+    }
+    Set-Content @splatSaveSettings
+}
+
+function Import-GuiSettings {
+    if (-not (Test-Path -Path $SettingsFile)) { return $false }
+    try {
+        $saved = Get-Content -Path $SettingsFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if ($null -eq $saved) { return $false }
+    foreach ($entry in $PersistedControls.GetEnumerator()) {
+        $prop = $saved.PSObject.Properties[$entry.Key]
+        if ($null -eq $prop -or $null -eq $prop.Value) { continue }
+        $ctl = $entry.Value
+        $val = $prop.Value
+        try {
+            if ($ctl -is [System.Windows.Forms.CheckBox]) {
+                if ($val -is [bool]) { $ctl.Checked = $val }
+            } elseif ($ctl -is [System.Windows.Forms.NumericUpDown]) {
+                $num = [decimal]$val
+                $ctl.Value = [Math]::Min([Math]::Max($num, $ctl.Minimum), $ctl.Maximum)
+            } elseif ($val -is [string]) {
+                $ctl.Text = $val
+            }
+        } catch {
+            continue
+        }
+    }
+    return $true
+}
+
+# ---------------------------------------------------------------------------
 # Bottom bar: Help | [status] | Run PSBlitz | Close
 # ---------------------------------------------------------------------------
 $btnHelp = New-Object System.Windows.Forms.Button
@@ -404,6 +505,8 @@ OPTIONS TAB
   - Session capture interval    Seconds between session activity snapshots (default 10).
   - Output directory     Where to save the output folder (default: PSBlitz dir).
   - Skip Checks          Exclude specific diagnostic steps from the run.
+  - Remember settings    Save the current settings (except the password) after a successful launch.
+                         Unticking it deletes the saved settings.
 
 ADVANCED TAB
   - Cache top N          Queries returned from plan cache (default 10).
@@ -610,6 +713,26 @@ $btnRun.Add_Click({
 
         $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(0, 128, 0)
         $lblStatus.Text = "PSBlitz launched - check the new console window."
+
+        if ($cRemember.Checked) {
+            try {
+                Save-GuiSettings
+            } catch {
+                $lblStatus.Text = "PSBlitz launched - settings could not be saved."
+            }
+        }
+    })
+
+###Restore remembered settings; the file only exists if "Remember settings" was ticked
+if (Import-GuiSettings) {
+    $cRemember.Checked = $true
+}
+
+###Unticking "Remember settings" forgets the saved file immediately
+$cRemember.Add_CheckedChanged({
+        if (-not $cRemember.Checked -and (Test-Path -Path $SettingsFile)) {
+            Remove-Item -Path $SettingsFile -Force -ErrorAction SilentlyContinue
+        }
     })
 
 $form.ResumeLayout($true)
