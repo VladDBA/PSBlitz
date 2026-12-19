@@ -1348,6 +1348,12 @@ IF ( @audit_level >= 2 )
                        N'Review the error message for details on what went wrong.');
       END CATCH;
 
+      IF ( @engine_edition = 8 )
+        BEGIN
+            DELETE FROM #FailedLogins
+            WHERE  [Text] LIKE N'Login failed for user ''AzureSQLConnectivityChecker''%';
+        END;
+
       DECLARE @failed_login_counts BIGINT,
               @min_date            DATETIME,
               @max_date            DATETIME;

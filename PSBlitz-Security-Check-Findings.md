@@ -84,6 +84,7 @@
 **[2] - Failed login attempt findings**
 `Failed login attempts detected` summarizes the current and previous error log: Priority 1 if 10 or more failed login attempts are found; Priority 2 if fewer than 10.
 Attempts are additionally grouped by login name and client address (top 20 groups): any group targeting `sa` is reported as `Failed login attempts targeting sa` (Priority 1); other groups with 10 or more attempts are reported as `Repeated failed login attempts` (Priority 1 if 100 or more attempts, otherwise Priority 2).
+On Azure SQL Managed Instance, failed attempts for `AzureSQLConnectivityChecker` are excluded from both the summary and grouped findings.
 
 **[3] - xp_cmdshell findings are mutually exclusive**
 Only one of the five xp_cmdshell findings fires per run depending on the service account and proxy account configuration: (a) Priority 1 - service account is admin/LocalSystem *and* a non-admin proxy exists; (b) Priority 1 - service account is admin/LocalSystem with no proxy, *or* the proxy account is an admin; (c) Priority 2 - local Administrators group membership could not be determined (e.g. the caller is not a sysadmin); (d) Priority 2 - no proxy and service account is not admin/LocalSystem; (e) Priority 3 - non-admin proxy exists and service account is not admin/LocalSystem.
