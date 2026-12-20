@@ -393,10 +393,10 @@ $storedHashes = @{
 	"GetDbInfo.sql"                      = "EE4BAD7941FDC25819294D8653148AB66CFD07FD3EE66E73D7D68D09EFA8BE37"
 	"GetAzureSQLDBInfo.sql"              = "8A18348F7B87C2F5DA047B103E3BF4FEBB455E7498F0C93644DC2CD7E7255506"
 	"GetObjectsWithDangerousOptions.sql" = "AFE74F2FE6D6077AEBF169CC16DE036B08980846E6795DC342372AB8C2A132A9"
-	"spQuickieStore_NonSPLatest.sql"     = "BEA8E6978D1747346377416BA696CE61E6C48D1D502552FBDE74A8CC48A280C9"
+	"spQuickieStore_NonSPLatest.sql"     = "E56311561CE3B779AEA54B2D29FF51040D05F157DBD5F7AA0A1FBC3D5F8BFE7B"
 	"GetQSStatus.sql"                    = "A0D6E7B1C6BC5B0ED5FDF6FD14C5927729F883CB491342F81DCD9BD48A4ACCFE"
 	"spBlitzBackups_NonSPLatest.sql"     = "2CD0B692B3A901922632801D19B3F1350A8DE107FF5A766689B3EA9B64C7B91E"
-	"GetSecurityChecks.sql"              = "CAD8B73C14D6BDD28C4033B9C7FFCBEBFDB93C8C79BB7A583075FAF8C4216BD0"
+	"GetSecurityChecks.sql"              = "F40DD22179D502C28B276B278EFAA8624F82C5A1D92DD1708C6A1D351E7D3955"
 }
 
 #Set path+name of the input Excel file
@@ -651,7 +651,6 @@ function Get-FileIntegrity {
 		[hashtable]$storedHashes
 	)
 	$integrityOK = $true
-	$failedFiles = @()
 
 	# Only check .sql files
 	$sqlFiles = $fileList | Where-Object { $_.ToLower().EndsWith('.sql') }
@@ -659,9 +658,14 @@ function Get-FileIntegrity {
 	foreach ($file in $sqlFiles) {
 		$FileToHash = Join-Path -Path $FilesPath -ChildPath $file
 		[string]$currentHash = Get-FileHash $FileToHash | Select-Object -ExpandProperty Hash
-		if ($storedHashes[$file] -ne $currentHash) {
-			Write-Host "Integrity check failed for $file" -ForegroundColor Red
-			$failedFiles += $file
+		[string]$storedHash = $storedHashes[$file]
+		if ($storedHash -ne $currentHash) {
+			if ($integrityOK) {
+				Write-Host "Integrity check failed:" -ForegroundColor Red
+			}
+			Write-Host $file -ForegroundColor Yellow
+			Write-Host "  Current: $currentHash" -ForegroundColor Red
+			Write-Host "  Stored:  $storedHash" -ForegroundColor Red
 			$integrityOK = $false
 		}
 	}
@@ -669,9 +673,7 @@ function Get-FileIntegrity {
 	if ($integrityOK) {
 		Write-PSBlitzDebug "All .sql files passed the integrity check."
 	} else {
-		Write-Host "The following file(s) failed the integrity check:" -ForegroundColor Red
-		$failedFiles | ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
-		Write-Host "File integrity check failed. Script execution terminated." -ForegroundColor Red
+		Write-Host "Script execution terminated." -ForegroundColor Red
 		Read-Host -Prompt "$ExitPrompt"
 		exit
 	}
