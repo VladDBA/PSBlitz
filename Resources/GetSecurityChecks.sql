@@ -1158,7 +1158,11 @@ SELECT 205,
        + QUOTENAME([target].[name]) + N', which '
        + [tp].[reason] + N'.' + @crlf
        + N'This allows ' + QUOTENAME([pri].[name])
-       + N' to execute code with the privileges of ' + QUOTENAME([target].[name]) + N'.',
+       + N' to execute code with the privileges of ' + QUOTENAME([target].[name]) + N'.'
+       + @crlf
+       + N'Additionally, on instances that do not have the December 2026 security patch, anyone with the ALTER ANY LOGIN permission can reset the password of '
+       + QUOTENAME([pri].[name])
+       + N' and use it to escalate their privileges to those of ' + QUOTENAME([target].[name]) + N'.',
        N'Review if ' + QUOTENAME([pri].[name])
        + N' really needs to impersonate '
        + QUOTENAME([target].[name]) + N'.' + @crlf
@@ -1253,6 +1257,10 @@ SELECT 212,
            WHEN N'ALTER ANY LOGIN' THEN N'This permission allows creating, altering, and dropping logins, changing their passwords, and enabling or disabling them.'
                                         + @crlf
                                         + N'It can be used to take over non-privileged logins or to create new ones, and its impact is similar to the securityadmin role.'
+                                        + @crlf
+                                        + N'Additionally, on instances that do not have the December 2026 security patch, this permission can be abused for privilege escalation'
+                                        + @crlf
+                                        + N'if there are logins that can impersonate high-privileged logins (see the "Login with IMPERSONATE permission on privileged logins" finding).'
            WHEN N'ALTER ANY SERVER ROLE' THEN N'This permission allows creating, altering, and dropping user-defined server roles and managing their membership.'
                                               + @crlf
                                               + N'If any user-defined server role holds powerful permissions, this becomes a privilege escalation path.'
@@ -1273,7 +1281,10 @@ SELECT 212,
        N'Review if ' + QUOTENAME([pri].[name])
        + N' really needs the ' + [perm].[permission_name]
        + N' permission. If not, revoke it.',
-       NULL
+       CASE
+         WHEN [perm].[permission_name] = N'ALTER ANY LOGIN' THEN N'https://vladdba.com/CVE-2026-66823'
+         ELSE NULL
+       END
 FROM   sys.[server_principals] AS [pri]
        INNER JOIN sys.[server_permissions] AS [perm]
                ON [perm].[grantee_principal_id] = [pri].[principal_id]

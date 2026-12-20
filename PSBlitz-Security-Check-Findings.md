@@ -11,7 +11,8 @@
 | 1 | Excessive Privileges | [Execute permission on xp_cmdshell](https://vladdba.com/xp-cmdshell) *(Windows only, when a proxy account is configured)* |
 | 1 | Excessive Privileges | [sysadmin role member](https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles) |
 | 1 | Excessive Privileges | [securityadmin role member](https://vladdba.com/PrivEscPermissions) |
-| 1 | Excessive Privileges | Login with ALTER ANY LOGIN, ALTER ANY SERVER ROLE or UNSAFE ASSEMBLY permission [8] |
+| 1 | Excessive Privileges | [Login with ALTER ANY LOGIN permission](https://vladdba.com/CVE-2026-66823) [8] |
+| 1 | Excessive Privileges | Login with ALTER ANY SERVER ROLE or UNSAFE ASSEMBLY permission [8] |
 | 1 | Excessive Privileges | db_owner role membership in system database [1] |
 | 1 | Excessive Privileges | Powerful database role membership in system database [1] |
 | 1 | Excessive Privileges | Nested roles in system database [1] |
@@ -22,7 +23,7 @@
 | 1 | Linked Server Security | [Linked server with \[sa\] as catch-all](https://vladdba.com/LinkedServers) |
 | 1 | Privilege Escalation Path | [Login with CONTROL SERVER permission](https://vladdba.com/PrivEscPermissions) |
 | 1 | Privilege Escalation Path | [Login with IMPERSONATE ANY LOGIN permission](https://vladdba.com/PrivEscPermissions) |
-| 1 | Privilege Escalation Path | [Login with IMPERSONATE permission on privileged logins](https://vladdba.com/PrivEscPermissions) |
+| 1 | Privilege Escalation Path | [Login with IMPERSONATE permission on privileged logins](https://vladdba.com/PrivEscPermissions) [13] |
 | 1 | Privilege Escalation Path | [High-privilege permission granted to public server role](https://vladdba.com/PrivEscPermissions) |
 | 1 | Privilege Escalation Path | [Trustworthy database with privileged owner](https://vladdba.com/TrustworthySysadmin) [6] |
 | 1 | Remote Code Execution | [xp_cmdshell enabled - sysadmin privileged OS access](https://vladdba.com/xp-cmdshell) *(Windows only)* [3] |
@@ -129,7 +130,7 @@ IDs are never reused or renumbered, and are grouped by area:
 | 202 | Fixed server role members (sysadmin, securityadmin, dbcreator, serveradmin, processadmin, setupadmin, bulkadmin, diskadmin, ##MS_DatabaseManager##, ##MS_LoginManager##, ##MS_SecurityDefinitionReader##, ##MS_ServerSecurityStateReader##) |
 | 203 | Login with CONTROL SERVER permission |
 | 204 | Login with IMPERSONATE ANY LOGIN permission |
-| 205 | Login with IMPERSONATE permission on privileged logins |
+| 205 | Login with IMPERSONATE permission on privileged logins (see [13]) |
 | 206 | Login with ALTER SETTINGS permission |
 | 207 | Permission granted to public server role |
 | 208 | High-privilege permission granted to public server role |
@@ -187,7 +188,8 @@ A database owner is considered privileged if it is `sa`, a member of `sysadmin` 
 `UNSAFE` assemblies are Priority 1 and `EXTERNAL_ACCESS` assemblies Priority 2 while CLR integration is enabled. If `clr enabled` is off, both are reported at Priority 3 since they cannot execute until someone enables it.
 
 **[8] - Other powerful server level permissions**
-Reported for enabled logins and server roles that have the permission granted directly (disabled logins, `sa`, `sysadmin`, `public`, `NT SERVICE\*` accounts and `##...##` principals are skipped). `ALTER ANY LOGIN`, `ALTER ANY SERVER ROLE` and `UNSAFE ASSEMBLY` are Priority 1, all the others Priority 2. The permission name is part of the finding, e.g. `Login with ALTER TRACE permission`.
+Reported for enabled logins and server roles that have the permission granted directly (disabled logins, `sa`, `sysadmin`, `public`, `NT SERVICE\*` accounts and `##...##` principals are skipped). `ALTER ANY LOGIN`, `ALTER ANY SERVER ROLE` and `UNSAFE ASSEMBLY` are Priority 1, all the others Priority 2. The permission name is part of the finding, e.g. `Login with ALTER TRACE permission`. Each permission a principal holds is reported as its own finding.
+The `ALTER ANY LOGIN` finding links to the write-up of CVE-2026-66823: on instances without the December 2026 security patch, the holder of this permission can reset the password of a lower-privileged login that has `IMPERSONATE` on a privileged login (reported by `Login with IMPERSONATE permission on privileged logins`) and use it to escalate to sysadmin-equivalent access. SQL Server already blocks `ALTER ANY LOGIN` holders from altering logins that are sysadmin or securityadmin members or have `CONTROL SERVER` or `IMPERSONATE ANY LOGIN`, but not logins that can impersonate them.
 
 **[9] - Server audit coverage**
 The check looks at 23 audit action groups covering failed and successful logins, changes to logins, roles, permissions, principals and ownership (server and database level), impersonation, DBCC, server state and operations, and changes to the audit itself. A group counts as covered only if it is part of an enabled server audit specification, belonging to an enabled audit that is running, with no filter predicate on the audit (SQL Server 2012+). Priority 2 if none of the groups are covered, Priority 3 if some are. The finding lists the groups that are missing and the ones that are only covered by a filtered audit.
@@ -201,3 +203,6 @@ Reported when `value` and `value_in_use` differ in `sys.configurations` for the 
 
 **[12] - Orphaned database users**
 SQL, Windows user and Windows group database users that use instance level authentication and are mapped to a SID that doesn't exist as a login. Users without a login, contained database users, `dbo`, `guest` and system users are excluded. Only checked in user databases that are safe to query for permissions, on SQL Server 2012+, and requires sysadmin or `VIEW ANY DEFINITION` so that all logins are visible, otherwise the check is reported as `Check Failed`.
+
+**[13] - IMPERSONATE on privileged logins**
+Reported when a login or server role has `IMPERSONATE` (or `CONTROL`) on a login that is `sa`, a member of `sysadmin` or `securityadmin`, or holds `CONTROL SERVER` or `IMPERSONATE ANY LOGIN`. On instances without the December 2026 security patch (CVE-2026-66823), the finding also serves as the second half of an escalation chain: anyone with `ALTER ANY LOGIN` (see [8]) can reset the password of the impersonating login and then impersonate the privileged one.
