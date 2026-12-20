@@ -83,7 +83,7 @@ function New-Lbl {
 }
 
 function New-Txt {
-    param([int]$X, [int]$Y, [int]$W = 340, [string]$Default = "", [bool]$Pw = $false)
+    param([int]$X, [int]$Y, [int]$W = 340, [string]$Default = "")
     $t = New-Object System.Windows.Forms.TextBox
     $t.Location = [System.Drawing.Point]::new($X, $Y)
     $t.Size = [System.Drawing.Size]::new($W, 24)
@@ -92,7 +92,6 @@ function New-Txt {
             [User32Msg]::SendMessage($this.Handle, 0x00D3, [IntPtr]1, [IntPtr]4) | Out-Null
         })
     $t.Text = $Default
-    if ($Pw) { $t.PasswordChar = [char]0x25CF }
     return $t
 }
 
@@ -171,8 +170,10 @@ $noteLogin.ForeColor = $GrayColor
 $tabConn.Controls.Add($noteLogin)
 
 $y += 55
-$tPass = New-Txt 155 $y 340 "" $true
-$tabConn.Controls.AddRange(@((New-Lbl "Password" 10 $y), $tPass))
+$notePassword = New-Lbl "For SQL Login, PSBlitz prompts for the password in the console after launch." 10 $y 485 22
+$notePassword.Font = $SmallFont
+$notePassword.ForeColor = $GrayColor
+$tabConn.Controls.Add($notePassword)
 
 $y += 35
 $cEncrypt = New-Chk "Encrypt SQL connection (requires trusted certificate)" 10 $y 490
@@ -206,13 +207,11 @@ $tabConn.Controls.AddRange(@($lblTenantId, $tTenantId, $noteTenantId))
 
 $cAADAuth.Add_CheckedChanged({
         $tLogin.Enabled = -not $cAADAuth.Checked
-        $tPass.Enabled = -not $cAADAuth.Checked
         $cEncrypt.Enabled = -not $cAADAuth.Checked
         $tAADLogin.Enabled = $cAADAuth.Checked
         $tTenantId.Enabled = $cAADAuth.Checked
         if ($cAADAuth.Checked) {
             $tLogin.Text = ""
-            $tPass.Text = ""
         } else {
             $tAADLogin.Text = ""
             $tTenantId.Text = ""
@@ -491,7 +490,7 @@ CONNECTION TAB
   - Server        Required. Accepts: HostName\Instance, HostName,Port,
                 HostName, or an Azure endpoint.
   - SQL Login     Leave blank for Windows integrated security.
-  - Password      Required only when SQL Login is specified.
+                When specified, PSBlitz prompts for the password in the console after launch.
   - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server certificate.
                 Microsoft Entra authentication always encrypts connections.
   - Database      Leave blank to run against the whole instance.
@@ -585,6 +584,7 @@ $btnRun.Add_Click({
 
         ###Build the PSBlitz call as a PowerShell expression (single-quoted values)
         ###Using -EncodedCommand avoids all shell-escaping issues for paths and passwords
+        ###SQL login passwords are entered in the PSBlitz console, not passed in the command.
         $cmd = [System.Text.StringBuilder]::new()
         [void]$cmd.Append("& '$(EscSQ $PSBlitzScript)'")
         [void]$cmd.Append(" -ServerName '$(EscSQ $serverVal)'")
@@ -601,10 +601,8 @@ $btnRun.Add_Click({
             }
         } else {
             $loginVal = $tLogin.Text.Trim()
-            $passVal = $tPass.Text
             if (-not [string]::IsNullOrWhiteSpace($loginVal)) {
                 [void]$cmd.Append(" -SQLLogin '$(EscSQ $loginVal)'")
-                [void]$cmd.Append(" -SQLPass '$(EscSQ $passVal)'")
             }
         }
         if ($cEncrypt.Checked -and -not $cAADAuth.Checked) {
