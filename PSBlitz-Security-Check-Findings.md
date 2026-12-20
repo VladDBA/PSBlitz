@@ -2,7 +2,6 @@
 
 | Priority | Findings Group | Finding |
 |----------|---------------|---------|
-| 1 | Incomplete Results | Checks executed without sysadmin privileges [5] |
 | 1 | Excessive Privileges | sa login is enabled |
 | 1 | Excessive Privileges | [Member of local Administrators group](https://vladdba.com/AdministratorsToSysadmin) *(Windows only)* |
 | 1 | Excessive Privileges | [SQL Server service account in Administrators group](https://vladdba.com/SQLServerSvcAccount) *(Windows only)* |
@@ -72,9 +71,76 @@
 | 3 | Linked Server Security | [Linked server with explicit mapping to remote login](https://vladdba.com/LinkedServers) |
 | 3 | Linked Server Security | [Linked server using impersonation](https://vladdba.com/LinkedServers) |
 | 3 | Remote Code Execution | [xp_cmdshell enabled - proxy account](https://vladdba.com/xp-cmdshell) *(Windows only)* [3] |
-| 3 | Check Failed | [Could not enumerate local Administrators group members](https://vladdba.com/AdministratorsToSysadmin) *(Windows only)* |
-| 3 | Check Failed | Could not read login auditing configuration |
-| 50 | Check Failed | Check failed for [database] |
+| 50 | Incomplete Results | Checks executed without sysadmin privileges [5] |
+| 50 | Check Failed | [Could not enumerate local Administrators group members](https://vladdba.com/AdministratorsToSysadmin) *(Windows only)* |
+| 50 | Check Failed | Could not read login auditing configuration |
+| 50 | Check Failed | *\<check name\>* - failed (database level checks also list the affected database) |
+
+## Check IDs
+
+Every check has an internal Check ID that is used for documentation and troubleshooting purposes only, it is not part of the HTML or Excel output.
+A check keeps its Check ID for all the rows it produces, including its `Check Failed` rows (Priority 50) when it can't run due to missing permissions or an error.
+IDs are never reused or renumbered, and are grouped by area:
+
+| Range | Area |
+|-------|------|
+| 1xx | Instance configuration |
+| 2xx | Logins, permissions and passwords |
+| 3xx | Failed logins and other entries in the instance log |
+| 4xx | Database level configurations |
+| 5xx | Service accounts, host OS and SQL Server Agent |
+| 9xx | Meta (information about the security check run itself) |
+
+| Check ID | Check |
+|----------|-------|
+| 101 | xp_cmdshell enabled (all variants, see [3]) |
+| 102 | Mixed mode authentication enabled |
+| 103 | Linked server with \[sa\] as catch-all |
+| 104 | Linked server with catch-all |
+| 105 | Linked server using self-mapping |
+| 106 | Linked server without a security context |
+| 107 | Linked server with explicit mapping to remote login |
+| 108 | Linked server using impersonation |
+| 109 | Database Mail XPs enabled |
+| 110 | CLR enabled |
+| 111 | CLR enabled without CLR strict security |
+| 112 | OLE Automation Procedures enabled |
+| 113 | Ad Hoc Distributed Queries enabled |
+| 114 | Cross-database ownership chaining enabled |
+| 115 | Startup stored procedure |
+| 116 | Remote access enabled |
+| 117 | External REST endpoint enabled |
+| 201 | sa login is enabled (including renamed) |
+| 202 | Fixed server role members (sysadmin, securityadmin, dbcreator, serveradmin, ##MS_DatabaseManager##) |
+| 203 | Login with CONTROL SERVER permission |
+| 204 | Login with IMPERSONATE ANY LOGIN permission |
+| 205 | Login with IMPERSONATE permission on privileged logins |
+| 206 | Login with ALTER SETTINGS permission |
+| 207 | Permission granted to public server role |
+| 208 | High-privilege permission granted to public server role |
+| 209 | Execute permission on xp_cmdshell |
+| 210 | Weak passwords (same as login name, common password, blank password) |
+| 211 | Login with CHECK_POLICY off |
+| 301 | Failed login auditing not enabled |
+| 302 | Failed login attempts (summary, targeting sa and repeated attempts, see [2]) |
+| 303 | Limited number of error logs retained |
+| 401 | db_owner role membership |
+| 402 | Powerful database role membership |
+| 403 | Nested roles |
+| 404 | guest user enabled |
+| 405 | UNSAFE and EXTERNAL_ACCESS CLR assemblies |
+| 406 | Permission granted to public database role |
+| 407 | EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role |
+| 408 | Database with cross-database ownership chaining enabled |
+| 409 | Trustworthy databases and databases owned by privileged logins |
+| 501 | Local Administrators group members |
+| 502 | SQL Server and SQL Server Agent service accounts in Administrators group |
+| 503 | SQL Server Agent service using built-in elevated account |
+| 504 | SQL Server service using built-in elevated account |
+| 505 | SQL Server service account in sysadmin |
+| 506 | SQL Server Agent job executing OS commands |
+| 507 | Agent job runs at startup |
+| 900 | Checks executed without sysadmin privileges |
 
 ---
 
