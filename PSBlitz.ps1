@@ -151,6 +151,16 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Switch which tells PSBlitz.ps1 to run a more in-depth check against the instance/database. 
  Omit for default check.
 
+.PARAMETER Now
+ Switch used to get a quick snapshot of what's happening now, without having to wait for index and the bulk of 
+ cache-related information to be returned.
+ Similar to a default check, but it automatically skips the instance health, waits since startup, Query Store, 
+ index-related, backup, and security checks, and limits the plan cache analysis to the past 30 minutes.
+ Deadlock information is limited to the past 2 hours.
+ Statistics info is only retrieved if -CheckDB is specified.
+ Not compatible with -InDepth (-InDepth is ignored) and -CacheMinutesBack (30 minutes is always used).
+ Only available from the command line and the GUI, not from interactive mode.
+
 .PARAMETER CheckDB
  Used to provide the name of a specific database against which sp_BlitzIndex, sp_BlitzCache, 
  and sp_BlitzLock will be ran. Omit to run against the whole instance.
@@ -255,6 +265,11 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Run it against the whole instance listening on port 1433 on host Server01, with default checks via integrated security
 
 .EXAMPLE
+ PS>.\PSBlitz.ps1 Server01\SQL01 -Now
+ Get a quick snapshot of what's happening now on the instance, skipping instance health, waits since startup, 
+ Query Store, index-related, backup, and security checks, and only looking 30 minutes back in the plan cache.
+
+.EXAMPLE
  PS>.\PSBlitz.ps1 Server01\SQL01 -InDepth
  Run it against the whole instance, with in-depth checks via integrated security
 
@@ -320,6 +335,7 @@ param(
 	[string]$AADLogin,
 	[string]$TenantId,
 	[switch]$InDepth,
+	[switch]$Now,
 	[string]$CheckDB,
 	[string]$Help,
 	[ValidateRange(1, 120)]
@@ -447,6 +463,10 @@ function Get-PSBlitzHelp {
 -TenantId		- the Azure AD tenant ID (GUID) or domain (e.g. contoso.com) to authenticate
 		against; use when multiple tenants are available or the default context is wrong
 -InDepth		- switch used to run a more in-depth check against the instance/database, omit for a basic check
+-Now			- switch used to get a quick snapshot of what's happening now; similar to a basic check, but skips
+		instance health, waits since startup, Query Store, index-related, backup, and security checks, 
+		and only looks 30 minutes back in the plan cache. Stats info is only retrieved if -CheckDB is specified.
+		Not compatible with -InDepth and -CacheMinutesBack. Not available in interactive mode.
 -CheckDB		- used to provide the name of a specific database to run some of the checks against, 
 		omit to run against the whole instance
 -OutputDir		- used to provide a path where the output directory should be saved to.
@@ -478,6 +498,8 @@ You can either run the script directly in PowerShell from its directory:
 	Write-Host ".\PSBlitz.ps1 Server01" -fore green
 	Write-Host "`n Run it against the whole instance, with in-depth checks via integrated security"
 	Write-Host ".\PSBlitz.ps1 Server01\SQL01 -InDepth" -fore green
+	Write-Host "`n Get a quick snapshot of what's happening now on the instance"
+	Write-Host ".\PSBlitz.ps1 Server01\SQL01 -Now" -fore green
 	Write-Host "`n Run it against the whole instance and output the report as HTML"
 	Write-Host ".\PSBlitz.ps1 Server01\SQL01 -InDepth -ToHTML" -fore green
 	Write-Host "`n Run it with in-depth checks, limit sp_BlitzIndex, sp_BlitzCache, and sp_BlitzLock to 
@@ -1866,6 +1888,21 @@ if (![string]::IsNullOrEmpty($QueryStoreIntervalStart)) {
 	}
 }
 
+if (($Now) -and ($InteractiveMode -eq 1)) {
+	Write-Host " -Now is only available from the command line and the GUI, it will be ignored." -Fore Yellow
+	$Now = $false
+}
+if ($Now) {
+	if ($InDepth) {
+		Write-Host " -InDepth is not compatible with -Now and will be ignored." -Fore Yellow
+		$InDepth = $false
+	}
+	if (($CacheMinutesBack -gt 0) -and ($CacheMinutesBack -ne 30)) {
+		Write-Host " -CacheMinutesBack $CacheMinutesBack is not compatible with -Now, 30 minutes will be used instead." -Fore Yellow
+	}
+	$CacheMinutesBack = 30
+}
+
 if (($InteractiveMode -eq 0) -and (-not $AADAuth) -and (!([string]::IsNullOrEmpty($SQLLogin))) -and ([string]::IsNullOrEmpty($SQLPass))) {
 	Write-Host " You've provided a SQL login, but no password." -Fore Yellow
 	$SecSQLPass = Read-Host -Prompt "Password" -AsSecureString
@@ -2096,7 +2133,7 @@ if (!([string]::IsNullOrEmpty($CheckDB))) {
 	}
 	Invoke-ClearVariables CheckDBSet, CheckDBAdapter, CheckDBQuery
 
-} elseif ($IsAzureSQLDB -eq $false) {
+} elseif (($IsAzureSQLDB -eq $false) -and (-not $Now)) {
 	#if we're not in Azure SQL DB mode and no database was provided, get a user database count
 	Write-Host "Checking user database count..." -NoNewline
 	$CheckDBQuery = New-Object System.Data.SqlClient.SqlCommand
@@ -2430,7 +2467,7 @@ if ($script:StepOutcome -eq "Success") {
 #####################################################################################
 $StepStart = Get-Date
 $StepEnd = Get-Date
-$ParametersUsed = "InDepth:$InDepth; CheckDB:$CheckDB;`n BlitzWhoDelay:$BlitzWhoDelay; MaxTimeout:$MaxTimeout"
+$ParametersUsed = "InDepth:$InDepth; Now:$Now; CheckDB:$CheckDB;`n BlitzWhoDelay:$BlitzWhoDelay; MaxTimeout:$MaxTimeout"
 $ParametersUsed += ";`n ConnTimeout:$ConnTimeout; CacheTop:$CacheTop;`n ASDBName:$ASDBName; CacheMinutesBack:$CacheMinutesBack"
 $ParametersUsed += if ($IsQueryStoreInterval) { ";`n QueryStoreIntervalStart:$QueryStoreIntervalStart; QueryStoreIntervalEnd:$QueryStoreIntervalEnd" } else { "" }
 $ParametersUsed += ";`n QueryStoreTop:$QueryStoreTop"
@@ -2445,6 +2482,9 @@ try {
 	Write-Host "       Starting" -NoNewline 
 	if ($InDepth) {
 		Write-Host " in-depth" -NoNewline
+	}
+	if ($Now) {
+		Write-Host " snapshot" -NoNewline
 	}
 	if (!([string]::IsNullOrEmpty($CheckDB))) {
 		Write-Host " database-specific" -NoNewline
@@ -2947,7 +2987,12 @@ $SortableTable `n $htmlTable1 `n $JumpToTop `n $htmlBlock `n $HTMLBodyEnd
 	#####################################################################################
 	#						sp_BlitzBackups												#
 	#####################################################################################
-	if (-not $IsAzureSQLDB) {
+	if ($Now) {
+		$StepStart = Get-Date
+		$StepEnd = Get-Date
+		Write-Host " Skipping backup info check (-Now)."
+		Add-LogRow "Backup Info" "Skipped" "Skipped by -Now"
+	} elseif (-not $IsAzureSQLDB) {
 		Write-Host " Retrieving backup info... " -NoNewline
 		$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "spBlitzBackups_NonSPLatest.sql"
 		[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
@@ -3040,6 +3085,11 @@ $SortableTable `n $htmlTable1 `n $JumpToTop `n $htmlBlock `n $HTMLBodyEnd
 		$StepEnd = Get-Date
 		Write-Host " Azure SQL DB - skipping instance health."
 		Add-LogRow "sp_Blitz" "Skipped" "Azure SQL DB"
+	} elseif ($Now) {
+		$StepStart = Get-Date
+		$StepEnd = Get-Date
+		Write-Host " Skipping instance health check (-Now)."
+		Add-LogRow "sp_Blitz" "Skipped" "Skipped by -Now"
 	} else {
 		Write-Host " Retrieving instance health data... " -NoNewline
 		$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "spBlitz_NonSPLatest.sql"
@@ -3138,7 +3188,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 	#####################################################################################
 	#						Security Checks												#
 	#####################################################################################
-	if ((-not $IsAzureSQLDB) -and ($SkipChecks -notcontains "Security")) {
+	if ((-not $IsAzureSQLDB) -and (-not $Now) -and ($SkipChecks -notcontains "Security")) {
 		Write-Host " Retrieving instance security information... " -NoNewline
 		$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "GetSecurityChecks.sql"
 		[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
@@ -3172,7 +3222,7 @@ $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		}
 	} else {
 		Write-Host " Instance security checks - skipped." 
-		Add-LogRow "Security Checks" "Skipped" "Azure SQL DB or skipped by user choice"
+		Add-LogRow "Security Checks" "Skipped" "Azure SQL DB, -Now, or skipped by user choice"
 	}
 
 	#####################################################################################
@@ -3640,7 +3690,10 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		if no specific database name has been provided, check BlitzCache results for any database that
 		might account for 2/3 of all the records returned by BlitzCache
 	#>
-	if (($SkipChecks -contains "QueryStore") -or ($QueryStoreTop -eq 0)) {
+	if ($Now) {
+		Write-Host " Skipping Query Store check (-Now)"
+		Add-LogRow "Query Store Info" "Skipped" "Skipped by -Now"
+	} elseif (($SkipChecks -contains "QueryStore") -or ($QueryStoreTop -eq 0)) {
 		Write-Host " Skipping Query Store check as requested"
 		Add-LogRow "Query Store Info" "Skipped" "Query Store check skipped by user"
 	} else {
@@ -3798,7 +3851,9 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 	#						sp_BlitzIndex												#
 	#####################################################################################
 	#Building a list of values for $Modes
-	if ($InDepth) {
+	if ($Now) {
+		$Modes = @()
+	} elseif ($InDepth) {
 		$Modes = @("1", "2", "4")
 	} else {
 		$Modes = @("0")
@@ -3815,7 +3870,12 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 	$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "spBlitzIndex_NonSPLatest.sql"
 	[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 	#Set specific database to check if a name was provided
-	if (!([string]::IsNullOrEmpty($CheckDB))) {
+	if ($Now) {
+		$StepStart = Get-Date
+		$StepEnd = Get-Date
+		Write-Host " Skipping index checks (-Now)."
+		Add-LogRow "sp_BlitzIndex" "Skipped" "Skipped by -Now"
+	} elseif (!([string]::IsNullOrEmpty($CheckDB))) {
 		[string]$Query = $Query -replace $OldCheckDBStr, $NewCheckDBStr
 		[string]$Query = $Query -replace ";SET @GetAllDatabases = 1;", ";SET @GetAllDatabases = 0;"
 		Write-Host " Retrieving index info for $CheckDB"
@@ -3963,7 +4023,14 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 			[string]$Query = $Query -replace $OldCheckDBStr, $NewCheckDBStr
 		}
 		#Change date range if execution time so far > 15min
-		if ([Math]::Round($CurrRunTime) -gt 15) {
+		if ($Now) {
+			$DefaultDeadlockStart = "@StartDate = DATEADD(DAY,-15, GETDATE()),"
+			if (-not $Query.Contains($DefaultDeadlockStart)) {
+				throw "Could not set the -Now deadlock lookback: the expected start date was not found."
+			}
+			$Query = $Query.Replace($DefaultDeadlockStart, "@StartDate = DATEADD(HOUR,-2, GETDATE()),")
+			Write-Host " (past 2 hours) " -NoNewline
+		} elseif ([Math]::Round($CurrRunTime) -gt 15) {
 			$CurrMin = [Math]::Round($CurrRunTime)
 			Write-Host ""
 			Write-Host " ->Current execution time is $CurrMin minutes"
@@ -4148,7 +4215,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		}
 
 		### get index frag info
-		if ($SkipChecks -notcontains "IndexFrag") {
+		if (($SkipChecks -notcontains "IndexFrag") -and (-not $Now)) {
 			$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "GetIndexInfoForWholeDB.sql"
 			[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 			if ($DBSwitched -ne "Y") {
@@ -4456,6 +4523,15 @@ finally {
 			$IntroSheetName = "Intro"
 		}
 		$ExcelSheetUpd = Get-PSBlitzWorksheet $IntroSheetName
+		if ($Now) {
+			if ($UseImportExcel) {
+				$ExcelSheetUpd.Cells[26, 3].Value = "An overview of deadlocks recorded in the past 2 hours."
+				$ExcelSheetUpd.Cells[26, 4].Value = "sp_BlitzLock @StartDate = DATEADD(HOUR,-2, GETDATE()), @EndDate = GETDATE()"
+			} else {
+				$ExcelSheetUpd.Cells.Item(26, 3) = "An overview of deadlocks recorded in the past 2 hours."
+				$ExcelSheetUpd.Cells.Item(26, 4) = "sp_BlitzLock @StartDate = DATEADD(HOUR,-2, GETDATE()), @EndDate = GETDATE()"
+			}
+		}
 
 		if ($IsAzureSQLDB) {
 			$DeleteRows = @(17, 15, 14, 13, 12, 11)
@@ -4467,6 +4543,7 @@ finally {
 				} else {
 					$ExcelSheetUpd.Cells.Item(12, 1).EntireRow.Delete() | Out-Null
 				}
+				$IntroRow12Deleted = $true
 				$DeleteSheets += @("DB Scoped Config")
 			}
 			#delete the Azure SQL DB Info row
@@ -4476,6 +4553,21 @@ finally {
 
 		if (([string]::IsNullOrEmpty($CheckDB)) -and ([string]::IsNullOrEmpty($DBName)) -and ($IsAzureSQLDB -eq $false)) {
 			$DeleteSheets += @("Statistics Info", "Index Fragmentation")
+		}
+		if ($Now) {
+			$DeleteSheets += @("Instance Health", "Recoverability", "Backup Details", "Instance Security",
+				"Index Diagnostics", "Index Fragmentation", "Query Store CPU", "Query Store Duration")
+			$DeleteSheets = @($DeleteSheets | Select-Object -Unique)
+			#Intro sheet rows of the skipped checks, the Statistics Info row is removed along with its sheet
+			$NowIntroRows = @(32, 31, 21, 19, 17, 15, 14, 13)
+			if (([string]::IsNullOrEmpty($CheckDB)) -and ($IsAzureSQLDB -eq $false)) {
+				$NowIntroRows += 20
+			}
+			#Rows after row 12 shift up if the DB Scoped Config row has already been deleted
+			if ($IntroRow12Deleted) {
+				$NowIntroRows = @($NowIntroRows | ForEach-Object { if ($_ -gt 12) { $_ - 1 } else { $_ } })
+			}
+			$DeleteRows = @($DeleteRows + $NowIntroRows | Sort-Object -Unique -Descending)
 		}
 		if ($UseImportExcel) {
 			foreach ($SheetName in $DeleteSheets) {
@@ -4594,7 +4686,8 @@ finally {
 				<title>PSBlitz Output For $InstName</title>`n</head>`n<body>
     <h1>PSBlitz Output For $($InstName.Replace(".database.windows.net", "")) $AzureEnv </h1>
 	$DarkModeDiv
-	<h2>$DbPortion</h2>`n<table class="IntroTbl">
+	<h2>$DbPortion</h2>
+	$(if($Now){"<p>Snapshot check (-Now): instance health, waits since startup, Query Store, index, backup, and security checks were skipped, and the plan cache analysis was limited to the past 30 minutes.</p>"})`n<table class="IntroTbl">
 				<tr><th>Generated With</th>`n<th>Version</th>
 				<th>Execution start</th>`n<th>Execution end</th>
 				<th>Duration<br>(hh:mm:ss)</th></tr>`n<tr>
@@ -4880,8 +4973,13 @@ finally {
 				$PageName = "Deadlock Information"
 				$Plans = "<td class=`"tooltip`" title=`"Only if deadlock-related plans are still in the plan cache`">$HTMLChk*</td>"
 				$DLGraphs = "<td>$HTMLChk</td>"
-				$QuerySource += "Similar to sp_BlitzLock @StartDate = DATEADD(DAY, -15, GETDATE()), @EndDate = GETDATE(); "
-				$Description = "Information about the deadlocks recorded in the default extended events session."
+				if ($Now) {
+					$QuerySource += "Similar to sp_BlitzLock @StartDate = DATEADD(HOUR, -2, GETDATE()), @EndDate = GETDATE(); "
+					$Description = "Information about deadlocks recorded in the default extended events session during the past 2 hours."
+				} else {
+					$QuerySource += "Similar to sp_BlitzLock @StartDate = DATEADD(DAY, -15, GETDATE()), @EndDate = GETDATE(); "
+					$Description = "Information about the deadlocks recorded in the default extended events session."
+				}
 				#$AdditionalInfo = "Outputs deadlock graphs as .xdl files and execution plans as .sqlplan files."
 			} elseif ($File.Name -like "ExecutionLog*") {
 				$QuerySource = ""

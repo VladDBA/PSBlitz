@@ -138,8 +138,6 @@ $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
 $form.MaximizeBox = $false
 $form.Font = $MainFont
-$form.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
-$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
 
 ###Tab control
 $tabs = New-Object System.Windows.Forms.TabControl
@@ -261,6 +259,20 @@ $cInDepth = New-Chk "In-depth check" 10 $y
 $tabOpts.Controls.Add($cInDepth)
 
 $y += 28
+$cNow = New-Chk "Quick snapshot of what's happening now" 10 $y 490
+$tabOpts.Controls.Add($cNow)
+$noteNow = New-Lbl "Skips instance health, index, Query Store, backup, and security checks; plan cache limited to 30 minutes." 30 ($y + 22) 470 16
+$noteNow.Font = $SmallFont
+$noteNow.ForeColor = $GrayColor
+$tabOpts.Controls.Add($noteNow)
+
+$cNow.Add_CheckedChanged({
+        if ($cNow.Checked) { $cInDepth.Checked = $false }
+        $cInDepth.Enabled = -not $cNow.Checked
+        $nCacheMins.Enabled = -not $cNow.Checked
+    })
+
+$y += 44
 $cToHTML = New-Chk "Output report as HTML (instead of Excel)" 10 $y
 $tabOpts.Controls.Add($cToHTML)
 
@@ -400,6 +412,7 @@ $PersistedControls = [ordered]@{
     TenantId         = $tTenantId
     Database         = $tDB
     InDepth          = $cInDepth
+    Now              = $cNow
     ToHTML           = $cToHTML
     ZipOutput        = $cZip
     KeepPSOpen       = $cKeepOpen
@@ -499,6 +512,10 @@ CONNECTION TAB
 
 OPTIONS TAB
   - In-depth check        Runs more thorough diagnostics (takes longer).
+  - Quick snapshot        Gets a quick snapshot of what's happening now: skips instance health,
+                         waits since startup, Query Store, index, backup, and security checks,
+                         and only looks 30 minutes back in the plan cache. Stats info is only
+                         retrieved if a database is specified. Cannot be combined with In-depth check.
   - HTML output           Use when MS Office is not installed on this machine.
   - Zip archive           Packs all output files into a .zip.
   - Session capture interval    Seconds between session activity snapshots (default 10).
@@ -509,7 +526,7 @@ OPTIONS TAB
 
 ADVANCED TAB
   - Cache top N          Queries returned from plan cache (default 10).
-  - Cache minutes back   Look-back window for plan cache (default: all cache).
+  - Cache minutes back   Look-back window for plan cache (default: all cache; ignored by Quick snapshot).
   - QS top N             Queries returned from Query Store (default 20).
   - QS interval          Tick "Use Query Store interval" to pick a start/end date and time.
   - Max timeout          Timeout in seconds for long steps (default 1000).
@@ -614,7 +631,8 @@ $btnRun.Add_Click({
             [void]$cmd.Append(" -CheckDB '$(EscSQ $dbVal)'")
         }
 
-        if ($cInDepth.Checked) { [void]$cmd.Append(" -InDepth") }
+        if ($cNow.Checked) { [void]$cmd.Append(" -Now") }
+        if ($cInDepth.Checked -and -not $cNow.Checked) { [void]$cmd.Append(" -InDepth") }
         if ($cToHTML.Checked) { [void]$cmd.Append(" -ToHTML") }
         if ($cZip.Checked) { [void]$cmd.Append(" -ZipOutput") }
         if ($cKeepOpen.Checked) { [void]$cmd.Append(" -KeepPSOpen") }
@@ -645,7 +663,7 @@ $btnRun.Add_Click({
         if ($nCacheTop.Value -ne 10) {
             [void]$cmd.Append(" -CacheTop $([int]$nCacheTop.Value)")
         }
-        if ($nCacheMins.Value -ne 0) {
+        if (($nCacheMins.Value -ne 0) -and -not $cNow.Checked) {
             [void]$cmd.Append(" -CacheMinutesBack $([int]$nCacheMins.Value)")
         }
         if ($nQSTop.Value -ne 20) {
@@ -734,4 +752,13 @@ $cRemember.Add_CheckedChanged({
     })
 
 $form.ResumeLayout($true)
+
+###Scale once for the display DPI; AutoScaleMode.Dpi scaled nested controls twice
+###and clipped the text of textboxes, numeric fields and date pickers
+$gfx = $form.CreateGraphics()
+$dpiScale = [single]($gfx.DpiX / 96)
+$gfx.Dispose()
+if ($dpiScale -ne 1) {
+    $form.Scale([System.Drawing.SizeF]::new($dpiScale, $dpiScale))
+}
 [void]$form.ShowDialog()

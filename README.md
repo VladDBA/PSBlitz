@@ -53,6 +53,7 @@ As of version __6.2.0__, PSBlitz supports Microsoft Entra ID (Azure AD) authenti
 - Azure SQL DB support
 - Cross-platform compatibility
 - Microsoft Entra ID (Azure AD) authentication with MFA support
+- Quick snapshot of what's happening now via `-Now`
 
 ## Compatibility
 
@@ -183,6 +184,7 @@ Open PSBlitzOutput.xlsx (found in PSBlitz's Resources folder) click on the first
 |`-AADLogin`|The UPN of the Entra ID account to use (e.g.: `user@domain.com`). <br>If omitted, the current Az module context is used, or you'll be prompted to sign in. Only used with `-AADAuth`.|
 |`-TenantId`|The Entra ID tenant ID (GUID) or domain (e.g.: `contoso.com`) to authenticate against.<br> Use it when the account has access to multiple tenants or the default context is the wrong one.<br> If not provided, you'll be prompted to select a tenant from a list of available tenants.<br> Only used with `-AADAuth`.|
 |`-InDepth`|Switch which tells PSBlitz.ps1 to run a more in-depth check against the instance/database. Omit for default check.|
+|`-Now`|Switch used to get a quick snapshot of what's happening now, without having to wait for index and the bulk of cache-related info to be returned. <br>Similar to a default check, but skips instance health, waits since startup, Query Store, anything index-related, backup, and security checks, and limits the plan cache analysis to the past 30 minutes. <br>Statistics info is only retrieved if `-CheckDB` is specified. <br>`-InDepth` and `-CacheMinutesBack` are ignored when `-Now` is used. <br>Only available from the command line and the GUI, not from interactive mode. See [The snapshot check](#the-snapshot-check--now).|
 |`-CheckDB`|Used to provide the name of a specific database against which sp_BlitzIndex, sp_BlitzCache, and sp_BlitzLock will be ran. Omit to run against the whole instance.<br><br>__For Azure SQL DB__<br>Can also be used to provide the name of the Azure SQL DB database if you haven't provided it as part of the <br>`-ServerName` paramter.<br>If the database name is not provided here, nor as part of the `-ServerName`, and the environment is detected as Azure SQL DB, then you'll be prompted to provide the database name.|
 |`-CacheTop`| Used to specify if more/less than the default top 10 queries should be returned for the sp_BlitzCache step. Only works for HTML output (`-ToHTM Y`). Has no effect on the `recent compilations` sort order. <br>Setting this parameter to 0 will skip the plan cache analysis step altogether.<br>Defaults to 10.|
 |`-QueryStoreTop`|Used to specify if more/less than the default top 20 queries should be returned for the Query Store step. <br>Setting this parameter to 0 will skip the Query Store analysis step altogether.<br>Defaults to 20.|
@@ -261,6 +263,30 @@ __Note:__ the access token is requested once, when PSBlitz starts, and is reused
 - Detailed index diagnostics
 - Deadlock information for the past 15 days (automatically reduced to 7 days if PSBlitz ran for over 15 minutes already)
 - Session activity collected during the execution of PSBlitz, polled every 10 seconds (the number of seconds can be controlled via the `-BlitzWhoDelay` parameter)
+
+### The snapshot check (`-Now`)
+
+Using `-Now` returns a quick snapshot of what's happening on the instance without waiting for the index and plan cache heavy parts of a default check:
+
+- Instance resource and conviguration overview
+- Open transactions
+- Tempdb confiuguration and usage
+- Database(s) configuration and size overview
+  - also outputs database scoped configuration in case of a database-specific check
+- What's going on during a 30 second interval in terms of waits and resource usage
+- Top 10 (the number can be modified via the `-CacheTop` parameter) queries found in the plan cache by CPU and duration, but only for the past 30 minutes
+- Deadlock information for the past 2 hours (can be skipped via `-SkipChecks Deadlock`)
+- Session activity collected during the execution of PSBlitz, polled every 10 seconds (the number of seconds can be controlled via the `-BlitzWhoDelay` parameter)
+- Statistics information, only if `-CheckDB` is specified
+
+The following are automatically skipped:
+
+- Instance health
+- Waits, storage, and perfmon stats since startup
+- Query Store
+- Anything index-related
+- Backup check
+- Security check
 
 ### Database-specific checks
 
@@ -447,6 +473,12 @@ Otherwise you can navigate in PowerShell to the directory where the script is an
 
     ```PowerShell
     .\PSBlitz.ps1 yourserver.database.windows.net -AADAuth -InDepth
+    ```
+
+19. Get a quick snapshot of what's happening now on the instance, and include statistics info for YourDatabase
+
+    ```PowerShell
+    .\PSBlitz.ps1 Server01\SQL01 -Now -CheckDB YourDatabase
     ```
 
 Note that `-ServerName` is a positional parameter, so you don't necessarily have to specify the parameter's name as long as the first thing after the script's name is the instance
