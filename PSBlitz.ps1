@@ -4593,7 +4593,8 @@ finally {
 		}
 		if ($Now) {
 			$DeleteSheets += @("Instance Health", "Recoverability", "Backup Details", "Instance Security",
-				"Index Diagnostics", "Index Fragmentation", "Query Store CPU", "Query Store Duration")
+				"Index Diagnostics", "Index Fragmentation", "Query Store CPU", "Query Store Duration",
+				"Top Queries - Dupl & Single Use")
 			$DeleteSheets = @($DeleteSheets | Select-Object -Unique)
 			#Intro sheet rows of the skipped checks, the Statistics Info row is removed along with its sheet
 			$NowIntroRows = @(32, 31, 21, 19, 17, 15, 14, 13)
