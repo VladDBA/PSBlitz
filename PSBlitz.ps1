@@ -390,7 +390,7 @@ $ResourceList = @("PSBlitzOutput.xlsx", "spBlitz_NonSPLatest.sql", "spBlitzCache
 	"spBlitzWho_NonSPLatest.sql", "GetBlitzWhoData.sql", "GetInstanceInfo.sql", "GetTempDBUsageInfo.sql", 
 	"GetOpenTransactions.sql", "GetStatsInfoForWholeDB.sql", "GetIndexInfoForWholeDB.sql", "GetDbInfo.sql", 
 	"GetAzureSQLDBInfo.sql", "GetObjectsWithDangerousOptions.sql", "searchtable.js", "sorttable.js", "styles.css", 
-	"copy.js", "spQuickieStore_NonSPLatest.sql", "spBlitzBackups_NonSPLatest.sql", "GetSecurityChecks.sql","GetQSStatus.sql", "dark-mode.js")
+	"copy.js", "pagination.js", "spQuickieStore_NonSPLatest.sql", "spBlitzBackups_NonSPLatest.sql", "GetSecurityChecks.sql","GetQSStatus.sql", "dark-mode.js")
 
 ## we use these to make sure someone didn't modify the scripts in the Resources folder
 $storedHashes = @{
@@ -1006,6 +1006,38 @@ function Convert-TableToHtml {
 			Add-LogRow "->Convert data to HTML" "Failure" -ErrorRecord $_
 		}
 	}
+}
+
+function ConvertTo-PaginatedHtml {
+	param (
+		[Parameter(Mandatory)]
+		[string[]]$HtmlFragment,
+		[Parameter(Mandatory)]
+		[int]$PageSize
+	)
+
+	$paginationRows = @($HtmlFragment | Where-Object { $_ -match "^<tr><td" })
+	if ($paginationRows.Count -le $PageSize) {
+		return $HtmlFragment
+	}
+	$paginationJson = ConvertTo-Json -InputObject $paginationRows -Compress
+	$paginationJson = $paginationJson.Replace("<", "\u003c").Replace(">", "\u003e").Replace("&", "\u0026")
+	$paginationOutput = [System.Collections.Generic.List[string]]::new()
+	$paginationOutput.Add("<nav class=""pagination"" aria-label=""Table pages"" hidden><button type=""button"" class=""pagination-previous"">Previous</button><span class=""pagination-status"" aria-live=""polite""></span><button type=""button"" class=""pagination-next"">Next</button></nav>")
+	$paginationOutput.Add("<p id=""IndexUsgTable-unavailable"">Only the first $PageSize rows are shown. JavaScript and pagination.js are required to browse all rows.</p>")
+	$paginationRowNumber = 0
+	foreach ($paginationLine in $HtmlFragment) {
+		if ($paginationLine -match "^<tr><td") {
+			$paginationRowNumber++
+			if ($paginationRowNumber -gt $PageSize) { continue }
+		}
+		if ($paginationLine -match "^<table ") {
+			$paginationLine = $paginationLine.Replace("<table ", "<table data-page-size=""$PageSize"" ")
+		}
+		$paginationOutput.Add($paginationLine)
+	}
+	$paginationOutput.Add("<script type=""application/json"" id=""IndexUsgTable-data"">$paginationJson</script>")
+	return $paginationOutput
 }
 
 function Convert-QueryTableToHtml {
@@ -2326,7 +2358,7 @@ if ($ToHTML) {
 "@
 	$HTMLBodyStart = "`n</head>`n<body>`n"
 	$HTMLBodyEnd = "`n<br>`n </body>`n</html>"
-	$htmlResources = @("styles.css", "sorttable.js", "searchtable.js", "copy.js", "dark-mode.js")
+	$htmlResources = @("styles.css", "sorttable.js", "searchtable.js", "copy.js", "dark-mode.js", "pagination.js")
 } else {
 	###Set output Excel name and destination
 	if (!([string]::IsNullOrEmpty($CheckDB))) {
@@ -3918,6 +3950,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 			}
 			if ($ToHTML) {
 				$htmlTabSearch = ""
+				$IndexHtmlPageSize = 250
 				if ($Mode -eq "0") {
 					$HtmlTabName = "Index Diagnosis"
 				} elseif ($Mode -eq "1") {
@@ -3955,18 +3988,22 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 					$ActiveHeapsCount = ($BlitzIxTbl | Where-Object { $_."Finding" -like "*Active Heap" }).Count
 					$DupeIndexCount = ($BlitzIxTbl | Where-Object { $_."Finding" -like "*Duplicate Keys" }).Count							
 					$htmlTable = Convert-TableToHtml $BlitzIxTbl -ExclCols $ExclCols -NoCaseChange -CSSClass "IxDiagTbl" -HyperlinkCol "FindingHL" -TblID "IndexUsgTable" -DebugInfo:$DebugInfo
+					$htmlTable = ConvertTo-PaginatedHtml -HtmlFragment $htmlTable -PageSize $IndexHtmlPageSize
 					$htmlTable += "`n<br>`n $JumpToTop`n"
 				} elseif ($Mode -eq "1") {
 					$htmlTable = Convert-TableToHtml $BlitzIxTbl -NoCaseChange -TblID "IndexSummaryTable" -CSSClass "IxSummaryTbl" -ExclCols $ExclCols -DebugInfo:$DebugInfo
 					$htmlTable += "`n<br>`n"
 				} elseif ($Mode -eq "2") {
 					$htmlTable = Convert-TableToHtml $BlitzIxTbl -TblID "IndexUsgTable" -CSSClass $Mode2CSS -ExclCols $ExclCols -NoCaseChange -DebugInfo:$DebugInfo
+					$htmlTable = ConvertTo-PaginatedHtml -HtmlFragment $htmlTable -PageSize $IndexHtmlPageSize
 					$htmlTabSearch = $SearchTableDiv -replace $STDivReplace, "'IndexUsgTable', $Mode2SearchCol"
 					$htmlTabSearch += "`n$SortableTable"
 					$htmlTable += "`n<br>`n $JumpToTop`n"
 				}
 		
+				$paginationScript = if (("0", "2", "4" -contains $Mode) -and ($BlitzIxTbl.Rows.Count -gt $IndexHtmlPageSize)) { "<script src=""pagination.js"" defer></script>" } else { "" }
 				$html = $HTMLPre + @"
+				$paginationScript
 				<title>$HtmlTabName</title>`n $HTMLBodyStart
 				<h1 id="top">$HtmlTabName</h1> $DarkModeDiv`n $htmlTabSearch `n $htmlTable `n $HTMLBodyEnd
 "@
@@ -4700,7 +4737,7 @@ finally {
 				<th>Description<br>(hover over descriptions for query sources)</th>
 				<th class=`"tooltip`" title=`"Exports execution plan files`">sqlplan<br>files</th>
 				<th class=`"tooltip`" title=`"Exports deadlock graph files`">xdl<br>files</th>
-				<th class=`"tooltip`" title=`"Max rows per page to ensure the it'&apos;'s still usabe in a browser.`">Max Rows</th></tr>
+				<th class=`"tooltip`" title=`"Maximum rows returned for this report, before pagination.`">Max Rows</th></tr>
 "@
 
 		# Build an HTML file that acts as the index pointing to all the HTML files that make up the report	
@@ -4818,8 +4855,7 @@ finally {
 					$Description = "Summary of database, tables and index sizes and counts."
 				} elseif ($File.Name -like "BlitzIndex_2*") {
 					$PageName = "Index Usage"
-					$Description = "Index details and usage information.<br>If your browser struggles to load the page,"
-					$Description += "<br>you can load it into SQL Server using <a href='https://github.com/VladDBA/PSBlitzHTMLParser/blob/main/PSBlitzIndexUsage_HTML2SQL.sql' target='_blank'>this script</a>"
+					$Description = "Index details and usage information."
 					$RLim = "<td>10k</td>"
 				}
 			} elseif ($File.Name -like "BlitzCache*") {

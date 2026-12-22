@@ -32,7 +32,7 @@ sorttable = {
     sorttable.DATE_RE = /^(\d\d?)[\/\.-](\d\d?)[\/\.-]((\d\d)?\d\d)$/;
 
     forEach(document.getElementsByTagName('table'), function(table) {
-      if (table.className.search(/\bsortable\b/) != -1) {
+      if (table.className.search(/\bsortable\b/) != -1 && !table.hasAttribute('data-page-size')) {
         sorttable.makeSortable(table);
       }
     });

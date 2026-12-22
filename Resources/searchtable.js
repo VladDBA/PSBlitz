@@ -4,6 +4,10 @@ function SearchTable(tableId, colIndex, inputId) {
     var filter = (input.value || '').trim().toLowerCase();
     var table = document.getElementById(tableId);
     if (!table) return;
+    if (table.pagination) {
+        table.pagination.search(filter, colIndex);
+        return;
+    }
     var tbody = table.tBodies && table.tBodies.length ? table.tBodies[0] : table;
     var rows = tbody.rows;
     for (var i = 0; i < rows.length; i++) {

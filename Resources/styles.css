@@ -1080,6 +1080,31 @@ input.SearchBox {
 	width: 220px;
 	border-radius: 10px;
 }
+
+.pagination {
+	display: flex;
+	justify-content: center;
+	align-items: center;
+	gap: 1rem;
+	margin: 1rem;
+}
+
+.pagination[hidden] {
+	display: none;
+}
+
+th[aria-sort="ascending"]::after {
+	content: " \25B4";
+}
+
+th[aria-sort="descending"]::after {
+	content: " \25BE";
+}
+
+th[aria-sort]:focus {
+	outline: 3px solid var(--link);
+	outline-offset: -3px;
+}
 /*
  ## Copy button related
 */
