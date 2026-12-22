@@ -1,147 +1,225 @@
 # PSBlitz Minimum Permissions
 
-PSBlitz runs Brent Ozar's [First Responder Kit](https://github.com/BrentOzarULTD/SQL-Server-First-Responder-Kit) (sp_Blitz, sp_BlitzCache, sp_BlitzFirst, sp_BlitzIndex, sp_BlitzLock, sp_BlitzWho) and Erik Darling's [sp_QuickieStore](https://github.com/erikdarlingdata/DarlingData). The permissions required are the union of what those components need.
+PSBlitz loads the First Responder Kit procedures ([sp_Blitz](https://github.com/BrentOzarULTD/SQL-Server-First-Responder-Kit), sp_BlitzBackups, sp_BlitzCache, sp_BlitzFirst, sp_BlitzIndex, sp_BlitzLock, sp_BlitzWho) and Erik Darling's [sp_QuickieStore](https://github.com/erikdarlingdata/DarlingData) into memory and runs them as batches, alongside its own queries from the `Resources` folder.
+
+Because nothing is installed on the instance, **no `EXECUTE` permission on any `sp_*` procedure is needed**.
+
+Running PSBlitz as a member of `sysadmin` gives complete results with no further setup. The rest of this page covers running it without `sysadmin`.
+
+> On SQL Server 2022 and later, `VIEW SERVER STATE` implies the newer, more granular `VIEW SERVER PERFORMANCE STATE`, and `VIEW DATABASE STATE` implies `VIEW DATABASE PERFORMANCE STATE`. Granting the older permissions works on every supported version.
 
 ---
 
-## Minimum Permissions (non-sysadmin)
+## Permissions per check
 
-### Server-level
+### Required for everything
 
-| Permission | Required by | Notes |
-|---|---|---|
-| `VIEW SERVER STATE` | All sp_Blitz* | Required — script fails without it |
-| `VIEW ANY DEFINITION` | sp_BlitzIndex | Needed to read catalog views across databases |
-| `ALTER TRACE` | sp_Blitz | Optional — some trace checks skipped without it |
+| Permission | Why |
+|---|---|
+| `CONNECT SQL` | Connect to the instance |
+| `VIEW SERVER STATE` | DMVs used by every check; also implies `VIEW DATABASE STATE` in every database |
+| `VIEW ANY DEFINITION` | Cross-database metadata, database files and owners; also implies `VIEW DEFINITION` in every database |
 
-### Database-level
+### Session activity (sp_BlitzWho)
 
-| Database | Permission | Required by | Notes |
-|---|---|---|---|
-| `msdb` | `SELECT` on `dbo.sysjobs`, `dbo.sysjobsteps`, `dbo.sysjobhistory` | sp_Blitz, sp_BlitzWho, sp_BlitzLock | Job names and history; checks skipped if absent |
-| `msdb` | `SELECT` on `dbo.sysjobschedules`, `dbo.syscategories` | sp_Blitz | Agent schedule checks; skipped if absent |
-| `model` | `SELECT` (any object) | sp_Blitz | Database defaults checks; skipped if absent |
-| Target DB(s) | `VIEW DATABASE STATE` | sp_QuickieStore (Query Store) | Required to read Query Store DMVs |
-| Target DB(s) | `db_datareader` or equivalent | sp_BlitzIndex, stats/index queries | Needed for index and statistics analysis |
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | |
+| `CREATE TABLE` in `tempdb`, plus `ALTER`, `SELECT`, `INSERT`, `UPDATE`, `DELETE` on `SCHEMA::dbo` in `tempdb` | No* | The collection job writes to the permanent tables `tempdb.dbo.BlitzWho_<DirDate>` and `tempdb.dbo.BlitzWhoOutFlag_<DirDate>`, and drops them at the end. These are the only permanent tables PSBlitz creates. |
+| `SELECT` on `msdb.dbo.sysjobs` | Yes | Resolves Agent job names. Detected at runtime. |
 
-### Object-level (optional, improves results)
+\* If the login can't create tables in `tempdb` (always the case on Google Cloud SQL), PSBlitz asks for a user database instead. In that database the login needs `CONNECT`, `CREATE TABLE`, `INSERT`, `SELECT`, and the same schema permissions on `SCHEMA::dbo`. On Azure SQL DB the connected database is used.
 
-| Object | Permission | Required by | Without it |
-|---|---|---|---|
-| `master.sys.xp_fixeddrives` | `EXECUTE` | sp_Blitz | Disk space check (CheckID 92) skipped |
-| `master.sys.xp_cmdshell` | `EXECUTE` | sp_Blitz | Some checks skipped |
-| `master.dbo.sp_MSgetalertinfo` | `EXECUTE` | sp_Blitz | Alert check skipped |
+### Instance info, TempDB usage, open transactions
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | |
+
+### Database info
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | |
+| `VIEW ANY DEFINITION` | No | Without it, files and owners of databases the login can't see are missing |
+| `CONNECT` on each database | Yes | Needed for per-database details such as log VLF info |
+
+### Backups (sp_BlitzBackups)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `SELECT` on `msdb.dbo.backupset` and `msdb.dbo.backupmediafamily` | No | The section is empty without it |
+
+### Instance health (sp_Blitz)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | Returns nothing without it |
+| `SELECT` on `msdb.dbo` tables: `sysjobs`, `sysjobsteps`, `sysjobhistory`, `sysjobschedules`, `sysschedules`, `sysjobactivity`, `sysoperators`, `sysalerts`, `sysmaintplan_subplans`, `backupset`, `backupmediafamily`, `restorehistory`, `suspect_pages` | Yes | Agent, backup and corruption checks are skipped without them |
+| Database user in each database | Yes | Needed for the user-database object checks |
+| `sysadmin` | Yes | Checks that need `xp_regread`, `xp_cmdshell`, `sp_readerrorlog` and similar are skipped without it |
+
+### Objects with dangerous SET options
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW DEFINITION` in each database | No | Reads `sys.sql_modules`. Databases without it are not checked. |
+
+### Security checks
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | |
+| `VIEW ANY DEFINITION` | No | Without it every login looks missing and several checks give false results |
+| `SELECT` on `msdb.dbo.sysjobs`, `sysjobsteps`, `sysjobschedules`, `sysschedules`, `sysproxies` | Yes | Agent job checks |
+| `sysadmin` | Yes | Local Administrators membership, service account privileges, weak passwords, failed-login auditing, server audit coverage, error log retention, orphaned users, invalid database owners. The report includes an "Incomplete Results" finding when run without it. |
+
+### Waits and "happening now" (sp_BlitzFirst)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | |
+| `SELECT` on `msdb.dbo.backupset` | Yes | Backup-related findings |
+
+### Plan cache (sp_BlitzCache)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | |
+| `VIEW ANY DEFINITION` and a database user (`public` is enough) in each database | Yes | Object name resolution. Without them the Query Type column is not informative, nothing errors. |
+
+### Index diagnostics (sp_BlitzIndex)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | Errors out without it |
+| `VIEW ANY DEFINITION` | No | Returns nothing without it |
+| A database user in each target database, or `CONNECT ANY DATABASE`, or on SQL Server 2022+ membership in `##MS_DatabaseConnector##` | No | |
+
+### Deadlocks (sp_BlitzLock)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW SERVER STATE` | No | Reads the system_health session |
+| `SELECT` on `msdb.dbo.sysjobs` and `msdb.dbo.sysjobsteps` | Yes | Without them `client_app` and `object_name` are NULL for deadlocks caused by Agent jobs |
+
+### Statistics and index fragmentation (`-InDepth`)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW DATABASE STATE` in each database | No | `sys.dm_db_index_physical_stats`, `sys.dm_tran_locks` |
+| `SELECT` on **all columns** of each table, including the columns of any filter condition | No | Required by `DBCC SHOW_STATISTICS`. Column-level `SELECT` is not enough. |
+| `UNMASK` | Yes | Needed if any column in a statistics object uses Dynamic Data Masking (otherwise `db_ddladmin` membership) |
+| No row-level security policy on the table | | `DBCC SHOW_STATISTICS` can't be used on tables with one |
+
+### Query Store (sp_QuickieStore)
+
+| Permission | Optional | Notes |
+|---|:---:|---|
+| `VIEW DATABASE STATE` in each Query Store database (2022+: `VIEW DATABASE PERFORMANCE STATE`) | No | Reads the `sys.query_store_*` views |
+| Rights to run `sp_query_store_flush_db` (`db_owner`) | Yes | Flushes in-memory data to Query Store first. Failure is ignored, the most recent data may be missing. |
 
 ---
 
-## Full Results: sysadmin
+## GRANT script (SQL Server and Azure SQL Managed Instance)
 
-Running PSBlitz with `sysadmin` membership gives complete output with no skipped checks.
-Non-sysadmin logins will still produce useful output, but sp_Blitz will include a result noting which checks were skipped due to permissions.
-
----
-
-## Role Template
+Covers every check above except what needs `sysadmin`. Run it as a `sysadmin` and replace `PSBlitzLogin` with your login.
 
 ```sql
--- =============================================
--- PSBlitz minimal permissions role template
--- Run on the SQL Server instance as sysadmin
--- Replace [PSBlitzLogin] with your login name
--- =============================================
-
 USE [master];
 GO
-
--- Server-level permissions
+/* Server level */
 GRANT VIEW SERVER STATE   TO [PSBlitzLogin];
 GRANT VIEW ANY DEFINITION TO [PSBlitzLogin];
--- Uncomment if you want trace-related checks:
--- GRANT ALTER TRACE TO [PSBlitzLogin];
+/* Connect to all current and future databases (SQL Server 2014+) */
+GRANT CONNECT ANY DATABASE TO [PSBlitzLogin];
+/*
+  Needed for the statistics checks (-InDepth): SELECT on all user tables in every database.
+  Skip it if you don't need those checks, or grant SELECT per database instead (see the last section).
+*/
+GRANT SELECT ALL USER SECURABLES TO [PSBlitzLogin];
 GO
 
--- msdb: Agent job visibility
+/* msdb: Agent and backup history */
 USE [msdb];
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'PSBlitzLogin')
-    CREATE USER [PSBlitzLogin] FOR LOGIN [PSBlitzLogin];
-GRANT SELECT ON dbo.sysjobs          TO [PSBlitzLogin];
-GRANT SELECT ON dbo.sysjobsteps      TO [PSBlitzLogin];
-GRANT SELECT ON dbo.sysjobhistory    TO [PSBlitzLogin];
-GRANT SELECT ON dbo.sysjobschedules  TO [PSBlitzLogin];
-GRANT SELECT ON dbo.syscategories    TO [PSBlitzLogin];
+  CREATE USER [PSBlitzLogin] FOR LOGIN [PSBlitzLogin];
+GRANT SELECT ON dbo.sysjobs               TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysjobsteps           TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysjobhistory         TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysjobschedules       TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysschedules          TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysjobactivity        TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysproxies            TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysoperators          TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysalerts             TO [PSBlitzLogin];
+GRANT SELECT ON dbo.sysmaintplan_subplans TO [PSBlitzLogin];
+GRANT SELECT ON dbo.backupset             TO [PSBlitzLogin];
+GRANT SELECT ON dbo.backupmediafamily     TO [PSBlitzLogin];
+GRANT SELECT ON dbo.restorehistory        TO [PSBlitzLogin];
+GRANT SELECT ON dbo.suspect_pages         TO [PSBlitzLogin];
 GO
 
--- model: database defaults checks
+/*
+  tempdb: session activity tables.
+  Granted in model as well because tempdb is re-created from model at every restart.
+*/
 USE [model];
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'PSBlitzLogin')
-    CREATE USER [PSBlitzLogin] FOR LOGIN [PSBlitzLogin];
-GRANT SELECT ON SCHEMA::dbo TO [PSBlitzLogin];
+  CREATE USER [PSBlitzLogin] FOR LOGIN [PSBlitzLogin];
+GRANT CREATE TABLE TO [PSBlitzLogin];
+GRANT ALTER, SELECT, INSERT, UPDATE, DELETE ON SCHEMA::dbo TO [PSBlitzLogin];
 GO
-
--- Per target database: index analysis and Query Store
--- Repeat for each database you want PSBlitz to analyze
-USE [YourDatabase];
+USE [tempdb];
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'PSBlitzLogin')
-    CREATE USER [PSBlitzLogin] FOR LOGIN [PSBlitzLogin];
-GRANT VIEW DATABASE STATE   TO [PSBlitzLogin];
-GRANT SELECT ON SCHEMA::dbo TO [PSBlitzLogin];
+  CREATE USER [PSBlitzLogin] FOR LOGIN [PSBlitzLogin];
+GRANT CREATE TABLE TO [PSBlitzLogin];
+GRANT ALTER, SELECT, INSERT, UPDATE, DELETE ON SCHEMA::dbo TO [PSBlitzLogin];
 GO
 ```
 
----
+### Per-database alternative
 
-## What Works at Each Permission Level
+If you'd rather not use `CONNECT ANY DATABASE` and `SELECT ALL USER SECURABLES`, skip those two grants and run this in each database PSBlitz should analyze:
 
-| Feature | sysadmin | VIEW SERVER STATE + template above | VIEW SERVER STATE only |
-|---|:---:|:---:|:---:|
-| Wait stats (sp_BlitzFirst) | ✅ | ✅ | ✅ |
-| Plan cache analysis (sp_BlitzCache) | ✅ | ✅ | ✅ |
-| Deadlock info (sp_BlitzLock) | ✅ | ✅ | ✅ |
-| Current sessions (sp_BlitzWho) | ✅ | ✅ | ✅ |
-| Instance health checks (sp_Blitz) — full | ✅ | ✅ | ⚠️ some skipped |
-| Agent job names in sp_BlitzWho/Lock | ✅ | ✅ | ❌ |
-| Disk space checks | ✅ | ⚠️ needs xp_fixeddrives EXECUTE | ❌ |
-| Index analysis (sp_BlitzIndex) | ✅ | ✅ | ⚠️ cross-DB limited |
-| Query Store (sp_QuickieStore) | ✅ | ✅ | ❌ needs VIEW DATABASE STATE |
-| Security checks | ✅ | ⚠️ partial | ⚠️ partial |
-| Trace flag checks | ✅ | ⚠️ needs ALTER TRACE | ❌ |
+```sql
+USE [YourDatabase];
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'PSBlitzLogin')
+  CREATE USER [PSBlitzLogin] FOR LOGIN [PSBlitzLogin];
+GRANT VIEW DATABASE STATE TO [PSBlitzLogin];
+GRANT VIEW DEFINITION     TO [PSBlitzLogin];
+GRANT SELECT              TO [PSBlitzLogin];  /* statistics checks */
+/* GRANT UNMASK TO [PSBlitzLogin]; */          /* SQL Server 2022+, only if Dynamic Data Masking is used */
+GO
+```
 
 ---
 
 ## Azure SQL Database
 
-Azure SQL DB has no server-level scope, so some permissions differ:
+There is no server-level scope, no `msdb`, no Agent and no `tempdb` access. Everything is granted in the target database, and the session activity tables are created in that database.
 
-| Permission | Notes |
-|---|---|
-| `VIEW DATABASE STATE` | Replaces `VIEW SERVER STATE` — grant on the target database |
-| `VIEW ANY DEFINITION` | Grant on the target database |
-| No `sysadmin` | Not available; Entra admin (Active Directory admin) is the closest equivalent |
-| No Agent / msdb | SQL Agent not available; agent-related checks are skipped automatically |
-| No trace flags | Skipped automatically |
-| No xp_fixeddrives / xp_cmdshell | Skipped automatically |
-
-Minimum for Azure SQL DB:
 ```sql
--- Run as the Azure AD admin of the database
-GRANT VIEW DATABASE STATE   TO [user@domain.com];
-GRANT VIEW ANY DEFINITION   TO [user@domain.com];
-GRANT SELECT ON SCHEMA::dbo TO [user@domain.com];
+/* Run in the target database as the Microsoft Entra admin or a db_owner */
+CREATE USER [user@domain.com] FROM EXTERNAL PROVIDER;
+GRANT VIEW DATABASE STATE TO [user@domain.com];
+GRANT VIEW DEFINITION     TO [user@domain.com];
+GRANT SELECT              TO [user@domain.com];
+GRANT CREATE TABLE        TO [user@domain.com];
+GRANT ALTER, INSERT, UPDATE, DELETE ON SCHEMA::dbo TO [user@domain.com];
+/* GRANT UNMASK TO [user@domain.com]; */  /* only if Dynamic Data Masking is used */
 ```
 
-The Azure AD admin of the server automatically has full access and no additional grants are needed.
-
----
+Checks that depend on Agent, trace flags, `xp_cmdshell` or `master` are skipped automatically.
 
 ## Azure SQL Managed Instance
 
-Behaves like on-premises SQL Server. All server-level permissions apply. The role template above works as-is.
-
----
+Behaves like on-premises SQL Server. Use the script above.
 
 ## Google Cloud SQL for SQL Server
 
-Behaves similarly to on-premises but without sysadmin access. Grant `VIEW SERVER STATE` and `VIEW ANY DEFINITION` at minimum. Some system extended procedures (xp_fixeddrives, xp_cmdshell) are unavailable — those checks are skipped automatically.
+`sysadmin` and `tempdb` access aren't available. Grant `VIEW SERVER STATE` and `VIEW ANY DEFINITION` at minimum, and give the login `CONNECT`, `CREATE TABLE`, `INSERT`, `SELECT` and the `SCHEMA::dbo` permissions above in one user database for the session activity tables. Checks that depend on unavailable system procedures are skipped automatically.
