@@ -925,6 +925,9 @@ function Convert-TableToHtml {
         
 		if (($CSSClass) -and ($TblID)) {
 			$htmlTableOut = $htmlTableOut -replace "<table>", "<table id=`"$TblID`" class=`"$CSSClass`">"
+			if ($CSSClass -eq "active-sessions-agg-tab sortable") {
+				$htmlTableOut = $htmlTableOut -replace "<th>exphovertooltipxyz_", "<th class=`"tooltip sortable`" title=`"$ExpHoverToolTip`">"
+			}
 			if ($CSSClass -like "*sortable*") {
 				$htmlTableOut = $htmlTableOut -replace "<th>", "<th class=`"sortable`">"
 			}
@@ -4490,7 +4493,7 @@ finally {
 					$HtmlTabName += " for $ASDBName"
 				}
 				Add-QueryName $BlitzWhoAggTbl "Query" "query_text" "RunningNow"
-				$htmlTable = Convert-TableToHtml $BlitzWhoAggTbl -CSSClass "active-sessions-agg-tab sortable" -AnchorFromHere -AnchorIDs "RunningNow" -ExclCols "query_text", "query_plan" -DebugInfo:$DebugInfo
+				$htmlTable = Convert-TableToHtml $BlitzWhoAggTbl -TblID "SessionActivityAggTable" -CSSClass "active-sessions-agg-tab sortable" -AnchorFromHere -AnchorIDs "RunningNow" -ExclCols "query_text", "query_plan" -DebugInfo:$DebugInfo
 				$htmlTable1 = Convert-QueryTableToHtml $BlitzWhoAggTbl -Cols "query", "query_text" -CSSClass "query-table" -AnchorToHere -AnchorID "RunningNow" -DebugInfo:$DebugInfo
 
 				$HighestElapsedTime = $BlitzWhoAggTbl | Select-Object -ExpandProperty "elapsed_time" -First 1
@@ -4500,7 +4503,9 @@ finally {
 				<title>$HtmlTabName</title>`n$HTMLBodyStart
 				<h1 id="top">$HtmlTabName</h1> $DarkModeDiv
 				<h3>Based on session activity captured between $BtilzWhoStartTime and $BtilzWhoEndTime server time.</h3>
-				<p><a href="#Queries">Jump to query text</a></p>`n<br>`n $SortableTable `n $htmlTable 
+				<p><a href="#Queries">Jump to query text</a></p>`n<br>
+$($SearchTableDiv -replace $STDivReplace, "'SessionActivityAggTable', 4" -replace 'object', 'database')
+$SortableTable `n $htmlTable 
 				$JumpToTop `n<h1 id="Queries">Query text</h1>`n<br>`n $htmlTable1
 				$JumpToTop `n $HTMLBodyEnd
 "@ 
