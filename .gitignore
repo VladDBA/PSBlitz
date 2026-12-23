@@ -2,3 +2,4 @@
 */HTMLFiles/*
 *.xlsx
 *sqlplan
+/Tests/*

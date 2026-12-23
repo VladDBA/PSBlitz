@@ -83,7 +83,7 @@ function New-Lbl {
 }
 
 function New-Txt {
-    param([int]$X, [int]$Y, [int]$W = 340, [string]$Default = "", [bool]$Pw = $false)
+    param([int]$X, [int]$Y, [int]$W = 340, [string]$Default = "")
     $t = New-Object System.Windows.Forms.TextBox
     $t.Location = [System.Drawing.Point]::new($X, $Y)
     $t.Size = [System.Drawing.Size]::new($W, 24)
@@ -92,7 +92,6 @@ function New-Txt {
             [User32Msg]::SendMessage($this.Handle, 0x00D3, [IntPtr]1, [IntPtr]4) | Out-Null
         })
     $t.Text = $Default
-    if ($Pw) { $t.PasswordChar = [char]0x25CF }
     return $t
 }
 
@@ -139,8 +138,6 @@ $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
 $form.MaximizeBox = $false
 $form.Font = $MainFont
-$form.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
-$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
 
 ###Tab control
 $tabs = New-Object System.Windows.Forms.TabControl
@@ -171,8 +168,10 @@ $noteLogin.ForeColor = $GrayColor
 $tabConn.Controls.Add($noteLogin)
 
 $y += 55
-$tPass = New-Txt 155 $y 340 "" $true
-$tabConn.Controls.AddRange(@((New-Lbl "Password" 10 $y), $tPass))
+$notePassword = New-Lbl "For SQL Login, PSBlitz prompts for the password in the console after launch." 10 $y 485 22
+$notePassword.Font = $SmallFont
+$notePassword.ForeColor = $GrayColor
+$tabConn.Controls.Add($notePassword)
 
 $y += 35
 $cEncrypt = New-Chk "Encrypt SQL connection (requires trusted certificate)" 10 $y 490
@@ -206,13 +205,11 @@ $tabConn.Controls.AddRange(@($lblTenantId, $tTenantId, $noteTenantId))
 
 $cAADAuth.Add_CheckedChanged({
         $tLogin.Enabled = -not $cAADAuth.Checked
-        $tPass.Enabled = -not $cAADAuth.Checked
         $cEncrypt.Enabled = -not $cAADAuth.Checked
         $tAADLogin.Enabled = $cAADAuth.Checked
         $tTenantId.Enabled = $cAADAuth.Checked
         if ($cAADAuth.Checked) {
             $tLogin.Text = ""
-            $tPass.Text = ""
         } else {
             $tAADLogin.Text = ""
             $tTenantId.Text = ""
@@ -262,6 +259,20 @@ $cInDepth = New-Chk "In-depth check" 10 $y
 $tabOpts.Controls.Add($cInDepth)
 
 $y += 28
+$cNow = New-Chk "Quick snapshot of what's happening now" 10 $y 490
+$tabOpts.Controls.Add($cNow)
+$noteNow = New-Lbl "Skips instance health, index, Query Store, backup, and security checks; plan cache limited to 30 minutes." 30 ($y + 22) 470 16
+$noteNow.Font = $SmallFont
+$noteNow.ForeColor = $GrayColor
+$tabOpts.Controls.Add($noteNow)
+
+$cNow.Add_CheckedChanged({
+        if ($cNow.Checked) { $cInDepth.Checked = $false }
+        $cInDepth.Enabled = -not $cNow.Checked
+        $nCacheMins.Enabled = -not $cNow.Checked
+    })
+
+$y += 44
 $cToHTML = New-Chk "Output report as HTML (instead of Excel)" 10 $y
 $tabOpts.Controls.Add($cToHTML)
 
@@ -401,6 +412,7 @@ $PersistedControls = [ordered]@{
     TenantId         = $tTenantId
     Database         = $tDB
     InDepth          = $cInDepth
+    Now              = $cNow
     ToHTML           = $cToHTML
     ZipOutput        = $cZip
     KeepPSOpen       = $cKeepOpen
@@ -491,7 +503,7 @@ CONNECTION TAB
   - Server        Required. Accepts: HostName\Instance, HostName,Port,
                 HostName, or an Azure endpoint.
   - SQL Login     Leave blank for Windows integrated security.
-  - Password      Required only when SQL Login is specified.
+                When specified, PSBlitz prompts for the password in the console after launch.
   - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server certificate.
                 Microsoft Entra authentication always encrypts connections.
   - Database      Leave blank to run against the whole instance.
@@ -500,6 +512,10 @@ CONNECTION TAB
 
 OPTIONS TAB
   - In-depth check        Runs more thorough diagnostics (takes longer).
+  - Quick snapshot        Gets a quick snapshot of what's happening now: skips instance health,
+                         waits since startup, Query Store, index, backup, and security checks,
+                         and only looks 30 minutes back in the plan cache. Stats info is only
+                         retrieved if a database is specified. Cannot be combined with In-depth check.
   - HTML output           Use when MS Office is not installed on this machine.
   - Zip archive           Packs all output files into a .zip.
   - Session capture interval    Seconds between session activity snapshots (default 10).
@@ -510,7 +526,7 @@ OPTIONS TAB
 
 ADVANCED TAB
   - Cache top N          Queries returned from plan cache (default 10).
-  - Cache minutes back   Look-back window for plan cache (default: all cache).
+  - Cache minutes back   Look-back window for plan cache (default: all cache; ignored by Quick snapshot).
   - QS top N             Queries returned from Query Store (default 20).
   - QS interval          Tick "Use Query Store interval" to pick a start/end date and time.
   - Max timeout          Timeout in seconds for long steps (default 1000).
@@ -585,6 +601,7 @@ $btnRun.Add_Click({
 
         ###Build the PSBlitz call as a PowerShell expression (single-quoted values)
         ###Using -EncodedCommand avoids all shell-escaping issues for paths and passwords
+        ###SQL login passwords are entered in the PSBlitz console, not passed in the command.
         $cmd = [System.Text.StringBuilder]::new()
         [void]$cmd.Append("& '$(EscSQ $PSBlitzScript)'")
         [void]$cmd.Append(" -ServerName '$(EscSQ $serverVal)'")
@@ -601,10 +618,8 @@ $btnRun.Add_Click({
             }
         } else {
             $loginVal = $tLogin.Text.Trim()
-            $passVal = $tPass.Text
             if (-not [string]::IsNullOrWhiteSpace($loginVal)) {
                 [void]$cmd.Append(" -SQLLogin '$(EscSQ $loginVal)'")
-                [void]$cmd.Append(" -SQLPass '$(EscSQ $passVal)'")
             }
         }
         if ($cEncrypt.Checked -and -not $cAADAuth.Checked) {
@@ -616,7 +631,8 @@ $btnRun.Add_Click({
             [void]$cmd.Append(" -CheckDB '$(EscSQ $dbVal)'")
         }
 
-        if ($cInDepth.Checked) { [void]$cmd.Append(" -InDepth") }
+        if ($cNow.Checked) { [void]$cmd.Append(" -Now") }
+        if ($cInDepth.Checked -and -not $cNow.Checked) { [void]$cmd.Append(" -InDepth") }
         if ($cToHTML.Checked) { [void]$cmd.Append(" -ToHTML") }
         if ($cZip.Checked) { [void]$cmd.Append(" -ZipOutput") }
         if ($cKeepOpen.Checked) { [void]$cmd.Append(" -KeepPSOpen") }
@@ -647,7 +663,7 @@ $btnRun.Add_Click({
         if ($nCacheTop.Value -ne 10) {
             [void]$cmd.Append(" -CacheTop $([int]$nCacheTop.Value)")
         }
-        if ($nCacheMins.Value -ne 0) {
+        if (($nCacheMins.Value -ne 0) -and -not $cNow.Checked) {
             [void]$cmd.Append(" -CacheMinutesBack $([int]$nCacheMins.Value)")
         }
         if ($nQSTop.Value -ne 20) {
@@ -736,4 +752,13 @@ $cRemember.Add_CheckedChanged({
     })
 
 $form.ResumeLayout($true)
+
+###Scale once for the display DPI; AutoScaleMode.Dpi scaled nested controls twice
+###and clipped the text of textboxes, numeric fields and date pickers
+$gfx = $form.CreateGraphics()
+$dpiScale = [single]($gfx.DpiX / 96)
+$gfx.Dispose()
+if ($dpiScale -ne 1) {
+    $form.Scale([System.Drawing.SizeF]::new($dpiScale, $dpiScale))
+}
 [void]$form.ShowDialog()

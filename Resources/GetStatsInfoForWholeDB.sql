@@ -266,7 +266,9 @@ WHERE [modified_percent] >= 30.00
 OR [sample_percent] < 5.00
 ORDER BY [modified_percent] DESC, [object_name] ASC;
 
-SELECT COUNT(1) AS RecordCount FROM ##PSBlitzStatsInfo;
+SELECT COUNT(1) AS RecordCount FROM ##PSBlitzStatsInfo
+WHERE [modified_percent] >= 30.00
+OR [sample_percent] < 5.00;
 
 IF OBJECT_ID('tempdb.dbo.##PSBlitzStatsInfo', 'U') IS NOT NULL
     DROP TABLE ##PSBlitzStatsInfo;

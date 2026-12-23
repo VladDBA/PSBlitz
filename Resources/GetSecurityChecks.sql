@@ -51,6 +51,8 @@ DECLARE @xp_cmdshell_init_state BIT,
         /*ProductMajorVersion is NULL on older builds, so derive the major version from ProductVersion instead*/
         @version                TINYINT = ISNULL(CAST(PARSENAME(CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(128)), 4) AS TINYINT), 0),
         @is_sysadmin            BIT = 0,
+        @can_view_all_logins    BIT = 0,
+        @can_view_password_hash BIT = 0,
         @db_name                NVARCHAR(128),
         @quoted_db_name         NVARCHAR(130),
         @safe_for_ppc           BIT,
@@ -58,6 +60,7 @@ DECLARE @xp_cmdshell_init_state BIT,
         @clr_enabled            BIT = 0,
         @clr_strict_security    BIT = 0,
         @error_message           NVARCHAR(4000),
+        @error_number            INT,
         @engine_edition TINYINT = (SELECT CAST(SERVERPROPERTY('EngineEdition') AS TINYINT));
 
 IF ( @OS = 'huh?' AND @engine_edition <> 8)
@@ -67,7 +70,24 @@ IF ( @OS = 'huh?' AND @engine_edition <> 8)
       RETURN;
   END;
 
-SELECT @is_sysadmin = IS_SRVROLEMEMBER(N'sysadmin');
+SELECT @is_sysadmin = ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0);
+
+/*without this visibility sys.server_principals only returns the caller's own principals, which would make every login look like it doesn't exist*/
+SELECT @can_view_all_logins = CASE
+                                WHEN @is_sysadmin = 1
+                                      OR HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') = 1
+                                      OR HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY SECURITY DEFINITION') = 1 THEN 1
+                                ELSE 0
+                              END;
+
+SELECT @can_view_password_hash = CASE
+                                   WHEN @is_sysadmin = 1 THEN 1
+                                   WHEN @version >= 16
+                                        AND HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY CRYPTOGRAPHICALLY SECURED DEFINITION') = 1 THEN 1
+                                   WHEN @version < 16
+                                        AND HAS_PERMS_BY_NAME(NULL, NULL, 'CONTROL SERVER') = 1 THEN 1
+                                   ELSE 0
+                                 END;
 
 SELECT @instance_name = ISNULL(CAST(SERVERPROPERTY('InstanceName') AS NVARCHAR(128)), @@SERVERNAME);
 
@@ -83,6 +103,8 @@ IF OBJECT_ID('tempdb..#Results') IS NOT NULL
 CREATE TABLE #Results
   (
      [Id]               INT NOT NULL IDENTITY(1, 1) PRIMARY KEY CLUSTERED,
+     /*internal identifier of the check that produced the row, never returned in the output*/
+     [CheckID]        SMALLINT NOT NULL,
      [Priority]       TINYINT,
      [Findings Group] VARCHAR(60),
      [Finding]          NVARCHAR(200),
@@ -98,20 +120,24 @@ CREATE TABLE #Results
 IF ( @is_sysadmin = 0 )
   BEGIN
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      VALUES      (1,
+      VALUES      (900,
+                   0,
                    'Incomplete Results',
                    N'Checks executed without sysadmin privileges',
                    N'The security checks were executed as ' + QUOTENAME(SUSER_SNAME())
                    + N', which is not a member of the sysadmin role.' + @crlf
                    + N'The following checks are either skipped or may return incomplete results: local Administrators group membership, service account privileges,'
                    + @crlf
-                   + N'weak password detection, failed login auditing and error log retention, SQL Server Agent jobs, and database level checks for databases the login cannot access.',
+                   + N'weak password detection, failed login auditing, server audit coverage and error log retention, SQL Server Agent jobs, orphaned database users and invalid database owners (these need visibility over all logins),'
+                   + @crlf
+                   + N'and database level checks for databases the login cannot access.',
                    N'Re-run the security checks using a login that is a member of the sysadmin role to get a complete picture.',
                    NULL);
   END;
@@ -253,7 +279,20 @@ IF ( @OS = 'windows' )
           WHERE  [servicename] LIKE N'SQL Server%Agent%';
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
+
+          INSERT INTO #Results
+                      ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+          SELECT [CheckID], 50,
+                 CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN [Findings Group] ELSE 'Check Failed' END,
+                 [Finding] + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
+                 N'Could not read SQL Server service information: ' + @error_message,
+                 N'Grant the required server state permission or run the checks as sysadmin.'
+          FROM   (VALUES (503, 'Excessive Privileges', N'SQL Server Agent service using built-in elevated account'),
+                         (504, 'Excessive Privileges', N'SQL Server service using built-in elevated account'),
+                         (505, 'Excessive Privileges', N'SQL Server service account in sysadmin'),
+                         (506, 'Remote Code Execution', N'SQL Server Agent job executing OS commands')) AS [checks] ([CheckID], [Findings Group], [Finding]);
       END CATCH;
 
       /*local accounts show up as "user" via net localgroup and as "HOST\user" via xp_logininfo,
@@ -282,6 +321,15 @@ IF ( @OS = 'windows' )
       IF ( @is_sysadmin = 0 )
         BEGIN
             SET @could_not_get_local_admins = 1;
+
+            INSERT INTO #Results
+                        ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+            VALUES      (501, 50, 'Excessive Privileges', N'Member of local Administrators group - skipped',
+                         N'Check skipped because the login is not a member of sysadmin.',
+                         N'Run the checks as sysadmin.'),
+                        (502, 50, 'Excessive Privileges', N'Service account in Administrators group - skipped',
+                         N'Check skipped because the login is not a member of sysadmin.',
+                         N'Run the checks as sysadmin.');
         END;
 
       IF ( @xp_cmdshell_init_state = 1
@@ -451,13 +499,15 @@ IF ( @OS = 'windows' )
       ELSE IF ( @is_sysadmin = 1 )
         BEGIN
             INSERT INTO #Results
-                        ([Priority],
+                        ([CheckID],
+                         [Priority],
                          [Findings Group],
                          [Finding],
                          [Details],
                          [Recommendation],
                          [URL])
-            VALUES      (3,
+            VALUES      (501,
+                         50,
                          'Check Failed',
                          N'Could not enumerate local Administrators group members',
                          N'The members of the Windows local Administrators group could not be retrieved via '
@@ -595,13 +645,15 @@ IF ( @OS = 'windows' )
               END;
 
             INSERT INTO #Results
-                        ([Priority],
+                        ([CheckID],
+                         [Priority],
                          [Findings Group],
                          [Finding],
                          [Details],
                          [Recommendation],
                          [URL])
-            VALUES      (@xp_priority,
+            VALUES      (101,
+                         @xp_priority,
                          'Remote Code Execution',
                          @xp_finding,
                          @xp_details,
@@ -612,14 +664,16 @@ IF ( @OS = 'windows' )
             IF ( @has_proxy_account = 1 )
               BEGIN
                   INSERT INTO #Results
-                              ([Priority],
+                              ([CheckID],
+                               [Priority],
                                [Database],
                                [Findings Group],
                                [Finding],
                                [Details],
                                [Recommendation],
                                [URL])
-                  SELECT 1,
+                  SELECT 209,
+                         1,
                          N'master',
                          'Excessive Privileges',
                          N'Execute permission on xp_cmdshell',
@@ -649,13 +703,15 @@ IF ( @OS = 'windows' )
 
       /*Win users that are in the Administrators group (except svc accounts)*/
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      SELECT 1,
+      SELECT 501,
+             1,
              'Excessive Privileges',
              N'Member of local Administrators group',
              N'The '
@@ -673,13 +729,15 @@ IF ( @OS = 'windows' )
 
       /*Service accounts are privileged accounts - admins*/
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      SELECT 1,
+      SELECT 502,
+             1,
              'Excessive Privileges',
              N'SQL Server'
              + CASE
@@ -700,7 +758,8 @@ IF ( @OS = 'windows' )
       FROM   @LocalAdmins
       WHERE  [NormalizedName] IN ( ISNULL(@sql_svc_account_norm, N''), ISNULL(@sql_agent_svc_account_norm, N'') )
       UNION ALL
-      SELECT 1,
+      SELECT 503,
+             1,
              'Excessive Privileges',
              N'SQL Server Agent service using built-in elevated account',
              N'Running SQL Server Agent as '
@@ -715,7 +774,8 @@ IF ( @OS = 'windows' )
       WHERE  @sql_agent_svc_account IS NOT NULL
              AND @sql_agent_svc_is_localsystem = 1
       UNION ALL
-      SELECT 1,
+      SELECT 504,
+             1,
              'Excessive Privileges',
              N'SQL Server service using built-in elevated account',
              N'Running SQL Server as '
@@ -734,13 +794,15 @@ IF ( @OS = 'windows' )
         BEGIN
             BEGIN TRY
                 INSERT INTO #Results
-                            ([Priority],
+                            ([CheckID],
+                             [Priority],
                              [Findings Group],
                              [Finding],
                              [Details],
                              [Recommendation],
                              [URL])
-                SELECT CASE
+                SELECT 506                                           AS [CheckID],
+                       CASE
                          WHEN [js].[subsystem] <> N'TSQL'
                               AND [px].[proxy_id] IS NULL
                               AND 1 IN ( @sql_agent_svc_is_localsystem, @sql_agent_svc_is_admin ) THEN 1
@@ -822,18 +884,22 @@ IF ( @OS = 'windows' )
                                  AND [js].[command] NOT LIKE N'%Invoke-Expression%' );
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
-                            ([Priority],
+                            ([CheckID],
+                             [Priority],
                              [Findings Group],
                              [Finding],
                              [Database],
                              [Details],
                              [Recommendation])
-                VALUES      (50,
-                             'Check Failed',
-                             N'SQL Server Agent job executing OS commands - failed',
+                VALUES      (506,
+                             50,
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Remote Code Execution' ELSE 'Check Failed' END,
+                             N'SQL Server Agent job executing OS commands'
+                             + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              N'msdb',
                              @error_message,
                              N'Review the error message for details on what went wrong.');
@@ -842,13 +908,15 @@ IF ( @OS = 'windows' )
 
       /*SQL Server service account is a member of the sysadmin role (virtual/built-in accounts are expected to be, so they are excluded)*/
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      SELECT 2                                                                                                                                                    AS [Priority],
+      SELECT 505                                                                                                                                                  AS [CheckID],
+             2                                                                                                                                                    AS [Priority],
              'Excessive Privileges'                                                                                                                               AS [Findings Group],
              N'SQL Server service account in sysadmin'                                                                                                            AS [Finding],
              N'The SQL Server service account "' + @sql_svc_account
@@ -865,13 +933,15 @@ IF ( @OS = 'windows' )
   END; /*Windows */
 /*sa state*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT CASE
+SELECT 201,
+       CASE
          WHEN [name] = N'sa' THEN 1
          ELSE 2
        END,
@@ -906,13 +976,15 @@ WHERE  [sid] = 0x01
 IF ( SERVERPROPERTY('IsIntegratedSecurityOnly') = 0 )
   BEGIN
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      SELECT 3,
+      SELECT 102,
+             3,
              'Attack Surface',
              N'Mixed mode authentication enabled',
              N'The instance accepts both Windows and SQL Server authentication. There are currently '
@@ -935,13 +1007,15 @@ IF ( SERVERPROPERTY('IsIntegratedSecurityOnly') = 0 )
 
 /*fixed server role members*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT CASE
+SELECT 202                                      AS [CheckID],
+       CASE
          WHEN [r].[name] IN ( N'sysadmin', N'securityadmin' ) THEN 1
          ELSE 2
        END                                      AS [Priority],
@@ -972,6 +1046,27 @@ SELECT CASE
            WHEN N'##MS_DatabaseManager##' THEN N'Besides creating databases, members of the ##MS_DatabaseManager## fixed server role can alter any database, including ones they do not own.'
                                                + @crlf
                                                + N'Additionally, members of this role can potentially elevate their privileges under certain conditions.'
+           WHEN N'processadmin' THEN N'Members of the processadmin fixed server role can end processes (sessions) running on the instance.'
+                                     + @crlf
+                                     + N'This can be used to disrupt applications, or to terminate sessions that are collecting audit or security related information.'
+           WHEN N'setupadmin' THEN N'Members of the setupadmin fixed server role can add and remove linked servers.'
+                                   + @crlf
+                                   + N'A rogue or modified linked server can be used to reach other servers, or to run code via the security context configured for it.'
+           WHEN N'bulkadmin' THEN N'Members of the bulkadmin fixed server role can run BULK INSERT.'
+                                  + @crlf
+                                  + N'This allows reading any file that the SQL Server service account has access to, and importing its contents into a table.'
+           WHEN N'diskadmin' THEN N'Members of the diskadmin fixed server role can manage disk files.'
+                                  + @crlf
+                                  + N'While this role is rarely needed, it still represents a risk if misused or compromised.'
+           WHEN N'##MS_LoginManager##' THEN N'Members of the ##MS_LoginManager## fixed server role can create, alter, and drop logins, including resetting passwords for SQL Server logins.'
+                                            + @crlf
+                                            + N'An attacker who compromises a member of this role can create new logins or take over existing non-privileged ones, which are potential stepping stones to elevated access.'
+           WHEN N'##MS_SecurityDefinitionReader##' THEN N'Members of the ##MS_SecurityDefinitionReader## fixed server role can view the definition of all security related objects on the instance.'
+                                                        + @crlf
+                                                        + N'While this is a read-only role, it reveals which principals exist, their permissions, and role memberships, which helps an attacker identify privilege escalation paths.'
+           WHEN N'##MS_ServerSecurityStateReader##' THEN N'Members of the ##MS_ServerSecurityStateReader## fixed server role can view server security state information through DMVs.'
+                                                         + @crlf
+                                                         + N'While this is a read-only role, it exposes security related runtime information, such as server audit status.'
          END
        + CASE
            WHEN [m].[type] = 'R' THEN @crlf + N'Note: ' + QUOTENAME([m].[name])
@@ -988,7 +1083,7 @@ SELECT CASE
          END                                    AS [Recommendation],
        CASE
          WHEN [r].[name] = N'securityadmin' THEN N'https://vladdba.com/PrivEscPermissions'
-         WHEN [r].[name] = N'##MS_DatabaseManager##' THEN N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles-introduced-in-sql-server-2022'
+         WHEN [r].[name] LIKE N'##MS[_]%' THEN N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles-introduced-in-sql-server-2022'
          ELSE N'https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/server-level-roles?view=sql-server-ver17#fixed-server-level-roles'
        END                                      AS [URL]
 FROM   sys.[server_role_members] AS [rm]
@@ -996,8 +1091,11 @@ FROM   sys.[server_role_members] AS [rm]
                ON [rm].[role_principal_id] = [r].[principal_id]
        INNER JOIN sys.[server_principals] AS [m]
                ON [rm].[member_principal_id] = [m].[principal_id]
-WHERE  [r].[name] IN ( N'sysadmin', N'securityadmin', N'dbcreator', N'serveradmin', N'##MS_DatabaseManager##' )
-       AND [m].[type] IN ( 'S', 'U', 'G', 'R' )
+WHERE  [r].[name] IN ( N'sysadmin', N'securityadmin', N'dbcreator', N'serveradmin', N'processadmin',
+                       N'setupadmin', N'bulkadmin', N'diskadmin', N'##MS_DatabaseManager##', N'##MS_LoginManager##',
+                       N'##MS_SecurityDefinitionReader##', N'##MS_ServerSecurityStateReader##' )
+       /*E and X are Microsoft Entra logins and groups*/
+       AND [m].[type] IN ( 'S', 'U', 'G', 'R', 'E', 'X' )
        AND [m].[is_disabled] = 0
        AND [m].[sid] <> 0x01
        AND [m].[name] NOT LIKE N'NT SERVICE\%'
@@ -1020,13 +1118,15 @@ ORDER  BY CASE [r].[name]
 
 /*CONTROL SERVER permission*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 1,
+SELECT 203,
+       1,
        'Privilege Escalation Path',
        N'Login with CONTROL SERVER permission',
        QUOTENAME([pri].[name])
@@ -1046,13 +1146,15 @@ WHERE  [perm].[state] IN ( 'G', 'W' )
 
 /*IMPERSONATE ANY LOGIN*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 1,
+SELECT 204,
+       1,
        'Privilege Escalation Path',
        N'Login with IMPERSONATE ANY LOGIN permission',
        QUOTENAME([pri].[name])
@@ -1072,13 +1174,15 @@ WHERE  [perm].[state] IN ( 'G', 'W' )
 
 /*IMPERSONATE / CONTROL on privileged logins */
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 1,
+SELECT 205,
+       1,
        'Privilege Escalation Path',
        N'Login with IMPERSONATE permission on privileged logins',
        QUOTENAME([pri].[name])
@@ -1089,7 +1193,11 @@ SELECT 1,
        + QUOTENAME([target].[name]) + N', which '
        + [tp].[reason] + N'.' + @crlf
        + N'This allows ' + QUOTENAME([pri].[name])
-       + N' to execute code with the privileges of ' + QUOTENAME([target].[name]) + N'.',
+       + N' to execute code with the privileges of ' + QUOTENAME([target].[name]) + N'.'
+       + @crlf
+       + N'Additionally, on instances that do not have the December 2026 security patch, anyone with the ALTER ANY LOGIN permission can reset the password of '
+       + QUOTENAME([pri].[name])
+       + N' and use it to escalate their privileges to those of ' + QUOTENAME([target].[name]) + N'.',
        N'Review if ' + QUOTENAME([pri].[name])
        + N' really needs to impersonate '
        + QUOTENAME([target].[name]) + N'.' + @crlf
@@ -1135,13 +1243,14 @@ WHERE  [perm].[state] IN ( 'G', 'W' )
 
 /*ALTER SETTINGS permission*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2, 'Excessive Privileges', N'Login with ALTER SETTINGS permission', QUOTENAME([pri].[name])
+SELECT 206, 2, 'Excessive Privileges', N'Login with ALTER SETTINGS permission', QUOTENAME([pri].[name])
        + N' has ALTER SETTINGS permission, which allows them to change server-level settings.'
        + @crlf
        + N'This permission can be used to modify the configuration of the SQL Server instance.',
@@ -1156,7 +1265,83 @@ WHERE  [perm].[state] IN ( 'G', 'W' )
        AND [perm].[type] = 'ALST'
        AND [pri].[type] IN ( 'R', 'S', 'U', 'G' );
 
+/*other powerful server level permissions granted directly to logins and server roles*/
+INSERT INTO #Results
+            ([CheckID],
+             [Priority],
+             [Findings Group],
+             [Finding],
+             [Details],
+             [Recommendation],
+             [URL])
+SELECT 212,
+       CASE
+         WHEN [perm].[permission_name] IN ( N'ALTER ANY LOGIN', N'ALTER ANY SERVER ROLE', N'UNSAFE ASSEMBLY' ) THEN 1
+         ELSE 2
+       END,
+       'Excessive Privileges',
+       N'Login with ' + [perm].[permission_name] + N' permission',
+       QUOTENAME([pri].[name])
+       + N' has the ' + [perm].[permission_name] + N' permission'
+       + CASE
+           WHEN [perm].[state] = 'W' THEN N' (WITH GRANT OPTION)'
+           ELSE N''
+         END
+       + N'.' + @crlf
+       + CASE [perm].[permission_name]
+           WHEN N'ALTER ANY LOGIN' THEN N'This permission allows creating, altering, and dropping logins, changing their passwords, and enabling or disabling them.'
+                                        + @crlf
+                                        + N'It can be used to take over non-privileged logins or to create new ones, and its impact is similar to the securityadmin role.'
+                                        + @crlf
+                                        + N'Additionally, on instances that do not have the December 2026 security patch, this permission can be abused for privilege escalation'
+                                        + @crlf
+                                        + N'if there are logins that can impersonate high-privileged logins (see the "Login with IMPERSONATE permission on privileged logins" finding).'
+           WHEN N'ALTER ANY SERVER ROLE' THEN N'This permission allows creating, altering, and dropping user-defined server roles and managing their membership.'
+                                              + @crlf
+                                              + N'If any user-defined server role holds powerful permissions, this becomes a privilege escalation path.'
+           WHEN N'UNSAFE ASSEMBLY' THEN N'This permission allows registering assemblies with the UNSAFE permission set, which can run unmanaged code with the privileges of the SQL Server service account.'
+           WHEN N'EXTERNAL ACCESS ASSEMBLY' THEN N'This permission allows registering assemblies that can access resources outside SQL Server, such as the file system, registry and network.'
+           WHEN N'ALTER ANY CREDENTIAL' THEN N'This permission allows creating and modifying credentials, which store authentication information used to access resources outside SQL Server (and by Agent proxies).'
+           WHEN N'ALTER ANY LINKED SERVER' THEN N'This permission allows creating and modifying linked servers, which can be used to reach other servers using a stored security context.'
+           WHEN N'ALTER ANY ENDPOINT' THEN N'This permission allows creating and modifying endpoints, which control how and where the instance accepts connections.'
+           WHEN N'ALTER ANY DATABASE' THEN N'This permission allows creating, altering, attaching, and restoring any database on the instance.'
+           WHEN N'ALTER ANY SERVER AUDIT' THEN N'This permission allows creating, altering, and dropping server audits and audit specifications, which makes it possible to tamper with the audit trail.'
+           WHEN N'ALTER ANY EVENT SESSION' THEN N'This permission allows creating, altering, and dropping Extended Events sessions, which can be used to tamper with monitoring or to collect sensitive information like query text.'
+           WHEN N'ADMINISTER BULK OPERATIONS' THEN N'This permission allows running BULK INSERT, which can read any file that the SQL Server service account has access to.'
+           WHEN N'ALTER TRACE' THEN N'This permission allows creating and running traces, which can capture sensitive information like query text and parameter values.'
+           WHEN N'SHUTDOWN' THEN N'This permission allows shutting down the instance.'
+           WHEN N'CONNECT ANY DATABASE' THEN N'This permission allows connecting to every existing and future database on the instance without requiring a mapped database user.'
+           WHEN N'SELECT ALL USER SECURABLES' THEN N'This permission allows reading all data in every database the principal can connect to, bypassing object level permissions.'
+         END,
+       N'Review if ' + QUOTENAME([pri].[name])
+       + N' really needs the ' + [perm].[permission_name]
+       + N' permission. If not, revoke it.',
+       CASE
+         WHEN [perm].[permission_name] = N'ALTER ANY LOGIN' THEN N'https://vladdba.com/CVE-2026-66823'
+         ELSE NULL
+       END
+FROM   sys.[server_principals] AS [pri]
+       INNER JOIN sys.[server_permissions] AS [perm]
+               ON [perm].[grantee_principal_id] = [pri].[principal_id]
+WHERE  [perm].[state] IN ( 'G', 'W' )
+       AND [perm].[class] = 100
+       AND [perm].[permission_name] IN ( N'ALTER ANY LOGIN', N'ALTER ANY SERVER ROLE', N'UNSAFE ASSEMBLY', N'EXTERNAL ACCESS ASSEMBLY',
+                                         N'ALTER ANY CREDENTIAL', N'ALTER ANY LINKED SERVER', N'ALTER ANY ENDPOINT', N'ALTER ANY DATABASE',
+                                         N'ALTER ANY SERVER AUDIT', N'ALTER ANY EVENT SESSION', N'ADMINISTER BULK OPERATIONS', N'ALTER TRACE',
+                                         N'SHUTDOWN', N'CONNECT ANY DATABASE', N'SELECT ALL USER SECURABLES' )
+       AND [pri].[type] IN ( 'R', 'S', 'U', 'G', 'E', 'X' )
+       AND ISNULL([pri].[is_disabled], 0) = 0
+       AND [pri].[sid] <> 0x01
+       /*sysadmin already has everything and permissions granted to public have their own findings*/
+       AND [pri].[name] NOT IN ( N'public', N'sysadmin' )
+       AND [pri].[name] NOT LIKE N'##%'
+       AND [pri].[name] NOT LIKE N'NT SERVICE\%'
+ORDER  BY [pri].[name],
+          [perm].[permission_name];
+
 /*Weak passwords*/
+IF ( @can_view_password_hash = 1 )
+  BEGIN
 INSERT INTO #FoundPasswords
             ([LoginName],
              [FoundPassword],
@@ -1187,13 +1372,15 @@ WHERE  [l].[is_disabled] = 0
 
 /*the actual password is intentionally not included in the output so that the report doesn't become a credential store*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 1                AS [Priority],
+SELECT 210                  AS [CheckID],
+       1                AS [Priority],
        'Weak Passwords' AS [Findings Group],
        [fp].[PasswordSource] AS [Finding],
        N'Login ' + QUOTENAME([fp].[LoginName])
@@ -1212,16 +1399,30 @@ SELECT 1                AS [Priority],
 FROM   #FoundPasswords AS [fp]
        INNER JOIN sys.[sql_logins] AS [l]
                ON [l].[name] = [fp].[LoginName];
+  END;
+ELSE
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (210, 50, 'Weak Passwords', N'Weak password detection - skipped',
+                   N'Check skipped because the login cannot view password hashes.',
+                   CASE
+                     WHEN @version >= 16 THEN N'Grant VIEW ANY CRYPTOGRAPHICALLY SECURED DEFINITION or run the checks as sysadmin.'
+                     ELSE N'Grant CONTROL SERVER or run the checks as sysadmin.'
+                   END);
+  END;
 
 /*logins not subject to the password policy*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT CASE
+SELECT 211,
+       CASE
          WHEN [l].[sid] = 0x01
                OR IS_SRVROLEMEMBER(N'sysadmin', [l].[name]) = 1 THEN 1
          ELSE 2
@@ -1266,35 +1467,58 @@ BEGIN TRY
     SET @audit_level_read = 1;
 END TRY
 BEGIN CATCH
-    SET @audit_level_read = 0;
+    SELECT @audit_level_read = 0,
+           @error_message = ERROR_MESSAGE(),
+           @error_number = ERROR_NUMBER();
 END CATCH;
 
 IF ( @audit_level_read = 1
      AND ISNULL(@audit_level, 0) < 2 )
   BEGIN
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      VALUES      (1,'Insufficient Auditing','Failed login auditing not enabled',N'Failed login attempts are not being audited.'
+      VALUES      (301,1,'Insufficient Auditing','Failed login auditing not enabled',N'Failed login attempts are not being audited.'
                                                                                  + @crlf
                                                                                  + N'This means that if an attacker is trying to brute-force passwords, there will be no record of these attempts in the SQL Server logs.',N'Enable auditing of failed login attempts to ensure that you have visibility into potential unauthorized access attempts.',NULL);
   END;
 
 IF ( @audit_level_read = 0
-     AND @is_sysadmin = 1 )
+     AND @error_number NOT IN ( 229, 297, 300, 916 ) )
   BEGIN
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      VALUES      (3,'Check Failed','Could not read login auditing configuration',N'Reading the AuditLevel value via xp_instance_regread failed, so it could not be determined if failed logins are being audited.',N'Check the "Login auditing" setting in the instance properties (Security page) manually.',NULL);
+      VALUES      (301,50,'Check Failed','Could not read login auditing configuration',@error_message,N'Check the "Login auditing" setting in the instance properties (Security page) manually.',NULL);
+
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (302, 50, 'Check Failed', N'Failed login attempts - failed',
+                   N'The login auditing configuration could not be read: ' + @error_message,
+                   N'Review the SQL Server error logs manually.');
+  END;
+
+IF ( @audit_level_read = 0
+     AND @error_number IN ( 229, 297, 300, 916 ) )
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (301, 50, 'Insufficient Auditing', N'Failed login auditing not enabled - skipped',
+                   N'Could not read the login auditing configuration: ' + @error_message,
+                   N'Run the checks as sysadmin or review the login auditing configuration manually.'),
+                  (302, 50, 'Failed Login Attempts', N'Failed login attempts - skipped',
+                   N'Check skipped because the login auditing configuration could not be read.',
+                   N'Run the checks as sysadmin or review the SQL Server error logs manually.');
   END;
 
 /*Failed logins in the current and previous log*/
@@ -1321,7 +1545,16 @@ IF ( @audit_level >= 2 )
             N'Login failed';
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
+
+          IF ( @error_number IN ( 229, 297, 300, 916 ) )
+            BEGIN
+                INSERT INTO #Results
+                            ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+                VALUES      (302, 50, 'Failed Login Attempts', N'Failed login attempts in previous error log - skipped',
+                             @error_message, N'Grant permission to read the error log or run the checks as sysadmin.');
+            END;
       END CATCH;
 
       /*current log*/
@@ -1333,20 +1566,29 @@ IF ( @audit_level >= 2 )
             N'Login failed';
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
-                      ([Priority],
+                      ([CheckID],
+                       [Priority],
                        [Findings Group],
                        [Finding],
                        [Details],
                        [Recommendation])
-          VALUES      (50,
-                       'Check Failed',
-                       N'Failed login attempts - failed',
+          VALUES      (302,
+                       50,
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Failed Login Attempts' ELSE 'Check Failed' END,
+                       N'Failed login attempts' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @error_message,
                        N'Review the error message for details on what went wrong.');
       END CATCH;
+
+      IF ( @engine_edition = 8 )
+        BEGIN
+            DELETE FROM #FailedLogins
+            WHERE  [Text] LIKE N'Login failed for user ''AzureSQLConnectivityChecker''%';
+        END;
 
       DECLARE @failed_login_counts BIGINT,
               @min_date            DATETIME,
@@ -1360,13 +1602,15 @@ IF ( @audit_level >= 2 )
       IF @failed_login_counts > 0
         BEGIN
             INSERT INTO #Results
-                        ([Priority],
+                        ([CheckID],
+                         [Priority],
                          [Findings Group],
                          [Finding],
                          [Details],
                          [Recommendation],
                          [URL])
-            SELECT CASE
+            SELECT 302,
+                   CASE
                      WHEN @failed_login_counts < 10 THEN 2
                      ELSE 1
                    END                               AS [Priority],
@@ -1386,13 +1630,15 @@ IF ( @audit_level >= 2 )
 
             /*group by login name and client address so that brute-force attempts and attempts against sa stand out*/
             INSERT INTO #Results
-                        ([Priority],
+                        ([CheckID],
+                         [Priority],
                          [Findings Group],
                          [Finding],
                          [Details],
                          [Recommendation],
                          [URL])
-            SELECT TOP (20) CASE
+            SELECT TOP (20) 302                       AS [CheckID],
+                            CASE
                               WHEN [g].[LoginName] = N'sa'
                                     OR [g].[Attempts] >= 100 THEN 1
                               ELSE 2
@@ -1466,20 +1712,35 @@ BEGIN TRY
     SET @error_log_count_ok = 1;
 END TRY
 BEGIN CATCH
-    SET @error_log_count_ok = 0;
+    SELECT @error_log_count_ok = 0,
+           @error_message = ERROR_MESSAGE(),
+           @error_number = ERROR_NUMBER();
 END CATCH;
+
+IF ( @error_log_count_ok = 0 )
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (303, 50,
+                   CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Insufficient Auditing' ELSE 'Check Failed' END,
+                   N'Limited number of error logs retained' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
+                   N'Could not read the error log retention configuration: ' + @error_message,
+                   N'Review the error log retention configuration manually or run the checks as sysadmin.');
+  END;
 
 /*the registry value is absent when the default of 6 is in use*/
 IF ( @error_log_count_ok = 1
      AND ISNULL(@error_log_count, 6) < 20 )
   BEGIN
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation])
-      SELECT 2,
+      SELECT 303,
+             2,
              'Insufficient Auditing',
              N'Limited number of error logs retained',
              N'The instance is configured to retain only '
@@ -1489,16 +1750,238 @@ IF ( @error_log_count_ok = 1
              N'Configure the instance to retain a minimum of 20 error logs to allow for effective security monitoring and investigations.';
   END;
 
+/*server audit coverage*/
+DECLARE @audit_groups TABLE
+  (
+     [ActionName] NVARCHAR(128) NOT NULL PRIMARY KEY
+  );
+DECLARE @audit_config TABLE
+  (
+     [AuditID]      INT,
+     [ActionName]   NVARCHAR(128),
+     [AuditEnabled] BIT,
+     [SpecEnabled]  BIT,
+     [HasFilter]    BIT
+  );
+DECLARE @audit_runtime TABLE
+  (
+     [AuditID]    INT,
+     [StatusDesc] NVARCHAR(60)
+  );
+DECLARE @audit_status TABLE
+  (
+     [ActionName]     NVARCHAR(128),
+     [CoverageStatus] VARCHAR(10)
+  );
+DECLARE @audit_runtime_read     BIT = 0,
+        @audit_groups_configured INT,
+        @missing_groups         NVARCHAR(MAX),
+        @filtered_groups        NVARCHAR(MAX);
+
+/*the audit catalog views look empty to callers that have neither ALTER ANY SERVER AUDIT nor VIEW ANY DEFINITION*/
+IF ( @can_view_all_logins = 1
+      OR HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY SERVER AUDIT') = 1 )
+  BEGIN
+      BEGIN TRY
+          INSERT INTO @audit_groups
+                      ([ActionName])
+          VALUES      (N'AUDIT_CHANGE_GROUP'),
+                      (N'DBCC_GROUP'),
+                      (N'SERVER_OBJECT_CHANGE_GROUP'),
+                      (N'SERVER_OBJECT_OWNERSHIP_CHANGE_GROUP'),
+                      (N'SERVER_OBJECT_PERMISSION_CHANGE_GROUP'),
+                      (N'SERVER_OPERATION_GROUP'),
+                      (N'SERVER_PERMISSION_CHANGE_GROUP'),
+                      (N'SERVER_PRINCIPAL_CHANGE_GROUP'),
+                      (N'SERVER_PRINCIPAL_IMPERSONATION_GROUP'),
+                      (N'SERVER_ROLE_MEMBER_CHANGE_GROUP'),
+                      (N'SERVER_STATE_CHANGE_GROUP'),
+                      (N'LOGIN_CHANGE_PASSWORD_GROUP'),
+                      (N'FAILED_LOGIN_GROUP'),
+                      (N'SUCCESSFUL_LOGIN_GROUP'),
+                      (N'FAILED_DATABASE_AUTHENTICATION_GROUP'),
+                      (N'DATABASE_CHANGE_GROUP'),
+                      (N'DATABASE_OWNERSHIP_CHANGE_GROUP'),
+                      (N'DATABASE_OBJECT_OWNERSHIP_CHANGE_GROUP'),
+                      (N'DATABASE_OBJECT_PERMISSION_CHANGE_GROUP'),
+                      (N'DATABASE_ROLE_MEMBER_CHANGE_GROUP'),
+                      (N'DATABASE_PRINCIPAL_CHANGE_GROUP'),
+                      (N'DATABASE_PRINCIPAL_IMPERSONATION_GROUP'),
+                      (N'APPLICATION_ROLE_CHANGE_PASSWORD_GROUP');
+
+          /*contained databases, and with them this audit action group, were introduced in SQL Server 2012*/
+          IF ( @version < 11 )
+            BEGIN
+                DELETE FROM @audit_groups
+                WHERE  [ActionName] = N'FAILED_DATABASE_AUTHENTICATION_GROUP';
+            END;
+
+          /*the predicate column of sys.server_audits was introduced in SQL Server 2012*/
+          SET @sql = N'SELECT [sa].[audit_id], [sasd].[audit_action_name], [sa].[is_state_enabled], [sas].[is_state_enabled], '
+                     + CASE
+                         WHEN @version >= 11 THEN N'CASE WHEN NULLIF(LTRIM(RTRIM([sa].[predicate])), N'''') IS NULL THEN 0 ELSE 1 END'
+                         ELSE N'0'
+                       END
+                     + @crlf + N'FROM sys.[server_audit_specifications] AS [sas]'
+                     + @crlf + N'INNER JOIN sys.[server_audits] AS [sa] ON [sas].[audit_guid] = [sa].[audit_guid]'
+                     + @crlf
+                     + N'INNER JOIN sys.[server_audit_specification_details] AS [sasd] ON [sas].[server_specification_id] = [sasd].[server_specification_id]'
+                     + @crlf + N'WHERE [sasd].[is_group] = 1;';
+
+          INSERT INTO @audit_config
+          EXEC sp_executesql
+            @sql;
+
+          /*the runtime state needs VIEW SERVER (SECURITY) STATE - without it enabled audits are assumed to be running*/
+          BEGIN TRY
+              INSERT INTO @audit_runtime
+                          ([AuditID],
+                           [StatusDesc])
+              SELECT [audit_id],
+                     [status_desc]
+              FROM   sys.[dm_server_audit_status];
+
+              SET @audit_runtime_read = 1;
+          END TRY
+          BEGIN CATCH
+              SET @audit_runtime_read = 0;
+          END CATCH;
+
+          INSERT INTO @audit_status
+                      ([ActionName],
+                       [CoverageStatus])
+          SELECT [g].[ActionName],
+                 CASE
+                   WHEN EXISTS (SELECT 1
+                                FROM   @audit_config AS [c]
+                                       LEFT JOIN @audit_runtime AS [rt]
+                                              ON [c].[AuditID] = [rt].[AuditID]
+                                WHERE  [c].[ActionName] = [g].[ActionName]
+                                       AND [c].[AuditEnabled] = 1
+                                       AND [c].[SpecEnabled] = 1
+                                       AND [c].[HasFilter] = 0
+                                       AND ( @audit_runtime_read = 0
+                                              OR [rt].[StatusDesc] = N'STARTED' )) THEN 'Covered'
+                   WHEN EXISTS (SELECT 1
+                                FROM   @audit_config AS [c]
+                                       LEFT JOIN @audit_runtime AS [rt]
+                                              ON [c].[AuditID] = [rt].[AuditID]
+                                WHERE  [c].[ActionName] = [g].[ActionName]
+                                       AND [c].[AuditEnabled] = 1
+                                       AND [c].[SpecEnabled] = 1
+                                       AND [c].[HasFilter] = 1
+                                       AND ( @audit_runtime_read = 0
+                                              OR [rt].[StatusDesc] = N'STARTED' )) THEN 'Filtered'
+                   ELSE 'Missing'
+                 END
+          FROM   @audit_groups AS [g];
+
+          SELECT @audit_groups_configured = COUNT(1)
+          FROM   @audit_status
+          WHERE  [CoverageStatus] <> 'Missing';
+
+          SELECT @missing_groups = STUFF((SELECT N', ' + [ActionName]
+                                          FROM   @audit_status
+                                          WHERE  [CoverageStatus] = 'Missing'
+                                          ORDER  BY [ActionName]
+                                          FOR XML PATH(N''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N''),
+                 @filtered_groups = STUFF((SELECT N', ' + [ActionName]
+                                           FROM   @audit_status
+                                           WHERE  [CoverageStatus] = 'Filtered'
+                                           ORDER  BY [ActionName]
+                                           FOR XML PATH(N''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N'');
+
+          IF ( @missing_groups IS NOT NULL
+                OR @filtered_groups IS NOT NULL )
+            BEGIN
+                INSERT INTO #Results
+                            ([CheckID],
+                             [Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Details],
+                             [Recommendation],
+                             [URL])
+                VALUES      (304,
+                             CASE
+                               WHEN @audit_groups_configured = 0 THEN 2
+                               ELSE 3
+                             END,
+                             'Insufficient Auditing',
+                             CASE
+                               WHEN @audit_groups_configured = 0 THEN N'No server audit covering critical security events'
+                               ELSE N'Server audit does not cover all critical security events'
+                             END,
+                             CASE
+                               WHEN @audit_groups_configured = 0 THEN N'None of the audit action groups that record critical security events are covered by an enabled and running server audit specification.'
+                               ELSE N'Some of the audit action groups that record critical security events are not covered by an enabled and running server audit specification.'
+                             END
+                             + CASE
+                                 WHEN @missing_groups IS NOT NULL THEN @crlf + N'Not audited: ' + @missing_groups + N'.'
+                                 ELSE N''
+                               END
+                             + CASE
+                                 WHEN @filtered_groups IS NOT NULL THEN @crlf + N'Audited through an audit that has a filter predicate, so some events might not be recorded: ' + @filtered_groups + N'.'
+                                 ELSE N''
+                               END
+                             + CASE
+                                 WHEN @audit_runtime_read = 0 THEN @crlf + N'The runtime state of the audits could not be read, so enabled audits were assumed to be running.'
+                                 ELSE N''
+                               END,
+                             N'Create a server audit and a server audit specification that cover the listed audit action groups and make sure they are enabled and running.'
+                             + @crlf
+                             + N'Send the audit output to a location that cannot be tampered with by the people being audited.',
+                             N'https://learn.microsoft.com/en-us/sql/relational-databases/security/auditing/sql-server-audit-database-engine');
+            END;
+      END TRY
+      BEGIN CATCH
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
+
+          INSERT INTO #Results
+                      ([CheckID],
+                       [Priority],
+                       [Findings Group],
+                       [Finding],
+                       [Details],
+                       [Recommendation])
+          VALUES      (304,
+                       50,
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Insufficient Auditing' ELSE 'Check Failed' END,
+                       N'Server audit coverage' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
+                       @error_message,
+                       N'Review the error message for details on what went wrong.');
+      END CATCH;
+  END;
+ELSE
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID],
+                   [Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Details],
+                   [Recommendation])
+      VALUES      (304,
+                   50,
+                   'Insufficient Auditing',
+                   N'Server audit coverage - skipped',
+                   N'The caller is not a member of sysadmin and has neither the VIEW ANY DEFINITION nor the ALTER ANY SERVER AUDIT permission, so server audits are not visible.',
+                   N'Re-run the security checks using a login that is a member of the sysadmin role or has the VIEW ANY DEFINITION permission.');
+  END;
+
 /*linked server connections*/
 /*sa catch-all*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 1                                                                                                                                                AS [Priority],
+SELECT 103                                                                                                                                              AS [CheckID],
+       1                                                                                                                                                AS [Priority],
        'Linked Server Security'                                                                                                                                  AS [Findings Group],
        N'Linked server with [sa] as catch-all'                                                                                                          AS [Finding],
        N'Linked server ' + QUOTENAME([s].[name])
@@ -1524,7 +2007,8 @@ WHERE  [s].[is_linked] = 1
        AND [l].[remote_name] = N'sa'
 /*non-sa catch-all*/
 UNION ALL
-SELECT 2,
+SELECT 104,
+       2,
        'Linked Server Security',
        N'Linked server with catch-all',
        N'Linked server ' + QUOTENAME([s].[name])
@@ -1554,7 +2038,8 @@ WHERE  [s].[is_linked] = 1
        AND ISNULL([l].[remote_name], N'') NOT IN ( N'sa', N'' )
 /*use self catch-all*/
 UNION ALL
-SELECT 2,
+SELECT 105,
+       2,
        'Linked Server Security',
        N'Linked server using self-mapping',
        N'Linked server ' + QUOTENAME([s].[name])
@@ -1582,7 +2067,8 @@ WHERE  [s].[is_linked] = 1
        AND [l].[remote_name] IS NULL
 /*without a security context*/
 UNION ALL
-SELECT 3,
+SELECT 106,
+       3,
        'Linked Server Security',
        N'Linked server without a security context',
        N'Linked server ' + QUOTENAME([s].[name])
@@ -1603,7 +2089,8 @@ WHERE  [s].[is_linked] = 1
        AND [l].[remote_name] IS NULL
 /*explicit mapping to remote login*/
 UNION ALL
-SELECT 3,
+SELECT 107,
+       3,
        'Linked Server Security',
        N'Linked server with explicit mapping to remote login',
        N'Linked server ' + QUOTENAME([s].[name])
@@ -1635,7 +2122,8 @@ WHERE  [s].[is_linked] = 1
        AND [l].[remote_name] IS NOT NULL
 /*using impersonation*/
 UNION ALL
-SELECT 3,
+SELECT 108,
+       3,
        'Linked Server Security',
        N'Linked server using impersonation',
        N'Linked server ' + QUOTENAME([s].[name])
@@ -1666,13 +2154,15 @@ WHERE  [s].[is_linked] = 1
 
 /*Database mail XPs*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 109,
+       2,
        'Attack Surface',
        N'Database Mail XPs enabled',
        N'Database Mail extended stored procedures are enabled. This allows SQL Server to send emails, which can be used for alerts, notifications, or by applications.'
@@ -1688,13 +2178,15 @@ WHERE  [name] = N'Database Mail XPs'
 
 /*clr enabled*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 110,
+       2,
        'Remote Code Execution',
        N'CLR enabled',
        N'CLR integration allows .NET assemblies to run inside SQL Server. Even assemblies marked SAFE have had historical vulnerabilities allowing external resource access,'
@@ -1726,13 +2218,15 @@ IF ( @version >= 14
      AND @clr_strict_security = 0 )
   BEGIN
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      VALUES      (1,
+      VALUES      (111,
+                   1,
                    'Remote Code Execution',
                    N'CLR enabled without CLR strict security',
                    N'CLR integration is enabled but the clr strict security option has been turned off.'
@@ -1746,13 +2240,15 @@ IF ( @version >= 14
 
 /*OLE automation procedures*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 112,
+       2,
        'Remote Code Execution',
        N'OLE Automation Procedures enabled',
        N'OLE Automation allows SQL Server code to create and interact with COM objects, which can be used to interact with the file system,'
@@ -1766,13 +2262,15 @@ WHERE  [name] = N'Ole Automation Procedures'
 
 /*ad hoc distributed queries*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 113,
+       2,
        'Attack Surface',
        N'Ad Hoc Distributed Queries enabled',
        N'OPENROWSET and OPENDATASOURCE with ad hoc distributed queries enabled allow SQL Server to read from external data sources, including local files.'
@@ -1786,13 +2284,15 @@ WHERE  [name] = N'Ad Hoc Distributed Queries'
 
 /*cross-db ownership chaining*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 114,
+       2,
        'Privilege Escalation Path',
        N'Cross-database ownership chaining enabled',
        N'Cross-database ownership chaining allows stored procedures and views in one database to access objects'
@@ -1810,14 +2310,16 @@ WHERE  [name] = 'cross db ownership chaining'
 
 /*database level ownership chaining (master, msdb and tempdb have it on by design)*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Database],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 408,
+       2,
        'Privilege Escalation Path',
        N'Database with cross-database ownership chaining enabled',
        [name],
@@ -1838,13 +2340,15 @@ WHERE  [database_id] > 4
 
 /*startup stored procedures */
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 115,
+       2,
        'Attack Surface',
        N'Startup stored procedure',
        N'Stored procedure [master].'
@@ -1867,13 +2371,15 @@ WHERE  [p].[is_auto_executed] = 1;
 /*agent jobs running on startup*/
 BEGIN TRY
     INSERT INTO #Results
-                ([Priority],
+                ([CheckID],
+                 [Priority],
                  [Findings Group],
                  [Finding],
                  [Details],
                  [Recommendation],
                  [URL])
-    SELECT 2                            AS [Priority],
+    SELECT 507                          AS [CheckID],
+           2                            AS [Priority],
            'Attack Surface'             AS [Findings Group],
            N'Agent job runs at startup' AS [Finding],
            N'Agent job "' + [j].[name]
@@ -1894,18 +2400,21 @@ BEGIN TRY
            AND [j].[enabled] = 1;
 END TRY
 BEGIN CATCH
-    SET @error_message = ERROR_MESSAGE();
+    SELECT @error_message = ERROR_MESSAGE(),
+           @error_number = ERROR_NUMBER();
 
     INSERT INTO #Results
-                ([Priority],
+                ([CheckID],
+                 [Priority],
                  [Findings Group],
                  [Finding],
                  [Database],
                  [Details],
                  [Recommendation])
-    VALUES      (50,
-                 'Check Failed',
-                 N'Agent job runs at startup - failed',
+    VALUES      (507,
+                 50,
+                 CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Attack Surface' ELSE 'Check Failed' END,
+                 N'Agent job runs at startup' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                  N'msdb',
                  @error_message,
                  N'Review the error message for details on what went wrong.');
@@ -1913,13 +2422,15 @@ END CATCH;
 
 /*remote access enabled*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 116,
+       2,
        'Attack Surface',
        N'Remote access enabled',
        N'The remote access configuration allows stored procedure calls between SQL Server instances.'
@@ -1941,13 +2452,15 @@ IF (@version >= 17)
       WHERE [name] = N'external rest endpoint enabled'
            AND [value_in_use] = 1;
       INSERT INTO #Results
-                  ([Priority],
+                  ([CheckID],
+                   [Priority],
                    [Findings Group],
                    [Finding],
                    [Details],
                    [Recommendation],
                    [URL])
-      SELECT 2,
+      SELECT 117,
+             2,
              'Attack Surface',
              N'External REST endpoint enabled',
              N'The external REST endpoint feature is enabled, which allows SQL Server to interact with external REST APIs via sp_invoke_external_rest_endpoint.'
@@ -1962,16 +2475,68 @@ IF (@version >= 17)
       WHERE @ext_rest_endpoint_enabled = 1;
 
   END;
+
+/*changes to security relevant options that are not in use yet - the checks above only look at the value currently in use*/
+INSERT INTO #Results
+            ([CheckID],
+             [Priority],
+             [Findings Group],
+             [Finding],
+             [Details],
+             [Recommendation],
+             [URL])
+SELECT 118,
+       CASE
+         WHEN [r].[increases_risk] = 1 THEN 2
+         ELSE 3
+       END,
+       'Pending Configuration Changes',
+       N'Pending change for the ' + [c].[name] + N' option',
+       N'The ' + QUOTENAME([c].[name]) + N' option is configured to '
+       + CAST([c].[value] AS NVARCHAR(20))
+       + N' but the instance is currently running with '
+       + CAST([c].[value_in_use] AS NVARCHAR(20)) + N'.'
+       + @crlf
+       + CASE
+           WHEN [r].[increases_risk] = 1 THEN N'Once the change takes effect, the instance will be exposed to the risks associated with this configuration.'
+           ELSE N'Until the change takes effect, the instance remains exposed to the risks associated with its current configuration.'
+         END
+       + @crlf
+       + CASE
+           WHEN [c].[is_dynamic] = 1 THEN N'The change takes effect as soon as anyone with ALTER SETTINGS permission runs RECONFIGURE.'
+           ELSE N'The change takes effect the next time the instance restarts.'
+         END,
+       CASE
+         WHEN [r].[increases_risk] = 1 THEN N'Make sure the pending change is intentional. If it isn''t, set the option back to its current value with sp_configure.'
+         ELSE N'Apply the pending change (RECONFIGURE or an instance restart) if it is intended, so that the configuration is actually hardened.'
+       END,
+       NULL
+FROM   sys.[configurations] AS [c]
+       /*clr strict security is the only option where 1 is the safe value*/
+       CROSS APPLY (SELECT CASE
+                             WHEN [c].[name] = N'clr strict security'
+                                  AND CAST([c].[value] AS BIGINT) < CAST([c].[value_in_use] AS BIGINT) THEN 1
+                             WHEN [c].[name] <> N'clr strict security'
+                                  AND CAST([c].[value] AS BIGINT) > CAST([c].[value_in_use] AS BIGINT) THEN 1
+                             ELSE 0
+                           END AS [increases_risk]) AS [r]
+WHERE  CAST([c].[value] AS BIGINT) <> CAST([c].[value_in_use] AS BIGINT)
+       AND [c].[name] IN ( N'xp_cmdshell', N'Ole Automation Procedures', N'clr enabled', N'clr strict security',
+                           N'Ad Hoc Distributed Queries', N'Database Mail XPs', N'remote access',
+                           N'cross db ownership chaining', N'external rest endpoint enabled' );
+
 /*trustworthy databases and databases owned by privileged logins*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Database],
              [Details],
              [Recommendation],
              [URL])
-SELECT CASE
+SELECT 409,
+       CASE
          WHEN [o].[is_trustworthy_on] = 1
               AND [o].[owner_privilege] IS NOT NULL THEN 1
          ELSE 2
@@ -2060,15 +2625,74 @@ WHERE  [o].[is_trustworthy_on] = 1
 ORDER  BY [o].[is_trustworthy_on] DESC,
           [o].[name];
 
+/*databases owned by a login that no longer exists - TRUSTWORTHY databases are already covered by the check above*/
+IF ( @can_view_all_logins = 1 )
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID],
+                   [Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Database],
+                   [Details],
+                   [Recommendation],
+                   [URL])
+      SELECT 411,
+             2,
+             'Insufficient Hardening',
+             N'Database owner is not a valid login',
+             [d].[name],
+             N'Database ' + QUOTENAME([d].[name])
+             + N' is owned by a login that no longer exists on this instance (SID '
+             + CONVERT(NVARCHAR(100), [d].[owner_sid], 1) + N').'
+             + @crlf
+             + N'Anyone who can create a login with that SID (CREATE LOGIN ... WITH SID) becomes the owner of the database and gets all the permissions that come with it.'
+             + @crlf
+             + N'Orphaned ownership can also cause failures in cross-database access and in features that rely on the database owner.',
+             N'Change the owner of the database to an appropriate login, ideally a dedicated, disabled, non-privileged one, with ALTER AUTHORIZATION ON DATABASE::'
+             + QUOTENAME([d].[name]) + N' TO [login_name];',
+             NULL
+      FROM   sys.[databases] AS [d]
+             LEFT JOIN sys.[server_principals] AS [p]
+                    ON [d].[owner_sid] = [p].[sid]
+      WHERE  [d].[database_id] > 4
+             AND [d].[state] = 0
+             AND [d].[source_database_id] IS NULL
+             AND [d].[is_trustworthy_on] = 0
+             AND [d].[owner_sid] IS NOT NULL
+             AND [p].[sid] IS NULL
+      ORDER  BY [d].[name];
+  END;
+ELSE
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID],
+                   [Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Details],
+                   [Recommendation],
+                   [URL])
+      VALUES      (411,
+                   50,
+                   'Insufficient Hardening',
+                   N'Database owner is not a valid login - skipped',
+                   N'The caller is not a member of sysadmin and does not have VIEW ANY DEFINITION, so not all logins are visible and database owners cannot be validated.',
+                   N'Re-run the security checks using a login that is a member of the sysadmin role or has the VIEW ANY DEFINITION permission.',
+                   NULL);
+  END;
+
 /*permissions granted to public server role*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 2,
+SELECT 207,
+       2,
        'Excessive Privileges',
        N'Permission granted to public server role',
        N'The ' + [perm].[permission_name]
@@ -2097,13 +2721,15 @@ WHERE  [pri].[name] = N'public'
 
 /*high privilege permissions granted to public server role*/
 INSERT INTO #Results
-            ([Priority],
+            ([CheckID],
+             [Priority],
              [Findings Group],
              [Finding],
              [Details],
              [Recommendation],
              [URL])
-SELECT 1,
+SELECT 208,
+       1,
        'Privilege Escalation Path',
        N'High-privilege permission granted to public server role',
        N'The ' + [perm].[permission_name]
@@ -2130,11 +2756,45 @@ INSERT INTO #Databases
 SELECT [d].[database_id],
        [d].[name]
 FROM   sys.[databases] [d]
-       CROSS APPLY fn_my_permissions([d].name, 'DATABASE') AS [p]
-WHERE  [p].[permission_name] = 'SELECT'
+WHERE  HAS_DBACCESS([d].[name]) = 1
+       AND ( @is_sysadmin = 1
+              OR HAS_PERMS_BY_NAME(QUOTENAME([d].[name]), 'DATABASE', 'VIEW DEFINITION') = 1 )
        AND LOWER([d].[name]) NOT IN ( N'dbatools', N'dbadmin', N'dbmaintenance', N'gcloud_cloudsqladmin',
                                       N'rdsadmin', N'rdsadmininternal', N'ssisdb', N'tempdb')
        AND [d].[state] = 0;
+
+/*report visible databases omitted because their metadata cannot be inspected*/
+INSERT INTO #Results
+            ([CheckID], [Priority], [Findings Group], [Finding], [Database], [Details], [Recommendation])
+SELECT [checks].[CheckID],
+       50,
+       [checks].[Findings Group],
+       [checks].[Finding] + N' - skipped',
+       [d].[name],
+       CASE
+         WHEN ISNULL(HAS_DBACCESS([d].[name]), 0) = 0 THEN N'Check skipped because the login cannot access this database.'
+         ELSE N'Check skipped because the login cannot view this database''s metadata.'
+       END,
+       N'Grant database access and VIEW DEFINITION, or run the checks as sysadmin.'
+FROM   sys.[databases] AS [d]
+       CROSS JOIN (VALUES (401, 'Excessive Privileges', N'db_owner role membership'),
+                          (402, 'Excessive Privileges', N'Powerful database role membership'),
+                          (403, 'Excessive Privileges', N'Nested roles'),
+                          (404, 'Excessive Privileges', N'guest user enabled'),
+                          (405, 'Remote Code Execution', N'CLR assembly'),
+                          (406, 'Excessive Privileges', N'Permission granted to public database role'),
+                          (407, 'Excessive Privileges', N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role'),
+                          (410, 'Insufficient Hardening', N'Orphaned database user')) AS [checks] ([CheckID], [Findings Group], [Finding])
+WHERE  [d].[state] = 0
+       AND LOWER([d].[name]) NOT IN ( N'dbatools', N'dbadmin', N'dbmaintenance', N'gcloud_cloudsqladmin',
+                                      N'rdsadmin', N'rdsadmininternal', N'ssisdb', N'tempdb')
+       AND NOT EXISTS (SELECT 1 FROM #Databases AS [included] WHERE [included].[ID] = [d].[database_id])
+       AND ( [checks].[CheckID] <> 404 OR [d].[name] NOT IN ( N'master', N'msdb' ) )
+       AND ( [checks].[CheckID] NOT IN ( 406, 407, 410 )
+              OR ( [d].[database_id] > 4 AND [d].[source_database_id] IS NULL ) )
+       AND ( [checks].[CheckID] <> 406 OR @version >= 12 )
+       AND ( [checks].[CheckID] <> 407 OR ( @version >= 17 AND @ext_rest_endpoint_enabled = 1 ) )
+       AND ( [checks].[CheckID] <> 410 OR ( @version >= 11 AND @can_view_all_logins = 1 ) );
 
 /*databases that are safe to query for permissions - excludes snapshots and non-readable AG secondaries (AG DMVs exist only on 2012+ and need VIEW SERVER STATE)*/
 BEGIN TRY
@@ -2179,6 +2839,25 @@ BEGIN CATCH
 END CATCH;
 
 
+/*orphaned database users can only be told apart from valid ones if all logins are visible*/
+IF ( @can_view_all_logins = 0
+     AND @version >= 11 )
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID],
+                   [Priority],
+                   [Findings Group],
+                   [Finding],
+                   [Details],
+                   [Recommendation])
+      VALUES      (410,
+                   50,
+                   'Insufficient Hardening',
+                   N'Orphaned database user - skipped',
+                   N'The caller is not a member of sysadmin and does not have VIEW ANY DEFINITION, so not all logins are visible and database users cannot be validated.',
+                   N'Re-run the security checks using a login that is a member of the sysadmin role or has the VIEW ANY DEFINITION permission.');
+  END;
+
 /*All database level checks are handled in this cursor*/
 DECLARE db_cursor CURSOR LOCAL STATIC READ_ONLY FORWARD_ONLY FOR
   SELECT [SFPPC],
@@ -2199,7 +2878,7 @@ WHILE @@FETCH_STATUS = 0
 
       /*db_owner role membership*/
       SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
-                    + N'SELECT 2, ''Excessive Privileges'', N''db_owner role membership'','
+                    + N'SELECT 401, 2, ''Excessive Privileges'', N''db_owner role membership'','
                     + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'', the user ''+QUOTENAME(u.[name]) +N'' is a member of the db_owner role.'
                     + @crlf
                     + N'The db_owner role grants complete control over the database, including the ability to change permissions for other users,'
@@ -2217,7 +2896,8 @@ WHILE @@FETCH_STATUS = 0
 
       BEGIN TRY
           INSERT INTO #Results
-                      ([Priority],
+                      ([CheckID],
+                       [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
@@ -2227,18 +2907,21 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
-                      ([Priority],
+                      ([CheckID],
+                       [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
                        [Details],
                        [Recommendation])
-          VALUES      (50,
-                       'Check Failed',
-                       N'db_owner role membership - failed',
+          VALUES      (401,
+                       50,
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                       N'db_owner role membership' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2246,7 +2929,7 @@ WHILE @@FETCH_STATUS = 0
 
       /*db_accessadmin ,db_securityadmin ,db_ddladmin role membership*/
       SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
-                    + N'SELECT 2, ''Excessive Privileges'', N''Powerful database role membership'','
+                    + N'SELECT 402, 2, ''Excessive Privileges'', N''Powerful database role membership'','
                     + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'', the user ''+QUOTENAME(u.[name]) +N'' is a member of the ''+QUOTENAME(r.[name]) +N'' role.'
                     + @crlf
                     + N'db_accessadmin, db_securityadmin, and db_ddladmin roles grant elevated abilities including managing user access, modifying permissions, and altering schema.'
@@ -2264,7 +2947,8 @@ WHILE @@FETCH_STATUS = 0
 
       BEGIN TRY
           INSERT INTO #Results
-                      ([Priority],
+                                          ([CheckID],
+                                           [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
@@ -2274,18 +2958,21 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
-                      ([Priority],
+                      ([CheckID],
+                       [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
                        [Details],
                        [Recommendation])
-          VALUES      (50,
-                       'Check Failed',
-                       N'Powerful database role membership - failed',
+          VALUES      (402,
+                       50,
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                       N'Powerful database role membership' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2293,7 +2980,7 @@ WHILE @@FETCH_STATUS = 0
 
       /*nested roles*/
       SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
-                    + N'SELECT 3, ''Excessive Privileges'', N''Nested roles'','
+                    + N'SELECT 403, 3, ''Excessive Privileges'', N''Nested roles'','
                     + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'', the role ''+QUOTENAME(u.[name]) +N'' is a member of the ''+QUOTENAME(r.[name]) +N'' role.'
                     + @crlf
                     + N'Nested role memberships can lead to unintended privilege escalation if not properly managed, as permissions granted to a role are inherited by all its members.'','
@@ -2311,7 +2998,8 @@ WHILE @@FETCH_STATUS = 0
 
       BEGIN TRY
           INSERT INTO #Results
-                      ([Priority],
+                                          ([CheckID],
+                                           [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
@@ -2321,18 +3009,21 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
-                      ([Priority],
+                      ([CheckID],
+                       [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
                        [Details],
                        [Recommendation])
-          VALUES      (50,
-                       'Check Failed',
-                       N'Nested roles - failed',
+          VALUES      (403,
+                       50,
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                       N'Nested roles' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2342,7 +3033,7 @@ WHILE @@FETCH_STATUS = 0
       IF ( @db_name NOT IN ( N'master', N'msdb' ) )
         BEGIN
             SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
-                          + N'SELECT 2, ''Excessive Privileges'', N''guest user enabled'','
+                          + N'SELECT 404, 2, ''Excessive Privileges'', N''guest user enabled'','
                           + @crlf + N'DB_NAME(), N''The guest user has CONNECT permission in '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N''.'
                           + @crlf
                           + N'Any login on the instance, even those without a user mapped in this database, can connect to it as guest and use whatever permissions'
@@ -2356,7 +3047,8 @@ WHILE @@FETCH_STATUS = 0
 
             BEGIN TRY
                 INSERT INTO #Results
-                            ([Priority],
+                                                      ([CheckID],
+                                                       [Priority],
                              [Findings Group],
                              [Finding],
                              [Database],
@@ -2366,18 +3058,21 @@ WHILE @@FETCH_STATUS = 0
                   @sql;
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
-                            ([Priority],
+                            ([CheckID],
+                             [Priority],
                              [Findings Group],
                              [Finding],
                              [Database],
                              [Details],
                              [Recommendation])
-                VALUES      (50,
-                             'Check Failed',
-                             N'guest user enabled - failed',
+                VALUES      (404,
+                             50,
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                             N'guest user enabled' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              @db_name,
                              @error_message,
                              N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2386,7 +3081,7 @@ WHILE @@FETCH_STATUS = 0
 
       /*UNSAFE and EXTERNAL_ACCESS CLR assemblies*/
       SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
-                    + N'SELECT CASE WHEN ' + CAST(@clr_enabled AS NCHAR(1)) + N' = 0 THEN 3 WHEN a.permission_set = 3 THEN 1 ELSE 2 END, ''Remote Code Execution'','
+                    + N'SELECT 405, CASE WHEN ' + CAST(@clr_enabled AS NCHAR(1)) + N' = 0 THEN 3 WHEN a.permission_set = 3 THEN 1 ELSE 2 END, ''Remote Code Execution'','
                     + @crlf + N'CASE a.permission_set WHEN 3 THEN N''UNSAFE'' ELSE N''EXTERNAL_ACCESS'' END + N'' CLR assembly'','
                     + @crlf + N'DB_NAME(), N''Assembly '' + QUOTENAME(a.name) + N'' in '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'' is registered with the '' + a.permission_set_desc COLLATE DATABASE_DEFAULT + N'' permission set.'
                     + @crlf
@@ -2407,7 +3102,8 @@ WHILE @@FETCH_STATUS = 0
 
       BEGIN TRY
           INSERT INTO #Results
-                      ([Priority],
+                                          ([CheckID],
+                                           [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
@@ -2418,18 +3114,21 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
-                      ([Priority],
+                      ([CheckID],
+                       [Priority],
                        [Findings Group],
                        [Finding],
                        [Database],
                        [Details],
                        [Recommendation])
-          VALUES      (50,
-                       'Check Failed',
-                       N'CLR assembly - failed',
+          VALUES      (405,
+                       50,
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Remote Code Execution' ELSE 'Check Failed' END,
+                       N'CLR assembly' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2440,7 +3139,7 @@ WHILE @@FETCH_STATUS = 0
            AND @version >= 12 )
         BEGIN
             SELECT @sql = CAST(N'USE ' + @quoted_db_name + N';' AS NVARCHAR(MAX)) + @crlf
-                          + N'SELECT 2, ''Excessive Privileges'','
+                          + N'SELECT 406, 2, ''Excessive Privileges'','
                           + @crlf
                           + N'N''Permission granted to public database role'','
                           + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT'
@@ -2513,7 +3212,8 @@ WHILE @@FETCH_STATUS = 0
 
             BEGIN TRY
                 INSERT INTO #Results
-                            ([Priority],
+                                                      ([CheckID],
+                                                       [Priority],
                              [Findings Group],
                              [Finding],
                              [Database],
@@ -2523,18 +3223,21 @@ WHILE @@FETCH_STATUS = 0
                   @sql;
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
-                            ([Priority],
+                            ([CheckID],
+                             [Priority],
                              [Findings Group],
                              [Finding],
                              [Database],
                              [Details],
                              [Recommendation])
-                VALUES      (50,
-                             'Check Failed',
-                             N'Permission granted to public database role - failed',
+                VALUES      (406,
+                             50,
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                             N'Permission granted to public database role' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              @db_name,
                              @error_message,
                              N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2547,7 +3250,7 @@ WHILE @@FETCH_STATUS = 0
            AND @ext_rest_endpoint_enabled = 1 )
         BEGIN
             SELECT @sql = CAST(N'USE ' + @quoted_db_name + N';' AS NVARCHAR(MAX)) + @crlf
-                          + N'SELECT 2, ''Excessive Privileges'','
+                          + N'SELECT 407, 2, ''Excessive Privileges'','
                           + @crlf
                           + N'N''EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role'','
                           + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'' the '' + QUOTENAME([dp].[name]) + N'' principal has been granted the "EXECUTE ANY EXTERNAL ENDPOINT" permission'' + CASE WHEN [perm].[state] = ''W'' THEN N'' (WITH GRANT OPTION)'' ELSE '''' END + N''.'
@@ -2562,7 +3265,8 @@ WHILE @@FETCH_STATUS = 0
 
             BEGIN TRY
                 INSERT INTO #Results
-                            ([Priority],
+                                                      ([CheckID],
+                                                       [Priority],
                              [Findings Group],
                              [Finding],
                              [Database],
@@ -2573,18 +3277,74 @@ WHILE @@FETCH_STATUS = 0
                   @sql;
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
-                            ([Priority],
+                            ([CheckID],
+                             [Priority],
                              [Findings Group],
                              [Finding],
                              [Database],
                              [Details],
                              [Recommendation])
-                VALUES      (50,
-                             'Check Failed',
-                             N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role - failed',
+                VALUES      (407,
+                             50,
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                             N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role'
+                             + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
+                             @db_name,
+                             @error_message,
+                             N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
+            END CATCH;
+        END;
+
+      /*orphaned database users - authentication_type (SQL Server 2012+) is needed to tell them apart from contained and loginless users*/
+      IF ( @safe_for_ppc = 1
+           AND @version >= 11
+           AND @can_view_all_logins = 1 )
+        BEGIN
+            SELECT @sql = N'USE ' + @quoted_db_name + N';' + @crlf
+                          + N'SELECT 410, 3, ''Insufficient Hardening'', N''Orphaned database user'','
+                          + @crlf + N'DB_NAME(), N''In '' + QUOTENAME(DB_NAME()) COLLATE DATABASE_DEFAULT + N'', the user '' + QUOTENAME(dp.[name]) + N'' is mapped to a login that no longer exists on this instance (SID '' + CONVERT(NVARCHAR(100), dp.[sid], 1) + N'').'
+                          + @crlf + N'Anyone who can create a login with that SID gets the access that this user has in the database.'','
+                          + @crlf + N'N''Review if the user '' + QUOTENAME(dp.[name]) + N'' is still needed. If not, drop it. If it is, map it to an existing login with ALTER USER '' + QUOTENAME(dp.[name]) + N'' WITH LOGIN = [login_name];'''
+                          + @crlf + N'FROM sys.database_principals AS dp'
+                          + @crlf
+                          + N'WHERE dp.[type] IN (''S'', ''U'', ''G'') AND dp.[sid] IS NOT NULL AND dp.[sid] <> 0x00 AND dp.[authentication_type] = 1'
+                          + @crlf
+                          + N'AND dp.[name] NOT IN (N''dbo'', N''guest'', N''INFORMATION_SCHEMA'', N''sys'')'
+                          + @crlf
+                          + N'AND NOT EXISTS (SELECT 1 FROM sys.server_principals AS sp WHERE sp.[sid] = dp.[sid]) OPTION (RECOMPILE);';
+
+            BEGIN TRY
+                INSERT INTO #Results
+                            ([CheckID],
+                             [Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Database],
+                             [Details],
+                             [Recommendation])
+                EXEC sp_executesql
+                  @sql;
+            END TRY
+            BEGIN CATCH
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
+
+                INSERT INTO #Results
+                            ([CheckID],
+                             [Priority],
+                             [Findings Group],
+                             [Finding],
+                             [Database],
+                             [Details],
+                             [Recommendation])
+                VALUES      (410,
+                             50,
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Insufficient Hardening' ELSE 'Check Failed' END,
+                             N'Orphaned database user' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              @db_name,
                              @error_message,
                              N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
