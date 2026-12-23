@@ -370,6 +370,17 @@ without the GO at the end and with minor column order marked with "changes for P
             (
                 SELECT
                     1/0
+                FROM fn_my_permissions(N'xp_regread', N'OBJECT') AS fmp
+                WHERE fmp.permission_name = N'EXECUTE'
+            )
+            BEGIN
+                SET @SkipXPRegRead = 1;
+            END; /*Need execute on xp_regread*/
+
+            IF NOT EXISTS
+            (
+                SELECT
+                    1/0
                 FROM fn_my_permissions(N'xp_cmdshell', N'OBJECT') AS fmp
                 WHERE fmp.permission_name = N'EXECUTE'
             )
@@ -663,13 +674,29 @@ without the GO at the end and with minor column order marked with "changes for P
 		SELECT
 		    v.*
 		FROM (VALUES(NULL, 211, NULL), (NULL, 277, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_regread*/
-		WHERE @sa = 0;
+		WHERE @sa = 0 OR @SkipXPRegRead = 1;
 
 		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
 		SELECT
 		    v.*
 		FROM (VALUES(NULL, 212, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_regread*/
-		WHERE @SkipXPCMDShell = 1;
+		WHERE @SkipXPRegRead = 1;
+
+		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
+		SELECT
+		    v.*
+		FROM (VALUES(NULL, 224, NULL), (NULL, 260, NULL), (NULL, 261, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_cmdshell*/
+		WHERE @SkipXPCMDShell = 1
+		   OR COALESCE
+		   (
+		       (
+		       SELECT
+		           CAST(value_in_use AS INT)
+		       FROM sys.configurations
+		       WHERE name = N'xp_cmdshell'
+		       ),
+		       0
+		   ) = 0;
 
 		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
 		SELECT
