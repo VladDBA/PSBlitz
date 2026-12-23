@@ -52,6 +52,7 @@ DECLARE @xp_cmdshell_init_state BIT,
         @version                TINYINT = ISNULL(CAST(PARSENAME(CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(128)), 4) AS TINYINT), 0),
         @is_sysadmin            BIT = 0,
         @can_view_all_logins    BIT = 0,
+        @can_view_password_hash BIT = 0,
         @db_name                NVARCHAR(128),
         @quoted_db_name         NVARCHAR(130),
         @safe_for_ppc           BIT,
@@ -59,6 +60,7 @@ DECLARE @xp_cmdshell_init_state BIT,
         @clr_enabled            BIT = 0,
         @clr_strict_security    BIT = 0,
         @error_message           NVARCHAR(4000),
+        @error_number            INT,
         @engine_edition TINYINT = (SELECT CAST(SERVERPROPERTY('EngineEdition') AS TINYINT));
 
 IF ( @OS = 'huh?' AND @engine_edition <> 8)
@@ -68,7 +70,7 @@ IF ( @OS = 'huh?' AND @engine_edition <> 8)
       RETURN;
   END;
 
-SELECT @is_sysadmin = IS_SRVROLEMEMBER(N'sysadmin');
+SELECT @is_sysadmin = ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0);
 
 /*without this visibility sys.server_principals only returns the caller's own principals, which would make every login look like it doesn't exist*/
 SELECT @can_view_all_logins = CASE
@@ -77,6 +79,15 @@ SELECT @can_view_all_logins = CASE
                                       OR HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY SECURITY DEFINITION') = 1 THEN 1
                                 ELSE 0
                               END;
+
+SELECT @can_view_password_hash = CASE
+                                   WHEN @is_sysadmin = 1 THEN 1
+                                   WHEN @version >= 16
+                                        AND HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY CRYPTOGRAPHICALLY SECURED DEFINITION') = 1 THEN 1
+                                   WHEN @version < 16
+                                        AND HAS_PERMS_BY_NAME(NULL, NULL, 'CONTROL SERVER') = 1 THEN 1
+                                   ELSE 0
+                                 END;
 
 SELECT @instance_name = ISNULL(CAST(SERVERPROPERTY('InstanceName') AS NVARCHAR(128)), @@SERVERNAME);
 
@@ -117,7 +128,7 @@ IF ( @is_sysadmin = 0 )
                    [Recommendation],
                    [URL])
       VALUES      (900,
-                   50,
+                   0,
                    'Incomplete Results',
                    N'Checks executed without sysadmin privileges',
                    N'The security checks were executed as ' + QUOTENAME(SUSER_SNAME())
@@ -268,7 +279,20 @@ IF ( @OS = 'windows' )
           WHERE  [servicename] LIKE N'SQL Server%Agent%';
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
+
+          INSERT INTO #Results
+                      ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+          SELECT [CheckID], 50,
+                 CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN [Findings Group] ELSE 'Check Failed' END,
+                 [Finding] + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
+                 N'Could not read SQL Server service information: ' + @error_message,
+                 N'Grant the required server state permission or run the checks as sysadmin.'
+          FROM   (VALUES (503, 'Excessive Privileges', N'SQL Server Agent service using built-in elevated account'),
+                         (504, 'Excessive Privileges', N'SQL Server service using built-in elevated account'),
+                         (505, 'Excessive Privileges', N'SQL Server service account in sysadmin'),
+                         (506, 'Remote Code Execution', N'SQL Server Agent job executing OS commands')) AS [checks] ([CheckID], [Findings Group], [Finding]);
       END CATCH;
 
       /*local accounts show up as "user" via net localgroup and as "HOST\user" via xp_logininfo,
@@ -297,6 +321,15 @@ IF ( @OS = 'windows' )
       IF ( @is_sysadmin = 0 )
         BEGIN
             SET @could_not_get_local_admins = 1;
+
+            INSERT INTO #Results
+                        ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+            VALUES      (501, 50, 'Excessive Privileges', N'Member of local Administrators group - skipped',
+                         N'Check skipped because the login is not a member of sysadmin.',
+                         N'Run the checks as sysadmin.'),
+                        (502, 50, 'Excessive Privileges', N'Service account in Administrators group - skipped',
+                         N'Check skipped because the login is not a member of sysadmin.',
+                         N'Run the checks as sysadmin.');
         END;
 
       IF ( @xp_cmdshell_init_state = 1
@@ -851,7 +884,8 @@ IF ( @OS = 'windows' )
                                  AND [js].[command] NOT LIKE N'%Invoke-Expression%' );
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
                             ([CheckID],
@@ -863,8 +897,9 @@ IF ( @OS = 'windows' )
                              [Recommendation])
                 VALUES      (506,
                              50,
-                             'Check Failed',
-                             N'SQL Server Agent job executing OS commands - failed',
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Remote Code Execution' ELSE 'Check Failed' END,
+                             N'SQL Server Agent job executing OS commands'
+                             + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              N'msdb',
                              @error_message,
                              N'Review the error message for details on what went wrong.');
@@ -1305,6 +1340,8 @@ ORDER  BY [pri].[name],
           [perm].[permission_name];
 
 /*Weak passwords*/
+IF ( @can_view_password_hash = 1 )
+  BEGIN
 INSERT INTO #FoundPasswords
             ([LoginName],
              [FoundPassword],
@@ -1362,6 +1399,18 @@ SELECT 210                  AS [CheckID],
 FROM   #FoundPasswords AS [fp]
        INNER JOIN sys.[sql_logins] AS [l]
                ON [l].[name] = [fp].[LoginName];
+  END;
+ELSE
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (210, 50, 'Weak Passwords', N'Weak password detection - skipped',
+                   N'Check skipped because the login cannot view password hashes.',
+                   CASE
+                     WHEN @version >= 16 THEN N'Grant VIEW ANY CRYPTOGRAPHICALLY SECURED DEFINITION or run the checks as sysadmin.'
+                     ELSE N'Grant CONTROL SERVER or run the checks as sysadmin.'
+                   END);
+  END;
 
 /*logins not subject to the password policy*/
 INSERT INTO #Results
@@ -1418,7 +1467,9 @@ BEGIN TRY
     SET @audit_level_read = 1;
 END TRY
 BEGIN CATCH
-    SET @audit_level_read = 0;
+    SELECT @audit_level_read = 0,
+           @error_message = ERROR_MESSAGE(),
+           @error_number = ERROR_NUMBER();
 END CATCH;
 
 IF ( @audit_level_read = 1
@@ -1438,7 +1489,7 @@ IF ( @audit_level_read = 1
   END;
 
 IF ( @audit_level_read = 0
-     AND @is_sysadmin = 1 )
+     AND @error_number NOT IN ( 229, 297, 300, 916 ) )
   BEGIN
       INSERT INTO #Results
                   ([CheckID],
@@ -1448,7 +1499,26 @@ IF ( @audit_level_read = 0
                    [Details],
                    [Recommendation],
                    [URL])
-      VALUES      (301,50,'Check Failed','Could not read login auditing configuration',N'Reading the AuditLevel value via xp_instance_regread failed, so it could not be determined if failed logins are being audited.',N'Check the "Login auditing" setting in the instance properties (Security page) manually.',NULL);
+      VALUES      (301,50,'Check Failed','Could not read login auditing configuration',@error_message,N'Check the "Login auditing" setting in the instance properties (Security page) manually.',NULL);
+
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (302, 50, 'Check Failed', N'Failed login attempts - failed',
+                   N'The login auditing configuration could not be read: ' + @error_message,
+                   N'Review the SQL Server error logs manually.');
+  END;
+
+IF ( @audit_level_read = 0
+     AND @error_number IN ( 229, 297, 300, 916 ) )
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (301, 50, 'Insufficient Auditing', N'Failed login auditing not enabled - skipped',
+                   N'Could not read the login auditing configuration: ' + @error_message,
+                   N'Run the checks as sysadmin or review the login auditing configuration manually.'),
+                  (302, 50, 'Failed Login Attempts', N'Failed login attempts - skipped',
+                   N'Check skipped because the login auditing configuration could not be read.',
+                   N'Run the checks as sysadmin or review the SQL Server error logs manually.');
   END;
 
 /*Failed logins in the current and previous log*/
@@ -1475,7 +1545,16 @@ IF ( @audit_level >= 2 )
             N'Login failed';
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
+
+          IF ( @error_number IN ( 229, 297, 300, 916 ) )
+            BEGIN
+                INSERT INTO #Results
+                            ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+                VALUES      (302, 50, 'Failed Login Attempts', N'Failed login attempts in previous error log - skipped',
+                             @error_message, N'Grant permission to read the error log or run the checks as sysadmin.');
+            END;
       END CATCH;
 
       /*current log*/
@@ -1487,7 +1566,8 @@ IF ( @audit_level >= 2 )
             N'Login failed';
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
                       ([CheckID],
@@ -1498,8 +1578,8 @@ IF ( @audit_level >= 2 )
                        [Recommendation])
           VALUES      (302,
                        50,
-                       'Check Failed',
-                       N'Failed login attempts - failed',
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Failed Login Attempts' ELSE 'Check Failed' END,
+                       N'Failed login attempts' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @error_message,
                        N'Review the error message for details on what went wrong.');
       END CATCH;
@@ -1632,8 +1712,21 @@ BEGIN TRY
     SET @error_log_count_ok = 1;
 END TRY
 BEGIN CATCH
-    SET @error_log_count_ok = 0;
+    SELECT @error_log_count_ok = 0,
+           @error_message = ERROR_MESSAGE(),
+           @error_number = ERROR_NUMBER();
 END CATCH;
+
+IF ( @error_log_count_ok = 0 )
+  BEGIN
+      INSERT INTO #Results
+                  ([CheckID], [Priority], [Findings Group], [Finding], [Details], [Recommendation])
+      VALUES      (303, 50,
+                   CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Insufficient Auditing' ELSE 'Check Failed' END,
+                   N'Limited number of error logs retained' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
+                   N'Could not read the error log retention configuration: ' + @error_message,
+                   N'Review the error log retention configuration manually or run the checks as sysadmin.');
+  END;
 
 /*the registry value is absent when the default of 6 is in use*/
 IF ( @error_log_count_ok = 1
@@ -1842,7 +1935,8 @@ IF ( @can_view_all_logins = 1
             END;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
                       ([CheckID],
@@ -1853,8 +1947,8 @@ IF ( @can_view_all_logins = 1
                        [Recommendation])
           VALUES      (304,
                        50,
-                       'Check Failed',
-                       N'Server audit coverage - failed',
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Insufficient Auditing' ELSE 'Check Failed' END,
+                       N'Server audit coverage' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @error_message,
                        N'Review the error message for details on what went wrong.');
       END CATCH;
@@ -1870,8 +1964,8 @@ ELSE
                    [Recommendation])
       VALUES      (304,
                    50,
-                   'Check Failed',
-                   N'Server audit coverage - failed',
+                   'Insufficient Auditing',
+                   N'Server audit coverage - skipped',
                    N'The caller is not a member of sysadmin and has neither the VIEW ANY DEFINITION nor the ALTER ANY SERVER AUDIT permission, so server audits are not visible.',
                    N'Re-run the security checks using a login that is a member of the sysadmin role or has the VIEW ANY DEFINITION permission.');
   END;
@@ -2306,7 +2400,8 @@ BEGIN TRY
            AND [j].[enabled] = 1;
 END TRY
 BEGIN CATCH
-    SET @error_message = ERROR_MESSAGE();
+    SELECT @error_message = ERROR_MESSAGE(),
+           @error_number = ERROR_NUMBER();
 
     INSERT INTO #Results
                 ([CheckID],
@@ -2318,8 +2413,8 @@ BEGIN CATCH
                  [Recommendation])
     VALUES      (507,
                  50,
-                 'Check Failed',
-                 N'Agent job runs at startup - failed',
+                 CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Attack Surface' ELSE 'Check Failed' END,
+                 N'Agent job runs at startup' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                  N'msdb',
                  @error_message,
                  N'Review the error message for details on what went wrong.');
@@ -2580,8 +2675,8 @@ ELSE
                    [URL])
       VALUES      (411,
                    50,
-                   'Check Failed',
-                   N'Database owner is not a valid login - failed',
+                   'Insufficient Hardening',
+                   N'Database owner is not a valid login - skipped',
                    N'The caller is not a member of sysadmin and does not have VIEW ANY DEFINITION, so not all logins are visible and database owners cannot be validated.',
                    N'Re-run the security checks using a login that is a member of the sysadmin role or has the VIEW ANY DEFINITION permission.',
                    NULL);
@@ -2661,11 +2756,45 @@ INSERT INTO #Databases
 SELECT [d].[database_id],
        [d].[name]
 FROM   sys.[databases] [d]
-       CROSS APPLY fn_my_permissions([d].name, 'DATABASE') AS [p]
-WHERE  [p].[permission_name] = 'SELECT'
+WHERE  HAS_DBACCESS([d].[name]) = 1
+       AND ( @is_sysadmin = 1
+              OR HAS_PERMS_BY_NAME(QUOTENAME([d].[name]), 'DATABASE', 'VIEW DEFINITION') = 1 )
        AND LOWER([d].[name]) NOT IN ( N'dbatools', N'dbadmin', N'dbmaintenance', N'gcloud_cloudsqladmin',
                                       N'rdsadmin', N'rdsadmininternal', N'ssisdb', N'tempdb')
        AND [d].[state] = 0;
+
+/*report visible databases omitted because their metadata cannot be inspected*/
+INSERT INTO #Results
+            ([CheckID], [Priority], [Findings Group], [Finding], [Database], [Details], [Recommendation])
+SELECT [checks].[CheckID],
+       50,
+       [checks].[Findings Group],
+       [checks].[Finding] + N' - skipped',
+       [d].[name],
+       CASE
+         WHEN ISNULL(HAS_DBACCESS([d].[name]), 0) = 0 THEN N'Check skipped because the login cannot access this database.'
+         ELSE N'Check skipped because the login cannot view this database''s metadata.'
+       END,
+       N'Grant database access and VIEW DEFINITION, or run the checks as sysadmin.'
+FROM   sys.[databases] AS [d]
+       CROSS JOIN (VALUES (401, 'Excessive Privileges', N'db_owner role membership'),
+                          (402, 'Excessive Privileges', N'Powerful database role membership'),
+                          (403, 'Excessive Privileges', N'Nested roles'),
+                          (404, 'Excessive Privileges', N'guest user enabled'),
+                          (405, 'Remote Code Execution', N'CLR assembly'),
+                          (406, 'Excessive Privileges', N'Permission granted to public database role'),
+                          (407, 'Excessive Privileges', N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role'),
+                          (410, 'Insufficient Hardening', N'Orphaned database user')) AS [checks] ([CheckID], [Findings Group], [Finding])
+WHERE  [d].[state] = 0
+       AND LOWER([d].[name]) NOT IN ( N'dbatools', N'dbadmin', N'dbmaintenance', N'gcloud_cloudsqladmin',
+                                      N'rdsadmin', N'rdsadmininternal', N'ssisdb', N'tempdb')
+       AND NOT EXISTS (SELECT 1 FROM #Databases AS [included] WHERE [included].[ID] = [d].[database_id])
+       AND ( [checks].[CheckID] <> 404 OR [d].[name] NOT IN ( N'master', N'msdb' ) )
+       AND ( [checks].[CheckID] NOT IN ( 406, 407, 410 )
+              OR ( [d].[database_id] > 4 AND [d].[source_database_id] IS NULL ) )
+       AND ( [checks].[CheckID] <> 406 OR @version >= 12 )
+       AND ( [checks].[CheckID] <> 407 OR ( @version >= 17 AND @ext_rest_endpoint_enabled = 1 ) )
+       AND ( [checks].[CheckID] <> 410 OR ( @version >= 11 AND @can_view_all_logins = 1 ) );
 
 /*databases that are safe to query for permissions - excludes snapshots and non-readable AG secondaries (AG DMVs exist only on 2012+ and need VIEW SERVER STATE)*/
 BEGIN TRY
@@ -2723,8 +2852,8 @@ IF ( @can_view_all_logins = 0
                    [Recommendation])
       VALUES      (410,
                    50,
-                   'Check Failed',
-                   N'Orphaned database user - failed',
+                   'Insufficient Hardening',
+                   N'Orphaned database user - skipped',
                    N'The caller is not a member of sysadmin and does not have VIEW ANY DEFINITION, so not all logins are visible and database users cannot be validated.',
                    N'Re-run the security checks using a login that is a member of the sysadmin role or has the VIEW ANY DEFINITION permission.');
   END;
@@ -2778,7 +2907,8 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
                       ([CheckID],
@@ -2790,8 +2920,8 @@ WHILE @@FETCH_STATUS = 0
                        [Recommendation])
           VALUES      (401,
                        50,
-                       'Check Failed',
-                       N'db_owner role membership - failed',
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                       N'db_owner role membership' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2828,7 +2958,8 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
                       ([CheckID],
@@ -2840,8 +2971,8 @@ WHILE @@FETCH_STATUS = 0
                        [Recommendation])
           VALUES      (402,
                        50,
-                       'Check Failed',
-                       N'Powerful database role membership - failed',
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                       N'Powerful database role membership' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2878,7 +3009,8 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
                       ([CheckID],
@@ -2890,8 +3022,8 @@ WHILE @@FETCH_STATUS = 0
                        [Recommendation])
           VALUES      (403,
                        50,
-                       'Check Failed',
-                       N'Nested roles - failed',
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                       N'Nested roles' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2926,7 +3058,8 @@ WHILE @@FETCH_STATUS = 0
                   @sql;
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
                             ([CheckID],
@@ -2938,8 +3071,8 @@ WHILE @@FETCH_STATUS = 0
                              [Recommendation])
                 VALUES      (404,
                              50,
-                             'Check Failed',
-                             N'guest user enabled - failed',
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                             N'guest user enabled' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              @db_name,
                              @error_message,
                              N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -2981,7 +3114,8 @@ WHILE @@FETCH_STATUS = 0
             @sql;
       END TRY
       BEGIN CATCH
-          SET @error_message = ERROR_MESSAGE();
+          SELECT @error_message = ERROR_MESSAGE(),
+                 @error_number = ERROR_NUMBER();
 
           INSERT INTO #Results
                       ([CheckID],
@@ -2993,8 +3127,8 @@ WHILE @@FETCH_STATUS = 0
                        [Recommendation])
           VALUES      (405,
                        50,
-                       'Check Failed',
-                       N'CLR assembly - failed',
+                       CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Remote Code Execution' ELSE 'Check Failed' END,
+                       N'CLR assembly' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                        @db_name,
                        @error_message,
                        N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -3089,7 +3223,8 @@ WHILE @@FETCH_STATUS = 0
                   @sql;
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
                             ([CheckID],
@@ -3101,8 +3236,8 @@ WHILE @@FETCH_STATUS = 0
                              [Recommendation])
                 VALUES      (406,
                              50,
-                             'Check Failed',
-                             N'Permission granted to public database role - failed',
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                             N'Permission granted to public database role' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              @db_name,
                              @error_message,
                              N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -3142,7 +3277,8 @@ WHILE @@FETCH_STATUS = 0
                   @sql;
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
                             ([CheckID],
@@ -3154,8 +3290,9 @@ WHILE @@FETCH_STATUS = 0
                              [Recommendation])
                 VALUES      (407,
                              50,
-                             'Check Failed',
-                             N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role - failed',
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Excessive Privileges' ELSE 'Check Failed' END,
+                             N'EXECUTE ANY EXTERNAL ENDPOINT permission granted to database user or role'
+                             + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              @db_name,
                              @error_message,
                              N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');
@@ -3193,7 +3330,8 @@ WHILE @@FETCH_STATUS = 0
                   @sql;
             END TRY
             BEGIN CATCH
-                SET @error_message = ERROR_MESSAGE();
+                SELECT @error_message = ERROR_MESSAGE(),
+                       @error_number = ERROR_NUMBER();
 
                 INSERT INTO #Results
                             ([CheckID],
@@ -3205,8 +3343,8 @@ WHILE @@FETCH_STATUS = 0
                              [Recommendation])
                 VALUES      (410,
                              50,
-                             'Check Failed',
-                             N'Orphaned database user - failed',
+                             CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN 'Insufficient Hardening' ELSE 'Check Failed' END,
+                             N'Orphaned database user' + CASE WHEN @error_number IN ( 229, 297, 300, 916 ) THEN N' - skipped' ELSE N' - failed' END,
                              @db_name,
                              @error_message,
                              N'Review the error message for details on what went wrong and address any issues with the dynamic SQL execution.');

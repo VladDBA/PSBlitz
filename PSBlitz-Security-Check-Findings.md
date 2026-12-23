@@ -2,6 +2,7 @@
 
 | Priority | Findings Group | Finding |
 |----------|---------------|---------|
+| 0 | Incomplete Results | Checks executed without sysadmin privileges [5] |
 | 1 | Excessive Privileges | sa login is enabled |
 | 1 | Excessive Privileges | [Member of local Administrators group](https://vladdba.com/AdministratorsToSysadmin) *(Windows only)* |
 | 1 | Excessive Privileges | [SQL Server service account in Administrators group](https://vladdba.com/SQLServerSvcAccount) *(Windows only)* |
@@ -86,15 +87,15 @@
 | 3 | Linked Server Security | [Linked server with explicit mapping to remote login](https://vladdba.com/LinkedServers) |
 | 3 | Linked Server Security | [Linked server using impersonation](https://vladdba.com/LinkedServers) |
 | 3 | Remote Code Execution | [xp_cmdshell enabled - proxy account](https://vladdba.com/xp-cmdshell) *(Windows only)* [3] |
-| 50 | Incomplete Results | Checks executed without sysadmin privileges [5] |
 | 50 | Check Failed | [Could not enumerate local Administrators group members](https://vladdba.com/AdministratorsToSysadmin) *(Windows only)* |
 | 50 | Check Failed | Could not read login auditing configuration |
 | 50 | Check Failed | *\<check name\>* - failed (database level checks also list the affected database) |
+| 50 | *Original findings group* | *\<check name\>* - skipped (database level checks also list the affected database when visible) |
 
 ## Check IDs
 
 Every check has an internal Check ID that is used for documentation and troubleshooting purposes only, it is not part of the HTML or Excel output.
-A check keeps its Check ID for all the rows it produces, including its `Check Failed` rows (Priority 50) when it can't run due to missing permissions or an error.
+A check keeps its Check ID for all the rows it produces, including priority 50 rows for checks skipped due to missing permissions or failed for another reason.
 IDs are never reused or renumbered, and are grouped by area:
 
 | Range | Area |
@@ -179,7 +180,7 @@ Only one of the five xp_cmdshell findings fires per run depending on the service
 Priority 1 if the step runs as the SQL Agent service account (no proxy) and that account is LocalSystem/NT AUTHORITY\SYSTEM or a member of the local Administrators group; Priority 2 otherwise. T-SQL job steps that call `xp_cmdshell` or `sp_OACreate` are also reported, always at Priority 2.
 
 **[5] - Running without sysadmin**
-The checks are designed to be run by a sysadmin. When they are not, this finding is added and the checks that require elevated permissions (local Administrators group, service accounts, weak passwords, error log and registry reads, Agent jobs, server audits, orphaned database users and invalid database owners, inaccessible databases) are skipped or reported as `Check Failed` instead of aborting the whole run.
+This priority 0 finding appears first when the login is not a sysadmin. Checks skipped due to missing permissions have priority 50 and retain their original Check ID and findings group; other errors are reported as `Check Failed`. Some results may still be incomplete because of metadata visibility. Databases hidden from the login cannot be listed.
 
 **[6] - Privileged owner**
 A database owner is considered privileged if it is `sa`, a member of `sysadmin` or `securityadmin`, or holds `CONTROL SERVER` or `IMPERSONATE ANY LOGIN`. Databases whose owner SID no longer maps to a login are reported under the TRUSTWORTHY findings when TRUSTWORTHY is on.

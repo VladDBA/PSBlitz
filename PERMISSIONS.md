@@ -72,7 +72,9 @@ Running PSBlitz as a member of `sysadmin` gives complete results with no further
 | `VIEW SERVER STATE` | No | |
 | `VIEW ANY DEFINITION` | No | Without it every login looks missing and several checks give false results |
 | `SELECT` on `msdb.dbo.sysjobs`, `sysjobsteps`, `sysjobschedules`, `sysschedules`, `sysproxies` | Yes | Agent job checks |
-| `sysadmin` | Yes | Local Administrators membership, service account privileges, weak passwords, failed-login auditing, server audit coverage, error log retention, orphaned users, invalid database owners. The report includes an "Incomplete Results" finding when run without it. |
+| `VIEW ANY CRYPTOGRAPHICALLY SECURED DEFINITION` | Yes | SQL Server 2022+: needed to check SQL login password hashes without `sysadmin`. On SQL Server 2019 and earlier, `CONTROL SERVER` is required instead; it is a highly privileged permission. |
+| Database access and `VIEW DEFINITION` in each database | Yes | Needed for complete per-database security checks. A database hidden by metadata visibility cannot be identified in the report. |
+| `sysadmin` | Yes | Required to enumerate local Administrators. Other checks depend on their respective permissions. The report starts with a priority 0 "Incomplete Results" finding when run without it, and reports checks skipped for insufficient permissions at priority 50. |
 
 ### Waits and "happening now" (sp_BlitzFirst)
 
