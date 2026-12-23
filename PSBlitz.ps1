@@ -1013,7 +1013,7 @@ function Convert-TableToHtml {
 
 function ConvertTo-PaginatedHtml {
 	param (
-		[Parameter(Mandatory)]
+		#Not mandatory, it's empty when the HTML conversion has failed
 		[string[]]$HtmlFragment,
 		[Parameter(Mandatory)]
 		[int]$PageSize
@@ -2534,6 +2534,10 @@ try {
 	}
 	Write-Host $("-" * 80)
 
+	if ($Now) {
+		Write-Host " -Now: skipping instance health, waits since startup, Query Store, index, backup, and security checks."
+	}
+
 	if (($DebugInfo) -and ($MaxTimeout -ne 1000)) {
 		Write-Host " ->MaxTimeout has been set to $MaxTimeout"
 	}
@@ -3025,7 +3029,6 @@ $SortableTable `n $htmlTable1 `n $JumpToTop `n $htmlBlock `n $HTMLBodyEnd
 	if ($Now) {
 		$StepStart = Get-Date
 		$StepEnd = Get-Date
-		Write-Host " Skipping backup info check (-Now)."
 		Add-LogRow "Backup Info" "Skipped" "Skipped by -Now"
 	} elseif (-not $IsAzureSQLDB) {
 		Write-Host " Retrieving backup info... " -NoNewline
@@ -3123,7 +3126,6 @@ $SortableTable `n $htmlTable1 `n $JumpToTop `n $htmlBlock `n $HTMLBodyEnd
 	} elseif ($Now) {
 		$StepStart = Get-Date
 		$StepEnd = Get-Date
-		Write-Host " Skipping instance health check (-Now)."
 		Add-LogRow "sp_Blitz" "Skipped" "Skipped by -Now"
 	} else {
 		Write-Host " Retrieving instance health data... " -NoNewline
@@ -3255,9 +3257,13 @@ $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 			##Cleaning up variables
 			Invoke-ClearVariables SecChecksTbl, PSBlitzSet		
 		}
+	} elseif ($Now -and (-not $IsAzureSQLDB)) {
+		$StepStart = Get-Date
+		$StepEnd = Get-Date
+		Add-LogRow "Security Checks" "Skipped" "Skipped by -Now"
 	} else {
 		Write-Host " Instance security checks - skipped." 
-		Add-LogRow "Security Checks" "Skipped" "Azure SQL DB, -Now, or skipped by user choice"
+		Add-LogRow "Security Checks" "Skipped" "Azure SQL DB or skipped by user choice"
 	}
 
 	#####################################################################################
@@ -3726,7 +3732,6 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		might account for 2/3 of all the records returned by BlitzCache
 	#>
 	if ($Now) {
-		Write-Host " Skipping Query Store check (-Now)"
 		Add-LogRow "Query Store Info" "Skipped" "Skipped by -Now"
 	} elseif (($SkipChecks -contains "QueryStore") -or ($QueryStoreTop -eq 0)) {
 		Write-Host " Skipping Query Store check as requested"
@@ -3908,7 +3913,6 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 	if ($Now) {
 		$StepStart = Get-Date
 		$StepEnd = Get-Date
-		Write-Host " Skipping index checks (-Now)."
 		Add-LogRow "sp_BlitzIndex" "Skipped" "Skipped by -Now"
 	} elseif (!([string]::IsNullOrEmpty($CheckDB))) {
 		[string]$Query = $Query -replace $OldCheckDBStr, $NewCheckDBStr
@@ -4330,6 +4334,10 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 					}
 				} 
 			}
+		} elseif ($Now) {
+			$StepStart = Get-Date
+			$StepEnd = Get-Date
+			Add-LogRow "Index Fragmentation" "Skipped" "Skipped by -Now"
 		} else {
 			Write-Host " ->Skipping index fragmentation check as requested."
 			Add-LogRow "Index Fragmentation" "Skipped" "Index fragmentation check skipped as requested."
