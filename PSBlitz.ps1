@@ -3984,12 +3984,13 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 				}						
 		
 				if ("0", "4" -contains $Mode) {	
-					if (([string]::IsNullOrEmpty($CheckDB)) -and ($IsAzureSQLDB -eq $false)) {
+					#Filtering by database is only useful if the results cover more than one
+					if (([string]::IsNullOrEmpty($CheckDB)) -and ($IsAzureSQLDB -eq $false) -and ($UsrDBCount -lt $MaxUsrDBs)) {
 						$htmlTabSearch = $SearchTableDiv -replace $STDivReplace, "'IndexUsgTable', 2" -replace 'object', 'database'
-						$htmlTabSearch += "<br>"
-						
-
+					} else {
+						$htmlTabSearch = $SearchTableDiv -replace $STDivReplace, "'IndexUsgTable', 1" -replace 'object', 'finding'
 					}
+					$htmlTabSearch += "<br>"
 					$HVMissingIxCount = ($BlitzIxTbl | Where-Object { $_."Finding" -like "*High Value Missing Index" }).Count
 					$HeapWithForwardedFetchesCount = ($BlitzIxTbl | Where-Object { $_."Finding" -like "*Heap with Forwarded Fetches" }).Count
 					$ActiveHeapsCount = ($BlitzIxTbl | Where-Object { $_."Finding" -like "*Active Heap" }).Count

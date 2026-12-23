@@ -143,6 +143,8 @@ Exports the following files:
 
   The behavior can be controlled via the `-MaxUsrDBs` parameter, but only change the value if most of those databases don't have too many tables, or you've opted to output to HTML and have enough RAM for PS to handle the data (PSBlitz will limit the output to 10k records if more rows are returned)
 
+- HTML Index Diagnosis and Extended Index Diagnosis pages can be filtered by database name, or by finding when the index info covers a single database (database-specific checks, Azure SQL DB, or instances that reach the `-MaxUsrDBs` limit).
+
 - HTML Index Usage, Index Diagnosis, and Extended Index Diagnosis pages with more than 250 rows have navigation controls and display 250 rows at a time. Their existing filters and Index Usage sorting apply to all returned rows, including those on other pages. JavaScript is required to browse beyond the first page; existing query result limits still apply.
 
 - If the database targeted by the "stats info" and "index fragmentation info" steps have lots of tables/indexes/partitions/statistics, the following limits will be applied:
