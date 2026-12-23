@@ -225,9 +225,9 @@ __Note:__ the access token is requested once, when PSBlitz starts, and is reused
 
 ### The default check returns the following data
 
-- Instance resource and conviguration overview
+- Instance resource and configuration overview
 - Open transactions
-- Tempdb confiuguration and usage
+- Tempdb configuration and usage
 - Database(s) configuration and size overview
   - also outputs database scoped configuration in case of a database-specific check
 - Instance health information (skipped on Azure SQL DB)
@@ -239,9 +239,9 @@ __Note:__ the access token is requested once, when PSBlitz starts, and is reused
 
 ### The in-depth check returns the following data
 
-- Instance resource and conviguration overview
+- Instance resource and configuration overview
 - Open transactions
-- Tempdb confiuguration and usage
+- Tempdb configuration and usage
 - Database(s) configuration and size overview
   - also outputs database scoped configuration in case of a database-specific check
 - Instance health and database objects information (skipped on Azure SQL DB)
@@ -270,9 +270,9 @@ __Note:__ the access token is requested once, when PSBlitz starts, and is reused
 
 Using `-Now` returns a quick snapshot of what's happening on the instance without waiting for the index and plan cache heavy parts of a default check:
 
-- Instance resource and conviguration overview
+- Instance resource and configuration overview
 - Open transactions
-- Tempdb confiuguration and usage
+- Tempdb configuration and usage
 - Database(s) configuration and size overview
   - also outputs database scoped configuration in case of a database-specific check
 - What's going on during a 30 second interval in terms of waits and resource usage
