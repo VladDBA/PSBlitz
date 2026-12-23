@@ -3122,11 +3122,11 @@ $SortableTable `n $htmlTable1 `n $JumpToTop `n $htmlBlock `n $HTMLBodyEnd
 		$StepStart = Get-Date
 		$StepEnd = Get-Date
 		Write-Host " Azure SQL DB - skipping instance health."
-		Add-LogRow "sp_Blitz" "Skipped" "Azure SQL DB"
+		Add-LogRow "Instance Health" "Skipped" "Azure SQL DB"
 	} elseif ($Now) {
 		$StepStart = Get-Date
 		$StepEnd = Get-Date
-		Add-LogRow "sp_Blitz" "Skipped" "Skipped by -Now"
+		Add-LogRow "Instance Health" "Skipped" "Skipped by -Now"
 	} else {
 		Write-Host " Retrieving instance health data... " -NoNewline
 		$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "spBlitz_NonSPLatest.sql"
@@ -3913,7 +3913,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 	if ($Now) {
 		$StepStart = Get-Date
 		$StepEnd = Get-Date
-		Add-LogRow "sp_BlitzIndex" "Skipped" "Skipped by -Now"
+		Add-LogRow "Index Diagnosis" "Skipped" "Skipped by -Now"
 	} elseif (!([string]::IsNullOrEmpty($CheckDB))) {
 		[string]$Query = $Query -replace $OldCheckDBStr, $NewCheckDBStr
 		[string]$Query = $Query -replace ";SET @GetAllDatabases = 1;", ";SET @GetAllDatabases = 0;"
