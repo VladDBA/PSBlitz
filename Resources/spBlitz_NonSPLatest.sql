@@ -673,14 +673,8 @@ without the GO at the end and with minor column order marked with "changes for P
 		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
 		SELECT
 		    v.*
-		FROM (VALUES(NULL, 211, NULL), (NULL, 277, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_regread*/
+		FROM (VALUES(NULL, 211, NULL), (NULL, 212, NULL), (NULL, 277, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_regread*/
 		WHERE @sa = 0 OR @SkipXPRegRead = 1;
-
-		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
-		SELECT
-		    v.*
-		FROM (VALUES(NULL, 212, NULL)) AS v (DatabaseName, CheckID, ServerName) /*xp_regread*/
-		WHERE @SkipXPRegRead = 1;
 
 		INSERT #SkipChecks (DatabaseName, CheckID, ServerName)
 		SELECT
@@ -5662,6 +5656,8 @@ BEGIN
     FROM #FRKObjects
     WHERE ObjectType = 'P' 
     AND ObjectSchemaName IS NOT NULL
+    /* Only call procedures the login is allowed to execute */
+    AND HAS_PERMS_BY_NAME(QUOTENAME(DatabaseName) + '.' + QUOTENAME(ObjectSchemaName) + '.' + QUOTENAME(ObjectName), N'OBJECT', N'EXECUTE') = 1
     ;
     IF(@Debug in (1,2))
     BEGIN

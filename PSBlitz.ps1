@@ -394,7 +394,7 @@ $ResourceList = @("PSBlitzOutput.xlsx", "spBlitz_NonSPLatest.sql", "spBlitzCache
 
 ## we use these to make sure someone didn't modify the scripts in the Resources folder
 $storedHashes = @{
-	"spBlitz_NonSPLatest.sql"            = "EFECB523FEBA170236786BBD9DFDD2BA617CF3D2D7524FD8A35AD8E47C512890"
+	"spBlitz_NonSPLatest.sql"            = "30E87E23EA6EF0769847FE1233DBBCA655DA2937B3D559FF9074D540F0D2238C"
 	"spBlitzCache_NonSPLatest.sql"       = "F01F17D2178404291EF2F14572B9E2E01FF417448E14AA12DC2E8A1FAF254FF0"
 	"spBlitzFirst_NonSPLatest.sql"       = "39454B9B05528E77CF28DEFAA314154DEBE68510F2C18DDE5FFD1F86C48E4BB1"
 	"spBlitzIndex_NonSPLatest.sql"       = "DC794D3DAD310C343DA8BB4093B8D91D83C2DF89690C445FAAF0E54C714E13A4"
