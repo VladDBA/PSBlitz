@@ -90,7 +90,7 @@ WHILE @@FETCH_STATUS = 0
                      + N'CAST(SUM(CAST([size] AS BIGINT) * 8 / 1024. / 1024.) AS NUMERIC(23, 3))'
                      + @LineFeed
                      + N'FROM sys.database_files WHERE  [type] = 2 GROUP  BY [type];';
-      EXEC (@ExecSQL);
+      EXECUTE sp_executesql @ExecSQL;
       FETCH NEXT FROM DBsWithFS INTO @DBName;
   END; 
 
@@ -231,7 +231,7 @@ SELECT @ExecSQL = CAST(N'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;' AS N
                   + N'ORDER BY [database_size_GB] DESC'
                   + @LineFeed + N'OPTION (RECOMPILE);'
 
-EXEC(@ExecSQL); 
+EXECUTE sp_executesql @ExecSQL; 
 
 /*Drop temp table*/
 IF OBJECT_ID(N'tempdb.dbo.#FSFiles', N'U') IS NOT NULL
@@ -272,7 +272,7 @@ WHILE @@FETCH_STATUS = 0
                      + N'FROM   sys.[database_files] AS [f] WHERE [f].[type] <> 2'
 					 + @LineFeed + N'OPTION (RECOMPILE);';
       BEGIN TRY 
-       EXEC (@ExecSQL);
+       EXECUTE sp_executesql @ExecSQL;
        END TRY
        BEGIN CATCH
        PRINT 'No permission on ' + @DBName;
@@ -347,7 +347,7 @@ IF OBJECT_ID(N'tempdb.dbo.#AvailableSpace', N'U') IS NOT NULL
 /*Get database scoped configuration on instances running 2016 and above*/
 IF ( @DatabaseName <> N'' AND @SkipThis = 0)
   BEGIN
-      SELECT @ExecSQL = N'SELECT N'''+@DatabaseName +N''' AS [database], [name] AS [config_name],'
+      SELECT @ExecSQL = N'SELECT @DatabaseName AS [database], [name] AS [config_name],'
                         + @LineFeed
                         + N'CASE WHEN [value] = 0 AND [name] <> N''MAXDOP'' THEN ''Off'''
 						+ @LineFeed + N'WHEN [value] = 1 AND [name] <> N''MAXDOP'' THEN ''On'''
@@ -366,5 +366,5 @@ IF ( @DatabaseName <> N'' AND @SkipThis = 0)
 						+QUOTENAME(@DatabaseName)
 						+N'.sys.[database_scoped_configurations]'
 						+ @LineFeed + N'OPTION (RECOMPILE);';
-      EXEC(@ExecSQL);
+      EXECUTE sp_executesql @ExecSQL, N'@DatabaseName NVARCHAR(128)', @DatabaseName = @DatabaseName;
   END;

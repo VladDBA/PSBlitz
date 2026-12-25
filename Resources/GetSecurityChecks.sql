@@ -1931,7 +1931,7 @@ IF ( @can_view_all_logins = 1
                              N'Create a server audit and a server audit specification that cover the listed audit action groups and make sure they are enabled and running.'
                              + @crlf
                              + N'Send the audit output to a location that cannot be tampered with by the people being audited.',
-                             N'https://learn.microsoft.com/en-us/sql/relational-databases/security/auditing/sql-server-audit-database-engine');
+                             N'https://andreas-wolter.com/en/202507_recommended_security_auditing_databases_sql_server/');
             END;
       END TRY
       BEGIN CATCH

@@ -81,7 +81,7 @@
 | 2 | Weak Passwords | Login with CHECK_POLICY off |
 | 3 | Attack Surface | [Mixed mode authentication enabled](https://learn.microsoft.com/en-us/sql/relational-databases/security/choose-an-authentication-mode) |
 | 3 | Excessive Privileges | Nested roles [1] |
-| 3 | Insufficient Auditing | Server audit does not cover all critical security events [9] |
+| 3 | Insufficient Auditing | [Server audit does not cover all critical security events](https://andreas-wolter.com/en/202507_recommended_security_auditing_databases_sql_server/) [9] |
 | 3 | Insufficient Hardening | Orphaned database user *(SQL Server 2012+ only)* [12] |
 | 3 | Linked Server Security | [Linked server without a security context](https://vladdba.com/LinkedServers) |
 | 3 | Linked Server Security | [Linked server with explicit mapping to remote login](https://vladdba.com/LinkedServers) |

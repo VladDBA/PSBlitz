@@ -160,7 +160,7 @@ SELECT @SQL = CASE
               END; 
 
 BEGIN
-    EXEC(@SQL);
+    EXECUTE sp_executesql @SQL;
 END;
 
 /*Get connection info*/

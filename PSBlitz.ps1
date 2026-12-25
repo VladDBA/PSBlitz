@@ -367,8 +367,8 @@ param(
 
 ###Internal params
 #Version
-$Vers = "6.4.0"
-$VersDate = "2026-12-23"
+$Vers = "6.4.1"
+$VersDate = "2026-12-25"
 $TwoMonthsFromRelease = [datetime]::ParseExact("$VersDate", 'yyyy-MM-dd', $null).AddMonths(2)
 $NowDate = Get-Date
 #Get script path
@@ -401,18 +401,18 @@ $storedHashes = @{
 	"spBlitzLock_NonSPLatest.sql"        = "09A53FC0F9CD0C900D058DA24231FB84B9FA92C5585EE9EF7DE55C9E1A7AD2E0"
 	"spBlitzWho_NonSPLatest.sql"         = "E0D1511825742D97D2B2ED3F056DCD181F11B157BBC792A33B168B7B9AA299DF"
 	"GetBlitzWhoData.sql"                = "76C6BD414726E9DB911F83E9AB6442CF72DA18F0ADAD1A941AA816FFC4C3C0BD"
-	"GetInstanceInfo.sql"                = "F64BCB168585648CEB47AE6F05CF7C9D27CAE6DCF6300B0AEB8942E30566047C"
+	"GetInstanceInfo.sql"                = "A433506D9A87D551A60F46C5918B0419C0ECDEC45791D8B0CF440D63028F1367"
 	"GetTempDBUsageInfo.sql"             = "F65305AD51321D885458C5898D69657E90EB8A1EEC97922AABC406C494D0BE8B"
 	"GetOpenTransactions.sql"            = "76EBCB1758CBC86DAC4FE8E5C02E88AB4B96FEDB2E21570B8C0D410FF8A69F7D"
 	"GetStatsInfoForWholeDB.sql"         = "4030EE2AB8BE504FCF5AB4D745D84747E82D3B21B4E3D5CE72FA9F1A2B031159"
 	"GetIndexInfoForWholeDB.sql"         = "B8FBF199DF4E054A1700F0E27081841257BF1BA99A09E95E83EB991B2FB52D43"
-	"GetDbInfo.sql"                      = "EE4BAD7941FDC25819294D8653148AB66CFD07FD3EE66E73D7D68D09EFA8BE37"
+	"GetDbInfo.sql"                      = "2900559C3A78FD67FF8846B62B35C325532D53C0C16F7FC134A6C70076D29677"
 	"GetAzureSQLDBInfo.sql"              = "8A18348F7B87C2F5DA047B103E3BF4FEBB455E7498F0C93644DC2CD7E7255506"
 	"GetObjectsWithDangerousOptions.sql" = "AFE74F2FE6D6077AEBF169CC16DE036B08980846E6795DC342372AB8C2A132A9"
 	"spQuickieStore_NonSPLatest.sql"     = "BEA8E6978D1747346377416BA696CE61E6C48D1D502552FBDE74A8CC48A280C9"
 	"GetQSStatus.sql"                    = "A0D6E7B1C6BC5B0ED5FDF6FD14C5927729F883CB491342F81DCD9BD48A4ACCFE"
 	"spBlitzBackups_NonSPLatest.sql"     = "2CD0B692B3A901922632801D19B3F1350A8DE107FF5A766689B3EA9B64C7B91E"
-	"GetSecurityChecks.sql"              = "55F77692939F2951981CEE0ACD10A0F958E6087A54CD864067D44A6ADEA245F3"
+	"GetSecurityChecks.sql"              = "8AE406984EFA953A3982A316766F28D22A769615F469DFE70B5F1CBD96D8DE1D"
 }
 
 #Set path+name of the input Excel file
@@ -1402,6 +1402,26 @@ function Invoke-ClearVariables {
 	}
 }
 
+function ConvertTo-EscapedSqlString {
+	#Escapes a value for use inside a single-quoted T-SQL string literal
+	param (
+		[Parameter(Mandatory)]
+		[AllowEmptyString()]
+		[string]$Value
+	)
+	return $Value.Replace("'", "''")
+}
+
+function ConvertTo-EscapedSqlIdentifier {
+	#Escapes a value for use inside a bracket-delimited T-SQL identifier
+	param (
+		[Parameter(Mandatory)]
+		[AllowEmptyString()]
+		[string]$Value
+	)
+	return $Value.Replace("]", "]]")
+}
+
 function Write-PSBlitzDebug {
 	param (
 		[Parameter(Mandatory = $true)]
@@ -2061,7 +2081,7 @@ if (($IsAzureSQLDB) -and ([string]::IsNullOrEmpty($ASDBName))) {
 #Set the string to replace for $CheckDB
 if (!([string]::IsNullOrEmpty($CheckDB))) {
 	$OldCheckDBStr = ";SET @DatabaseName = NULL;"
-	$NewCheckDBStr = ";SET @DatabaseName = '" + $CheckDB + "';" 
+	$NewCheckDBStr = ";SET @DatabaseName = '" + (ConvertTo-EscapedSqlString $CheckDB) + "';" 
 }
 
 ###Define connection
@@ -2465,7 +2485,7 @@ $NewBlitzWhoOut = "@OutputTableName = 'BlitzWho_$DirDate',"
 if ($IsAzureSQLDB) {
 	$BlitzWhoFlagTblName = "[BlitzWhoOutFlag_$DirDate]"
 } elseif ($UseAltBlitzWhoDB) {
-	$BlitzWhoFlagTblName = "[$NewBlitzWhoOutDB].[dbo].[BlitzWhoOutFlag_$DirDate]"
+	$BlitzWhoFlagTblName = "[$(ConvertTo-EscapedSqlIdentifier $NewBlitzWhoOutDB)].[dbo].[BlitzWhoOutFlag_$DirDate]"
 } else {
 	$BlitzWhoFlagTblName = "[tempdb].[dbo].[BlitzWhoOutFlag_$DirDate]"
 }
@@ -2549,7 +2569,7 @@ try {
 	[string]$BlitzWhoRepl = $Query -replace $OldBlitzWhoOut, $NewBlitzWhoOut
 	if ($UseAltBlitzWhoDB) {
 		#If we're using an alternative BlitzWho output database we also need to replace the output database name
-		[string]$BlitzWhoRepl = $BlitzWhoRepl -replace $OldBlitzWhoOutDB, $NewBlitzWhoOutDB
+		[string]$BlitzWhoRepl = $BlitzWhoRepl.Replace($OldBlitzWhoOutDB, (ConvertTo-EscapedSqlString $NewBlitzWhoOutDB))
 		if (-not $CanCreateTableInTempDB) {
 			[string]$BlitzWhoRepl = $BlitzWhoRepl -replace $OldTblCreateState, $NewTblCreateState
 		}
@@ -2942,7 +2962,7 @@ $SortableTable `n $htmlTable6 `n $JumpToTop `n $HTMLBodyEnd
 			
 		if (!([string]::IsNullOrEmpty($CheckDB))) {
 			Write-Host " Retrieving database info for $CheckDB... " -NoNewline
-			[string]$Query = $Query -replace "SET @DatabaseName = N'';", "SET @DatabaseName = N'$CheckDB';"
+			[string]$Query = $Query.Replace("SET @DatabaseName = N'';", "SET @DatabaseName = N'$(ConvertTo-EscapedSqlString $CheckDB)';")
 		} else {
 			Write-Host " Retrieving database info... " -NoNewline
 		}
@@ -3035,7 +3055,7 @@ $SortableTable `n $htmlTable1 `n $JumpToTop `n $htmlBlock `n $HTMLBodyEnd
 		$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "spBlitzBackups_NonSPLatest.sql"
 		[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 		if (!([string]::IsNullOrEmpty($CheckDB))) {
-			[string]$Query = $Query -replace ";SET @CheckDatabaseName = N'';", ";SET @CheckDatabaseName = N'$CheckDB';"
+			[string]$Query = $Query.Replace(";SET @CheckDatabaseName = N'';", ";SET @CheckDatabaseName = N'$(ConvertTo-EscapedSqlString $CheckDB)';")
 		}
 		Invoke-PSBlitzQuery -QueryIn $Query -StepNameIn "Backup Info" -ConnStringIn $ConnString -CmdTimeoutIn $DefaultTimeout
 		if ($script:StepOutcome -eq "Success") {
@@ -3183,14 +3203,14 @@ $($SearchTableDiv -replace $STDivReplace, "'InstanceHealthTable', 3" -replace 'o
 		if ($IsAzureSQLDB) {
 			[string]$Query = $Query -replace 'SET @IsAzureSQLDB = 0;', 'SET @IsAzureSQLDB = 1;'
 		} elseif (!([string]::IsNullOrEmpty($CheckDB))) {
-			$Query = $Query -replace '..PSBlitzReplace..', "$CheckDB"
+			$Query = $Query.Replace("..PSBlitzReplace..", (ConvertTo-EscapedSqlString $CheckDB))
 		} elseif ($GetUsrDBObj) {
 			$InsertString = ''
 			foreach ($DB in $DangerousObjDBs) {
-				$InsertString += "(N'$($DB.DatabaseName)'),"
+				$InsertString += "(N'$(ConvertTo-EscapedSqlString $DB.DatabaseName)'),"
 			}
 			$InsertString = $InsertString.TrimEnd(',')
-			$Query = $Query -replace "\(N'..PSBlitzReplace..'\)", "$InsertString"
+			$Query = $Query.Replace("(N'..PSBlitzReplace..')", $InsertString)
 		}
 		Invoke-PSBlitzQuery -QueryIn $Query -StepNameIn "Objects with dangerous SET options" -ConnStringIn $ConnString -CmdTimeoutIn $DefaultTimeout
 		if ($script:StepOutcome -eq "Success") {
@@ -3419,7 +3439,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 		#Set specific database to check if a name was provided
 		if (!([string]::IsNullOrEmpty($CheckDB))) {
-			[string]$Query = $Query -replace $OldCheckDBStr, $NewCheckDBStr
+			[string]$Query = $Query.Replace($OldCheckDBStr, $NewCheckDBStr)
 			Write-Host " Retrieving plan cache info for $CheckDB" -NoNewline
 		} elseif ($IsAzureSQLDB) {
 			Write-Host " Retrieving plan cache info for $ASDBName" -NoNewline
@@ -3762,9 +3782,9 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 			$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "GetQSStatus.sql"
 			[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 			if ((!([string]::IsNullOrEmpty($CheckDB))) -and (($IsAzureSQLDB -eq $false))) {
-				$NewCheckQSDBStr = ";SET @DatabaseName = N'$CheckDB';"
+				$NewCheckQSDBStr = ";SET @DatabaseName = N'$(ConvertTo-EscapedSqlString $CheckDB)';"
 				$OldCheckQSDBStr = ";SET @DatabaseName = NULL;"
-				[string]$Query = $Query -replace $OldCheckQSDBStr, $NewCheckQSDBStr
+				[string]$Query = $Query.Replace($OldCheckQSDBStr, $NewCheckQSDBStr)
 			}
 
 			Invoke-PSBlitzQuery -QueryIn $Query -StepNameIn "Query Store pre-check for $databaseName" -ConnStringIn $ConnString -CmdTimeoutIn $MaxTimeout 
@@ -3794,8 +3814,8 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 
 				if ($IsAzureSQLDB -eq $false) { 
 					$OldCheckQSDBStr = ";SET @database_name = NULL;"
-					$NewCheckQSDBStr = ";SET @database_name = N'" + $CheckDB + "';"
-					[string]$Query = $Query -replace $OldCheckQSDBStr, $NewCheckQSDBStr
+					$NewCheckQSDBStr = ";SET @database_name = N'" + (ConvertTo-EscapedSqlString $CheckDB) + "';"
+					[string]$Query = $Query.Replace($OldCheckQSDBStr, $NewCheckQSDBStr)
 				}
 				if ($IsQueryStoreInterval) {
 					$OldQSIntervalStart = ";SET @start_date = NULL;"
@@ -3915,7 +3935,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		$StepEnd = Get-Date
 		Add-LogRow "Index Diagnosis" "Skipped" "Skipped by -Now"
 	} elseif (!([string]::IsNullOrEmpty($CheckDB))) {
-		[string]$Query = $Query -replace $OldCheckDBStr, $NewCheckDBStr
+		[string]$Query = $Query.Replace($OldCheckDBStr, $NewCheckDBStr)
 		[string]$Query = $Query -replace ";SET @GetAllDatabases = 1;", ";SET @GetAllDatabases = 0;"
 		Write-Host " Retrieving index info for $CheckDB"
 	} elseif ($IsAzureSQLDB) {
@@ -4065,7 +4085,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 		#Set specific database to check if a name was provided
 		if (!([string]::IsNullOrEmpty($CheckDB))) {
-			[string]$Query = $Query -replace $OldCheckDBStr, $NewCheckDBStr
+			[string]$Query = $Query.Replace($OldCheckDBStr, $NewCheckDBStr)
 		}
 		#Change date range if execution time so far > 15min
 		if ($Now) {
@@ -4211,7 +4231,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 				#if it's Azure SQL DB, we can't switch databases
 				[string]$Query = $Query.replace('USE [..PSBlitzReplace..];', '')
 			} else {		
-				[string]$Query = $Query -replace "..PSBlitzReplace.." , $CheckDB
+				[string]$Query = $Query.Replace("..PSBlitzReplace..", (ConvertTo-EscapedSqlIdentifier $CheckDB))
 			}
 			Invoke-PSBlitzQuery -QueryIn $Query -StepNameIn "Stats Info" -ConnStringIn $ConnString -CmdTimeoutIn $MaxTimeout
 		
@@ -4274,7 +4294,7 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 				[string]$Query = $Query.replace('USE [..PSBlitzReplace..];', '')
 				[string]$Query = $Query -replace "AzureSQLDBReplace", "$DirDate"
 			} else {		
-				[string]$Query = $Query -replace "..PSBlitzReplace.." , $CheckDB
+				[string]$Query = $Query.Replace("..PSBlitzReplace..", (ConvertTo-EscapedSqlIdentifier $CheckDB))
 			}
 			Invoke-PSBlitzQuery -QueryIn $Query -StepNameIn "Index Frag Info" -ConnStringIn $ConnString -CmdTimeoutIn $MaxTimeout	
 			if ($script:StepOutcome -eq "Success") {
@@ -4461,8 +4481,10 @@ finally {
 		[string]$Query = $Query.replace('[tempdb].[dbo].', '')
 		[string]$Query = $Query.replace('tempdb.dbo.', '')
 	} elseif ($UseAltBlitzWhoDB) {
-		[string]$Query = $Query.replace('[tempdb].[dbo]', "[$NewBlitzWhoOutDB].[dbo]")
-		[string]$Query = $Query.replace('tempdb.dbo', "$NewBlitzWhoOutDB.dbo")
+		$BlitzWhoOutDBIdent = "[$(ConvertTo-EscapedSqlIdentifier $NewBlitzWhoOutDB)]"
+		[string]$Query = $Query.Replace('[tempdb].[dbo]', "$BlitzWhoOutDBIdent.[dbo]")
+		#the unbracketed form is only used inside OBJECT_ID string literals
+		[string]$Query = $Query.Replace('tempdb.dbo', "$(ConvertTo-EscapedSqlString $BlitzWhoOutDBIdent).dbo")
 	}
 	Invoke-PSBlitzQuery -QueryIn $Query -StepNameIn "Return session activity" -ConnStringIn $ConnString -CmdTimeoutIn 800
 	
