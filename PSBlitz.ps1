@@ -241,7 +241,7 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
  Author: Vlad Drumea (VladDBA)
  Website: https://vladdba.com/
 
- Copyright: (c) 2026 by Vlad Drumea, licensed under MIT
+ Copyright: (c) 2027 by Vlad Drumea, licensed under MIT
  License: MIT https://opensource.org/licenses/MIT
 
 .LINK
