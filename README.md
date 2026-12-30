@@ -183,7 +183,8 @@ Open PSBlitzOutput.xlsx (found in PSBlitz's Resources folder) click on the first
 |`-ServerName`|The name of your SQL Server instance or Azure SQL DB connection info. <br><br> Accepted input format: <br> `HostName\InstanceID` for named instances. <br> `HostName,Port` when using a port number instead of an instance ID. <br> `HostName` for default instances. <br><br>For Azure SQL DB the format is: <br> `YourServer.database.windows.net,PortNumber:YourDatabase` if you want to specify the port number. <br> `YourServer.database.windows.net:YourDatabase` if you don't want to specify the port number. <br> If your Azure SQL DB instance doesn't use the `database.windows.net` portion (e.g.: it's configured to use an IP instead) then you should provide the database name via the `-CheckDB` parameter.<br><br>Other options:<br> If you provide `?` or `Help` as a value for `-ServerName`, the script will return a brief help menu. <br> If no value is provided, the script will go into interactive mode and prompt for the appropriate input|
 |`-SQLLogin`|The name of the SQL login used to run the script. If not provided, the script will use integrated security.|
 |`-SQLPass`|The password for the SQL login provided via the `-SQLLogin` parameter. <br>If `-SQLLogin` is provided without `-SQLPass`, you'll be prompted for the password securely. <br>The password is passed to SQL Server via a `SqlCredential` and is never embedded in the connection string.<br>Use single quotes if the password contains `$` or backticks. Avoid passing passwords on the command line when possible, as they may end up in the shell history or process arguments.|
-|`-Encrypt`|Switch used to encrypt the connection to SQL Server using TLS when using SQL login or integrated security. The server must present a certificate trusted by the client machine (`TrustServerCertificate` is not enabled). <br>Connections made with `-AADAuth` are always encrypted.|
+|`-Encrypt`|Switch used to encrypt the connection to SQL Server using TLS when using SQL login or integrated security. The server must present a certificate trusted by the client machine, unless `-TrustServerCertificate` is used. <br>Connections made with `-AADAuth` are always encrypted.|
+|`-TrustServerCertificate`|Switch used to skip validation of the server's TLS certificate, for example when it's self-signed. <br>The connection can then be intercepted by someone impersonating the server, so only use it with servers and networks you trust. Off by default.|
 |`-AADAuth`|Switch used to authenticate with Microsoft Entra ID (Azure AD) instead of SQL login or integrated security. Supports MFA. Requires the Az PowerShell module.<br>If `-SQLLogin` is also provided, `-AADAuth` takes precedence.|
 |`-AADLogin`|The UPN of the Entra ID account to use (e.g.: `user@domain.com`). <br>If omitted, the current Az module context is used, or you'll be prompted to sign in. Only used with `-AADAuth`.|
 |`-TenantId`|The Entra ID tenant ID (GUID) or domain (e.g.: `contoso.com`) to authenticate against.<br> Use it when the account has access to multiple tenants or the default context is the wrong one.<br> If not provided, you'll be prompted to select a tenant from a list of available tenants.<br> Only used with `-AADAuth`.|
@@ -200,6 +201,7 @@ Open PSBlitzOutput.xlsx (found in PSBlitz's Resources folder) click on the first
 |`-ForceExcelApp`|Switched used to force PSBlitz to write the report using the Excel app even if the ImportExcel PS module is installed.|
 |`-GUI`|Switch used to open a GUI form to provide input parameters instead of running it from the command line.|
 |`-ZipOutput`| Switch which will tell PSBlitz.ps1 to also create a zip archive of the output files.|
+|`-OpenReport`|Switch used to open the report once PSBlitz is done: the index page in the default browser for HTML output, otherwise the Excel file. Off by default.|
 |`-BlitzWhoDelay`|Used to sepcify the number of seconds between each active session data capture. <br>Defaults to 10 if not specified, meaning that active session data will be captured every 10 seconds.|
 |`-ConnTimeout`|Can be used to increased the timeout limit in seconds for connecting to SQL Server. <br>Defaults to 45 seconds if not specified.|
 |`-MaxTimeout`|Can be used to set a higher timeout for sp_BlitzIndex and Stats and Index info retrieval. <br>Defaults to 1000 (16.6 minutes).|
@@ -354,6 +356,8 @@ As of version 6.0.0 you can also run PSBlitzUI.ps1 by simply right-clicking on t
 When using SQL authentication in the GUI, enter the SQL login in the form. PSBlitz prompts for the password in the console window after launch.
 
 In `PSBlitzGUI.ps1`, the Options tab includes a **Remember settings for next time** checkbox, which is off by default. When enabled, GUI settings are saved to `%APPDATA%\PSBlitz\gui.json` after a successful launch and restored the next time the GUI opens. Passwords and Query Store interval dates are not saved. Unchecking the option deletes the saved settings.
+
+You can also run PSBlitz from SQL Server Management Studio 22, using the server or database you're connected to, with the [PSBlitz SSMS extension](SSMSExtension/README.md).
 
 Otherwise you can navigate in PowerShell to the directory where the script is and execute it by providing parameters and appropriate values.
 

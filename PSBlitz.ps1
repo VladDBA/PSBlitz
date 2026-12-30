@@ -128,7 +128,12 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
 
 .PARAMETER Encrypt
  Encrypt SQL Server connections using TLS. Microsoft Entra authentication always encrypts connections.
- When enabled, the server must present a certificate trusted by the client.
+ When enabled, the server must present a certificate trusted by the client, unless -TrustServerCertificate is used.
+
+.PARAMETER TrustServerCertificate
+ Switch used to skip validation of the server's TLS certificate, for example when it's self-signed.
+ The connection can then be intercepted by someone impersonating the server, so only use it with servers
+ you trust on networks you trust. Off by default.
 
 .PARAMETER AADAuth
  Switch used to authenticate with Microsoft Entra ID (Azure AD) instead of a SQL login or integrated security.
@@ -234,6 +239,10 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
 .PARAMETER ForceExcelApp
  Switched used to force PSBlitz to write the report using the Excel app even if the ImportExcel PS module is installed. 
 
+.PARAMETER OpenReport
+ Switch used to open the report once PSBlitz is done: the index page in the default browser for HTML output,
+ otherwise the Excel file. Off by default.
+
 .PARAMETER DebugInfo
  Switch used to get more information for debugging and troubleshooting purposes.
 
@@ -332,6 +341,7 @@ param(
 	[string]$SQLPass,
 	[switch]$AADAuth,
 	[switch]$Encrypt,
+	[switch]$TrustServerCertificate,
 	[string]$AADLogin,
 	[string]$TenantId,
 	[switch]$InDepth,
@@ -362,13 +372,14 @@ param(
 	[switch]$KeepPSOpen = $False,
 	[switch]$GUI = $False,
 	[switch]$ForceExcelApp = $False,
+	[switch]$OpenReport = $False,
 	[switch]$RetryOnTimeout = $False
 )
 
 ###Internal params
 #Version
-$Vers = "6.4.1"
-$VersDate = "2026-12-25"
+$Vers = "6.5.0"
+$VersDate = "2027-01-01"
 $TwoMonthsFromRelease = [datetime]::ParseExact("$VersDate", 'yyyy-MM-dd', $null).AddMonths(2)
 $NowDate = Get-Date
 #Get script path
@@ -453,8 +464,10 @@ function Get-PSBlitzHelp {
 		the script will use integrated security
 -SQLPass		- the password for the SQL login provided via the -SQLLogin parameter,
 		omit to be prompted securely; avoid passing passwords on the command line
--Encrypt		- encrypt SQL Server connections using TLS; the server must present a certificate trusted by the client.
-		Entra authentication always encrypts connections.
+-Encrypt		- encrypt SQL Server connections using TLS; the server must present a certificate trusted by the client,
+		unless -TrustServerCertificate is used. Entra authentication always encrypts connections.
+-TrustServerCertificate	- switch to skip validation of the server's TLS certificate (e.g. self-signed);
+		only use it with servers and networks you trust
 -AADAuth		- switch to authenticate via Azure Active Directory (Entra ID) instead of SQL login
 		or integrated security; supports MFA. Requires the Az PowerShell module
 		(Install-Module Az -Scope CurrentUser)
@@ -473,6 +486,7 @@ function Get-PSBlitzHelp {
 		Defaults to PSBlitz.ps1's directory if not specified or a non-existent path is provided.
 -ToHTML			- switch used output the report as HTML instead of an Excel file.
 -ZipOutput		- switch used to create a zip archive of the output files.
+-OpenReport		- switch used to open the HTML index page or the Excel file once PSBlitz is done.
 -BlitzWhoDelay	- used to specify the number of seconds between each sp_BlitzWho execution.
 		Defaults to 10 if not specified
 -CacheTop       - used to specify if more/less than the default top 10 queries should be returned 
@@ -1463,7 +1477,7 @@ function Get-PSBlitzConnectionString {
 	$csb["Connect Timeout"] = $ConnTimeout
 	$csb["Application Name"] = "PSBlitz " + $Vers
 	$csb["Encrypt"] = $EncryptConnection
-	$csb["TrustServerCertificate"] = $false
+	$csb["TrustServerCertificate"] = $TrustServerCertificate.IsPresent
 	if ($AADAuth) {
 		$csb["Integrated Security"] = $false
 	} elseif (-not [string]::IsNullOrEmpty($SQLLogin)) {
@@ -2283,12 +2297,20 @@ if (-not $ToHTML) {
 		}
 		try {
 			$ExcelApp = New-Object -ComObject Excel.Application -ErrorAction Stop
+			#Creating the object can succeed while every call into it fails, so make one here
+			$ExcelApp.DisplayAlerts = $False
 			$UseImportExcel = $false
 			Write-Host "PSBlitz is writing the Excel report using the Excel app." -Fore Green
 			Write-Host " Warning: Do not open or close Excel during this execution of PSBlitz." -Fore Yellow
 		} catch {
 			Write-Host "Could not open Excel app." -Fore Yellow
 			Write-Host "->Switching to HTML output."
+			if ($ExcelApp) {
+				Write-Host "->Excel started, but this PowerShell session can't control it." -Fore Yellow
+				Write-Host "  Try PowerShell 7, install the ImportExcel module, or repair Office." -Fore Yellow
+				[System.Runtime.Interopservices.Marshal]::ReleaseComObject($ExcelApp) | Out-Null
+				$ExcelApp = $null
+			}
 			$ToHTML = $true
 			$UseImportExcel = $false
 			$ErrorActionPreference = "Continue"
@@ -2555,7 +2577,7 @@ try {
 	Write-Host $("-" * 80)
 
 	if ($Now) {
-		Write-Host " -Now: skipping instance health, waits since startup, Query Store, index, backup, and security checks."
+		Write-Host " -Now: skipping instance health, waits since startup, Query Store,`n   index, backup, and security checks."
 	}
 
 	if (($DebugInfo) -and ($MaxTimeout -ne 1000)) {
@@ -3435,6 +3457,9 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		$CurrentSortOrder = 0
 		#Set initial SortOrder value
 		$OldSortOrder = "'CPU'"
+		#Plan cache warnings of all sort orders, for the single table of the Excel report
+		$AllCacheWarnTbl = $null
+		$SeenCacheWarnings = @{}
 		$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "spBlitzCache_NonSPLatest.sql"
 		[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 		#Set specific database to check if a name was provided
@@ -3511,38 +3536,30 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 			if ($SortOrder -like '*CPU*') {
 				$SheetName = $SheetName + "CPU"
 				$HighlightCol = 16
-				$ExcelWarnInitCol = 1
 			} elseif ($SortOrder -like '*Reads*') {
 				$SheetName = $SheetName + "Reads"
 				$HighlightCol = 24
-				$ExcelWarnInitCol = 11
 			} elseif ($SortOrder -like '*Duration*') {
 				$SheetName = $SheetName + "Duration"
 				$HighlightCol = 20
-				$ExcelWarnInitCol = 6
 			} elseif ($SortOrder -like '*Executions*') {
 				$SheetName = $SheetName + "Executions"
 				$HighlightCol = 10
-				$ExcelWarnInitCol = 21
 			} elseif ($SortOrder -like '*Writes*') {
 				$SheetName = $SheetName + "Writes"
 				$HighlightCol = 28
-				$ExcelWarnInitCol = 16
 			} elseif ($SortOrder -like '*Spills*') {
 				$SheetName = $SheetName + "Spills"
 				$HighlightCol = 43
-				$ExcelWarnInitCol = 26
 			} elseif ("'Duplicate'", "'Query Hash'" -contains $SortOrder) {
 				$SheetName = $SheetName + "Dupl & Single Use"
 				$HighlightCol = 0
 			} elseif ($SortOrder -like '*Memory*') {
 				$SheetName = $SheetName + "Mem & Recent Comp"
 				$HighlightCol = 37
-				$ExcelWarnInitCol = 31
 			} elseif ($SortOrder -eq "'Recent compilations'") {
 				$SheetName = $SheetName + "Mem & Recent Comp"
 				$HighlightCol = 47
-				$ExcelWarnInitCol = 31
 			}
 	
 			if ($script:StepOutcome -eq "Success") {
@@ -3710,21 +3727,17 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 					Convert-TableToExcel $BlitzCacheTbl $ExcelSheet -StartRow $ExcelStartRow -DebugInfo:$DebugInfo -ExclCols "Query", "Query Plan"
 
 					####Plan Cache warning
-					$SheetName = "Plan Cache Warnings"
-					#Specify worksheet
-					$ExcelSheet = Get-PSBlitzWorksheet $SheetName
-
-					#Specify at which row in the sheet to start adding the data
-					$ExcelStartRow = 3
-					#$SortOrder containing avg or xpm will export data starting with row 16
-					if (($SortOrder -like '*Average*') -or ($SortOrder -eq "'Executions per Minute'") -or ($SortOrder -eq "'Recent Compilations'")) {
-						$ExcelStartRow = 36
+					#sp_BlitzCache raises many warnings only for the queries it returned, so combine all sort orders
+					if ($null -eq $AllCacheWarnTbl) {
+						$AllCacheWarnTbl = $BlitzCacheWarnTbl.Clone()
 					}
-
-					$ExcelURLCol = $ExcelWarnInitCol + 2
-					$ExcelColNum = $ExcelWarnInitCol
-
-					Convert-TableToExcel $BlitzCacheWarnTbl $ExcelSheet -StartRow $ExcelStartRow -StartCol $ExcelWarnInitCol -ExclCols "FindingHL" -DebugInfo:$DebugInfo -URLCols "URL" -MapURLToColNum $ExcelURLCol -URLTextCol "Finding"
+					foreach ($WarnRow in $BlitzCacheWarnTbl.Rows) {
+						$WarnFinding = [string]$WarnRow["Finding"]
+						if (-not $SeenCacheWarnings.ContainsKey($WarnFinding)) {
+							$SeenCacheWarnings[$WarnFinding] = $true
+							$AllCacheWarnTbl.ImportRow($WarnRow)
+						}
+					}
 					##Saving file 
 					Save-ExcelFile $ExcelFile
 				}	
@@ -3738,6 +3751,27 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 				Write-PSBlitzDebug " ->Setting @MinutesBack to NULL for the next sort order"
 				[string]$Query = $Query -replace $NewCacheMinutesBackStr, $OldCacheMinutesBackStr
 			}
+		}
+
+		##Populating the "Plan Cache Warnings" sheet
+		if ((-not $ToHTML) -and ($null -ne $AllCacheWarnTbl)) {
+			$AllCacheWarnTbl.DefaultView.Sort = "Priority, FindingsGroup, Finding"
+			$SortedCacheWarnTbl = $AllCacheWarnTbl.DefaultView.ToTable()
+			$ExcelSheet = Get-PSBlitzWorksheet "Plan Cache Warnings"
+			$splatCacheWarnings = @{
+				DataTable      = $SortedCacheWarnTbl
+				ExcelSheet     = $ExcelSheet
+				StartRow       = 3
+				ExclCols       = "FindingHL"
+				URLCols        = "URL"
+				MapURLToColNum = 3
+				URLTextCol     = "Finding"
+				DebugInfo      = $DebugInfo
+			}
+			Convert-TableToExcel @splatCacheWarnings
+			##Saving file 
+			Save-ExcelFile $ExcelFile
+			Invoke-ClearVariables AllCacheWarnTbl, SortedCacheWarnTbl
 		}
 	}
 
@@ -4712,9 +4746,9 @@ $SortableTable `n $htmlTable
 		}
 		###Rename output file 
 		if (!([string]::IsNullOrEmpty($CheckDB))) {
-			$OutExcelFName = "PSBlitzOutput_$InstName_$CheckDB.xlsx"
+			$OutExcelFName = "PSBlitzOutput_${InstName}_${CheckDB}.xlsx"
 		} else {
-			$OutExcelFName = "PSBlitzOutput_$InstName.xlsx"
+			$OutExcelFName = "PSBlitzOutput_${InstName}.xlsx"
 		}
 		Rename-Item -Path $OutExcelF -NewName $OutExcelFName -Force
 	}
@@ -5152,6 +5186,16 @@ $SortableTable `n $htmlTable
 	}
 	Write-Host " "
 	Write-Host $("-" * 80)
+
+	#Only once the report is saved, closed, and zipped, since the app that opens it may lock the file
+	if ($OpenReport) {
+		$ReportName = if ($ToHTML) { $IndexFileName } else { $OutExcelFName }
+		try {
+			Invoke-Item -LiteralPath (Join-Path -Path $OutDir -ChildPath $ReportName) -ErrorAction Stop
+		} catch {
+			Write-Host " Could not open the report: $($_.Exception.Message)" -Fore Yellow
+		}
+	}
 
 	Write-PSBlitzDebug "  If you want to report an issue, please use GitHub and read this first:"
 	Write-PSBlitzDebug "      >>>>>>>  https://github.com/VladDBA/PSBlitz/issues/216 <<<<<<<"

@@ -7,6 +7,28 @@
  Provides a Windows Forms GUI for configuring and launching PSBlitz.ps1.
  Must reside in the same directory as PSBlitz.ps1.
 
+.PARAMETER ServerName
+ Pre-fills the Server field. When provided, all the connection fields are set from the parameters below,
+ replacing any remembered connection settings. Used by the PSBlitz SSMS extension.
+
+.PARAMETER CheckDB
+ Pre-fills the Database field. Only used with -ServerName.
+
+.PARAMETER SQLLogin
+ Pre-fills the SQL Login field. Only used with -ServerName.
+
+.PARAMETER AADAuth
+ Ticks the Microsoft Entra ID (Azure AD) authentication box. Only used with -ServerName.
+
+.PARAMETER AADLogin
+ Pre-fills the AAD Login field. Only used with -ServerName and -AADAuth.
+
+.PARAMETER Encrypt
+ Ticks the Encrypt SQL connection box. Only used with -ServerName.
+
+.PARAMETER TrustServerCertificate
+ Ticks the Trust server certificate box. Only used with -ServerName.
+
 .NOTES
  Author: Vlad Drumea (VladDBA)
  Website: https://vladdba.com/
@@ -17,6 +39,15 @@
 .LINK
  https://github.com/VladDBA/PSBlitz
 #>
+[CmdletBinding()]
+param(
+    [string]$ServerName,
+    [string]$CheckDB,
+    [string]$SQLLogin,
+    [switch]$AADAuth,
+    [string]$AADLogin,
+    [switch]$Encrypt,
+    [switch]$TrustServerCertificate)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -59,9 +90,10 @@ $SettingsFile = Join-Path -Path $SettingsDir -ChildPath "gui.json"
 $PSExe = if ($PSVersionTable.PSVersion.Major -ge 7) { "pwsh" } else { "powershell" }
 
 ###Helper: escape single quotes for embedding in PS single-quoted strings
+###PowerShell also treats the typographic single quotes as string delimiters
 function EscSQ {
     param([string]$s)
-    return $s.Replace("'", "''")
+    return [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s)
 }
 
 ###Shared fonts and colours
@@ -174,8 +206,12 @@ $notePassword.ForeColor = $GrayColor
 $tabConn.Controls.Add($notePassword)
 
 $y += 35
-$cEncrypt = New-Chk "Encrypt SQL connection (requires trusted certificate)" 10 $y 490
+$cEncrypt = New-Chk "Encrypt SQL connection" 10 $y 490
 $tabConn.Controls.Add($cEncrypt)
+
+$y += 28
+$cTrustCert = New-Chk "Trust server certificate (don't validate it)" 10 $y 490
+$tabConn.Controls.Add($cTrustCert)
 
 $y += 35
 $cAADAuth = New-Chk "Use Azure AD (MFA) authentication" 10 $y 490
@@ -279,6 +315,10 @@ $tabOpts.Controls.Add($cToHTML)
 $y += 28
 $cZip = New-Chk "Create a zip archive of the output files" 10 $y
 $tabOpts.Controls.Add($cZip)
+
+$y += 28
+$cOpenReport = New-Chk "Open the report when done" 10 $y
+$tabOpts.Controls.Add($cOpenReport)
 
 $y += 28
 $cKeepOpen = New-Chk "Keep console window open when done" 10 $y
@@ -408,6 +448,7 @@ $PersistedControls = [ordered]@{
     Server           = $tServer
     SQLLogin         = $tLogin
     Encrypt          = $cEncrypt
+    TrustServerCert  = $cTrustCert
     AADLogin         = $tAADLogin
     TenantId         = $tTenantId
     Database         = $tDB
@@ -415,6 +456,7 @@ $PersistedControls = [ordered]@{
     Now              = $cNow
     ToHTML           = $cToHTML
     ZipOutput        = $cZip
+    OpenReport       = $cOpenReport
     KeepPSOpen       = $cKeepOpen
     BlitzWhoDelay    = $nDelay
     OutputDir        = $tOutDir
@@ -504,8 +546,12 @@ CONNECTION TAB
                 HostName, or an Azure endpoint.
   - SQL Login     Leave blank for Windows integrated security.
                 When specified, PSBlitz prompts for the password in the console after launch.
-  - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server certificate.
+  - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server
+                certificate unless Trust server certificate is ticked.
                 Microsoft Entra authentication always encrypts connections.
+  - Trust server certificate
+                Skips validation of the server's TLS certificate (e.g. self-signed). Only use it with
+                servers and networks you trust. Off by default.
   - Database      Leave blank to run against the whole instance.
                 Specify a name to focus index, cache, and lock
                 checks on one database.
@@ -518,6 +564,7 @@ OPTIONS TAB
                          retrieved if a database is specified. Cannot be combined with In-depth check.
   - HTML output           Use when MS Office is not installed on this machine.
   - Zip archive           Packs all output files into a .zip.
+  - Open the report       Opens the HTML index page or the Excel file when PSBlitz is done.
   - Session capture interval    Seconds between session activity snapshots (default 10).
   - Output directory     Where to save the output folder (default: PSBlitz dir).
   - Skip Checks          Exclude specific diagnostic steps from the run.
@@ -625,6 +672,9 @@ $btnRun.Add_Click({
         if ($cEncrypt.Checked -and -not $cAADAuth.Checked) {
             [void]$cmd.Append(" -Encrypt")
         }
+        if ($cTrustCert.Checked) {
+            [void]$cmd.Append(" -TrustServerCertificate")
+        }
 
         $dbVal = $tDB.Text.Trim()
         if (-not [string]::IsNullOrWhiteSpace($dbVal)) {
@@ -635,6 +685,7 @@ $btnRun.Add_Click({
         if ($cInDepth.Checked -and -not $cNow.Checked) { [void]$cmd.Append(" -InDepth") }
         if ($cToHTML.Checked) { [void]$cmd.Append(" -ToHTML") }
         if ($cZip.Checked) { [void]$cmd.Append(" -ZipOutput") }
+        if ($cOpenReport.Checked) { [void]$cmd.Append(" -OpenReport") }
         if ($cKeepOpen.Checked) { [void]$cmd.Append(" -KeepPSOpen") }
 
         if ($nDelay.Value -ne 10) {
@@ -742,6 +793,19 @@ $btnRun.Add_Click({
 ###Restore remembered settings; the file only exists if "Remember settings" was ticked
 if (Import-GuiSettings) {
     $cRemember.Checked = $true
+}
+
+###A connection passed as parameters replaces the remembered one
+if (-not [string]::IsNullOrWhiteSpace($ServerName)) {
+    #Every connection field is set so that values remembered for another server don't carry over
+    $cAADAuth.Checked = $AADAuth.IsPresent
+    $tServer.Text = $ServerName
+    $tLogin.Text = if ($AADAuth) { "" } else { $SQLLogin }
+    $tAADLogin.Text = if ($AADAuth) { $AADLogin } else { "" }
+    $tTenantId.Text = ""
+    $cEncrypt.Checked = $Encrypt.IsPresent
+    $cTrustCert.Checked = $TrustServerCertificate.IsPresent
+    $tDB.Text = $CheckDB
 }
 
 ###Unticking "Remember settings" forgets the saved file immediately

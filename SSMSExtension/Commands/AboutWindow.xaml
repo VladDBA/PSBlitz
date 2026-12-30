@@ -1,0 +1,35 @@
+<platform:DialogWindow x:Class="PSBlitzSsms.Commands.AboutWindow"
+                       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                       xmlns:platform="clr-namespace:Microsoft.VisualStudio.PlatformUI;assembly=Microsoft.VisualStudio.Shell.15.0"
+                       xmlns:shell="clr-namespace:Microsoft.VisualStudio.Shell;assembly=Microsoft.VisualStudio.Shell.15.0"
+                       Title="About PSBlitz"
+                       Width="420"
+                       SizeToContent="Height"
+                       ResizeMode="NoResize"
+                       ShowInTaskbar="False"
+                       HasMaximizeButton="False"
+                       HasMinimizeButton="False"
+                       WindowStartupLocation="CenterOwner"
+                       Background="{DynamicResource {x:Static shell:VsBrushes.ToolWindowBackgroundKey}}"
+                       Foreground="{DynamicResource {x:Static shell:VsBrushes.ToolWindowTextKey}}">
+    <StackPanel Margin="20">
+        <TextBlock x:Name="NameAndVersion" FontSize="16" FontWeight="SemiBold" />
+        <TextBlock x:Name="Summary" Margin="0,8,0,0" TextWrapping="Wrap" />
+        <TextBlock Margin="0,12,0,0" Text="Created by Vlad Drumea (VladDBA)" />
+        <TextBlock Margin="0,4,0,0">
+            <Hyperlink x:Name="RepositoryLink"
+                       NavigateUri="https://github.com/VladDBA/PSBlitz"
+                       RequestNavigate="OnRequestNavigate"
+                       Foreground="{DynamicResource {x:Static shell:VsBrushes.ControlLinkTextKey}}">https://github.com/VladDBA/PSBlitz</Hyperlink>
+        </TextBlock>
+        <TextBlock x:Name="HostDetails" Margin="0,12,0,0" FontSize="11" TextWrapping="Wrap" />
+        <Button Content="OK"
+                Margin="0,16,0,0"
+                MinWidth="80"
+                HorizontalAlignment="Right"
+                IsDefault="True"
+                IsCancel="True"
+                Style="{DynamicResource {x:Static shell:VsResourceKeys.ThemedDialogButtonStyleKey}}" />
+    </StackPanel>
+</platform:DialogWindow>
