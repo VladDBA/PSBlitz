@@ -97,4 +97,14 @@
     <VSCTCompile Include="PSBlitzSsmsPackage.vsct" ResourceName="Menus.ctmenu" />
   </ItemGroup>
 
+  <!-- Ships the repository's licence, which the manifest references. The installer only accepts
+       .txt or .rtf, and a VSIX item keeps its file name, so a renamed copy is included. -->
+  <Target Name="IncludeLicense" BeforeTargets="GetVsixSourceItems">
+    <Copy SourceFiles="..\LICENSE" DestinationFiles="$(IntermediateOutputPath)LICENSE.txt" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <Content Include="$(IntermediateOutputPath)LICENSE.txt" Link="LICENSE.txt" IncludeInVSIX="true" />
+      <FileWrites Include="$(IntermediateOutputPath)LICENSE.txt" />
+    </ItemGroup>
+  </Target>
+
 </Project>
