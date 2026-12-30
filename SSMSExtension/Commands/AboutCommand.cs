@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using Microsoft.VisualStudio.Shell;
-using Microsoft.VisualStudio.Shell.Interop;
 using Task = System.Threading.Tasks.Task;
 
 namespace PSBlitzSsms.Commands;
@@ -20,18 +19,11 @@ internal static class AboutCommand
         ThreadHelper.ThrowIfNotOnUIThread();
 
         var host = Process.GetCurrentProcess().MainModule?.FileVersionInfo;
-        var message =
-            $"{PackageIds.DisplayName} {BuildInfo.Version}{Environment.NewLine}" +
-            $"{PackageIds.Description}{Environment.NewLine}{Environment.NewLine}" +
+        new AboutWindow(
+            $"{PackageIds.DisplayName} {BuildInfo.Version}",
+            PackageIds.Description,
             $"Host: {host?.ProductName} {host?.ProductVersion}{Environment.NewLine}" +
-            $"Runtime: .NET Framework {Environment.Version} ({(Environment.Is64BitProcess ? "64-bit" : "32-bit")})";
-
-        VsShellUtilities.ShowMessageBox(
-            package,
-            message,
-            PackageIds.DisplayName,
-            OLEMSGICON.OLEMSGICON_INFO,
-            OLEMSGBUTTON.OLEMSGBUTTON_OK,
-            OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+            $"Runtime: .NET Framework {Environment.Version} ({(Environment.Is64BitProcess ? "64-bit" : "32-bit")})")
+            .ShowModal();
     }
 }
