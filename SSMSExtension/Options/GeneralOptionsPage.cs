@@ -54,6 +54,12 @@ public sealed class GeneralOptionsPage : DialogPage
     }
 
     [Category("General")]
+    [DisplayName("Zip quick snapshot output")]
+    [Description("Also create a zip archive of the quick snapshot's output files, saved next to the output folder of the run. The PSBlitz GUI has its own setting.")]
+    [DefaultValue(false)]
+    public bool ZipQuickSnapshot { get; set; }
+
+    [Category("General")]
     [DisplayName("Open quick snapshot report when done")]
     [Description("Open the HTML index page or the Excel file once a quick snapshot finishes. The PSBlitz GUI has its own setting.")]
     [DefaultValue(false)]

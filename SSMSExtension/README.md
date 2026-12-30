@@ -13,7 +13,7 @@ The extension only starts PSBlitz in a separate PowerShell process. All the chec
 | Query editor right-click menu, or **Tools > PSBlitz** | **PSBlitz...**<br>**PSBlitz Quick Snapshot** | The query window's connection and database |
 
 - The menu items ending in `...` open the PSBlitz GUI with the connection filled in. You can change anything before running.
-- The quick snapshot items run `PSBlitz.ps1` with `-Now` directly. Under **Tools > Options > PSBlitz > General** you can set their **Quick snapshot format** (HTML by default, or Excel), **Quick snapshot output folder** (the PSBlitz folder by default), **Quick snapshot capture interval** (10 seconds between session activity captures by default) and **Open quick snapshot report when done** (off by default).
+- The quick snapshot items run `PSBlitz.ps1` with `-Now` directly. Under **Tools > Options > PSBlitz > General** you can set their **Quick snapshot format** (HTML by default, or Excel), **Quick snapshot output folder** (the PSBlitz folder by default), **Quick snapshot capture interval** (10 seconds between session activity captures by default), **Zip quick snapshot output** (off by default) and **Open quick snapshot report when done** (off by default).
 - For a query window, the database is the one the window was connected to. A later `USE` statement isn't picked up.
 - **Tools > PSBlitz > PSBlitz...** without a connected query window opens the GUI with your saved settings.
 - **Tools > PSBlitz > Open Reports Folder** opens the quick snapshot output folder, or the PSBlitz folder if none is set. It doesn't know about a different output folder chosen in the GUI.

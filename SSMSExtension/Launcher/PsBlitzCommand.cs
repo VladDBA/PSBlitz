@@ -48,6 +48,9 @@ internal sealed class LaunchSettings
     public int SnapshotInterval { get; set; } = 10;
 
     /// <summary>Only used for <see cref="PsBlitzRun.QuickSnapshot"/>.</summary>
+    public bool ZipSnapshot { get; set; }
+
+    /// <summary>Only used for <see cref="PsBlitzRun.QuickSnapshot"/>.</summary>
     public bool OpenSnapshotReport { get; set; }
 }
 
@@ -143,6 +146,11 @@ internal static class PsBlitzCommand
             }
 
             command.Append(" -BlitzWhoDelay ").Append(settings.SnapshotInterval);
+            if (settings.ZipSnapshot)
+            {
+                command.Append(" -ZipOutput");
+            }
+
             if (settings.OpenSnapshotReport)
             {
                 command.Append(" -OpenReport");

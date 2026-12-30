@@ -41,6 +41,7 @@ internal static class PsBlitzLauncher
             SnapshotAsHtml = options.QuickSnapshotOutput == SnapshotOutput.Html,
             SnapshotFolder = options.QuickSnapshotFolder.Trim().Trim('"'),
             SnapshotInterval = options.QuickSnapshotInterval,
+            ZipSnapshot = options.ZipQuickSnapshot,
             OpenSnapshotReport = options.OpenQuickSnapshotReport,
         };
 
