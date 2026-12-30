@@ -2563,7 +2563,7 @@ try {
 	Write-Host $("-" * 80)
 
 	if ($Now) {
-		Write-Host " -Now: skipping instance health, waits since startup, Query Store, index, backup, and security checks."
+		Write-Host " -Now: skipping instance health, waits since startup, Query Store,`n   index, backup, and security checks."
 	}
 
 	if (($DebugInfo) -and ($MaxTimeout -ne 1000)) {
