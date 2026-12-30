@@ -12,6 +12,7 @@ internal static class RunCommands
     {
         await CommandRegistrar.AddAsync(package, PackageIds.RunCommandId, OpenGui);
         await CommandRegistrar.AddAsync(package, PackageIds.QuickSnapshotCommandId, QuickSnapshot, UpdateSnapshotStatus);
+        await CommandRegistrar.AddAsync(package, PackageIds.OpenReportsFolderCommandId, PsBlitzLauncher.OpenReportsFolder);
     }
 
     private static void OpenGui(AsyncPackage package)

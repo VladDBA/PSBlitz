@@ -16,7 +16,7 @@ namespace PSBlitzSsms;
 [InstalledProductRegistration(PackageIds.DisplayName, PackageIds.Description, BuildInfo.Version)]
 // The number is the command table version. Increase it whenever the .vsct changes, or SSMS
 // may keep serving the cached menus and key bindings of the previous build.
-[ProvideMenuResource("Menus.ctmenu", 1)]
+[ProvideMenuResource("Menus.ctmenu", 2)]
 [Guid(PackageIds.PackageGuidString)]
 // Object Explorer menu items are added at runtime, so the package has to load at startup.
 // SSMS never has a solution open at startup, so the NoSolution context is active as soon as

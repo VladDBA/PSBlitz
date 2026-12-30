@@ -19,4 +19,5 @@ internal static class PackageIds
     public const int RunCommandId = 0x0101;
     public const int QuickSnapshotCommandId = 0x0102;
     public const int OptionsCommandId = 0x0103;
+    public const int OpenReportsFolderCommandId = 0x0104;
 }

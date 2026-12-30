@@ -81,6 +81,40 @@ internal static class PsBlitzLauncher
         Log.Info($"Started {Path.GetFileName(script)}" + (target is null ? "." : $" for {target.ServerName}."));
     }
 
+    /// <summary>
+    /// Opens the folder quick snapshot reports are saved to. A different output folder chosen
+    /// in the PSBlitz GUI is not known here.
+    /// </summary>
+    public static void OpenReportsFolder(AsyncPackage package)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        var options = GeneralOptionsPage.Get(package);
+
+        var folder = options.QuickSnapshotFolder.Trim().Trim('"');
+        if (folder.Length == 0)
+        {
+            folder = options.PSBlitzFolder.Trim().Trim('"');
+        }
+
+        if (folder.Length == 0)
+        {
+            OfferOptions(package, "The PSBlitz folder isn't set.");
+            return;
+        }
+
+        if (!Path.IsPathRooted(folder) || !Directory.Exists(folder))
+        {
+            OfferOptions(package, $"The folder {folder} was not found.");
+            return;
+        }
+
+        // The trailing separator stops the shell from running a "<folder>.exe" or ".bat" next to it.
+        var path = folder.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        using (Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }))
+        {
+        }
+    }
+
     private static void OfferOptions(AsyncPackage package, string problem)
     {
         var answer = VsShellUtilities.ShowMessageBox(

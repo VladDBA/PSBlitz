@@ -51,6 +51,12 @@
           <ButtonText>PSBlitz Quick Snapshot</ButtonText>
         </Strings>
       </Button>
+      <Button guid="guidCommandSet" id="cmdidOpenReportsFolder" priority="0x0300" type="Button">
+        <Parent guid="guidCommandSet" id="SubMenuCommandsGroup" />
+        <Strings>
+          <ButtonText>Open Reports Folder</ButtonText>
+        </Strings>
+      </Button>
       <Button guid="guidCommandSet" id="cmdidOptions" priority="0x0100" type="Button">
         <Parent guid="guidCommandSet" id="SubMenuInfoGroup" />
         <Strings>
@@ -84,6 +90,7 @@
       <IDSymbol name="cmdidRun" value="0x0101" />
       <IDSymbol name="cmdidQuickSnapshot" value="0x0102" />
       <IDSymbol name="cmdidOptions" value="0x0103" />
+      <IDSymbol name="cmdidOpenReportsFolder" value="0x0104" />
       <IDSymbol name="ToolsMenuGroup" value="0x1000" />
       <IDSymbol name="ToolsSubMenu" value="0x1010" />
       <IDSymbol name="SubMenuCommandsGroup" value="0x1020" />
