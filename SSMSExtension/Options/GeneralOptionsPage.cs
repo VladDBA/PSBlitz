@@ -1,0 +1,55 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.VisualStudio.Shell;
+
+namespace PSBlitzSsms.Options;
+
+public enum SnapshotOutput
+{
+    Html,
+    Excel,
+}
+
+/// <summary>
+/// Tools > Options > PSBlitz > General. Every public read/write property becomes a
+/// row in a property grid and is saved by SSMS in its own settings store; no file handling is
+/// needed. Supported property types are those with a string TypeConverter (bool, int, string,
+/// enums, ...).
+/// </summary>
+[Guid("602cf6a3-929e-4ec0-9a6c-d364f22e8aa9")]
+[ComVisible(true)]
+public sealed class GeneralOptionsPage : DialogPage
+{
+    [Category("General")]
+    [DisplayName("PSBlitz folder")]
+    [Description("The folder that contains PSBlitz.ps1 and PSBlitzGUI.ps1.")]
+    [DefaultValue("")]
+    [Editor(typeof(System.Windows.Forms.Design.FolderNameEditor), typeof(System.Drawing.Design.UITypeEditor))]
+    public string PSBlitzFolder { get; set; } = string.Empty;
+
+    [Category("General")]
+    [DisplayName("Quick snapshot format")]
+    [Description("Report format of the quick snapshot menu items. The PSBlitz GUI has its own setting.")]
+    [DefaultValue(SnapshotOutput.Html)]
+    public SnapshotOutput QuickSnapshotOutput { get; set; } = SnapshotOutput.Html;
+
+    [Category("General")]
+    [DisplayName("Quick snapshot output folder")]
+    [Description("Existing folder in which quick snapshot reports are saved. Leave empty for the PSBlitz folder. The PSBlitz GUI has its own setting.")]
+    [DefaultValue("")]
+    [Editor(typeof(System.Windows.Forms.Design.FolderNameEditor), typeof(System.Drawing.Design.UITypeEditor))]
+    public string QuickSnapshotFolder { get; set; } = string.Empty;
+
+    [Category("General")]
+    [DisplayName("PowerShell executable")]
+    [Description("Full path of the PowerShell to run PSBlitz with. Leave empty to use PowerShell 7 if it's installed, otherwise Windows PowerShell.")]
+    [DefaultValue("")]
+    public string PowerShellPath { get; set; } = string.Empty;
+
+    /// <summary>The current settings. Call on the UI thread.</summary>
+    public static GeneralOptionsPage Get(AsyncPackage package)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        return (GeneralOptionsPage)package.GetDialogPage(typeof(GeneralOptionsPage));
+    }
+}

@@ -2283,12 +2283,20 @@ if (-not $ToHTML) {
 		}
 		try {
 			$ExcelApp = New-Object -ComObject Excel.Application -ErrorAction Stop
+			#Creating the object can succeed while every call into it fails, so make one here
+			$ExcelApp.DisplayAlerts = $False
 			$UseImportExcel = $false
 			Write-Host "PSBlitz is writing the Excel report using the Excel app." -Fore Green
 			Write-Host " Warning: Do not open or close Excel during this execution of PSBlitz." -Fore Yellow
 		} catch {
 			Write-Host "Could not open Excel app." -Fore Yellow
 			Write-Host "->Switching to HTML output."
+			if ($ExcelApp) {
+				Write-Host "->Excel started, but this PowerShell session can't control it." -Fore Yellow
+				Write-Host "  Try PowerShell 7, install the ImportExcel module, or repair Office." -Fore Yellow
+				[System.Runtime.Interopservices.Marshal]::ReleaseComObject($ExcelApp) | Out-Null
+				$ExcelApp = $null
+			}
 			$ToHTML = $true
 			$UseImportExcel = $false
 			$ErrorActionPreference = "Continue"
@@ -3435,6 +3443,9 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 		$CurrentSortOrder = 0
 		#Set initial SortOrder value
 		$OldSortOrder = "'CPU'"
+		#Plan cache warnings of all sort orders, for the single table of the Excel report
+		$AllCacheWarnTbl = $null
+		$SeenCacheWarnings = @{}
 		$SqlScriptFilePath = Join-Path -Path $ResourcesPath -ChildPath "spBlitzCache_NonSPLatest.sql"
 		[string]$Query = [System.IO.File]::ReadAllText("$SqlScriptFilePath")
 		#Set specific database to check if a name was provided
@@ -3511,38 +3522,30 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 			if ($SortOrder -like '*CPU*') {
 				$SheetName = $SheetName + "CPU"
 				$HighlightCol = 16
-				$ExcelWarnInitCol = 1
 			} elseif ($SortOrder -like '*Reads*') {
 				$SheetName = $SheetName + "Reads"
 				$HighlightCol = 24
-				$ExcelWarnInitCol = 11
 			} elseif ($SortOrder -like '*Duration*') {
 				$SheetName = $SheetName + "Duration"
 				$HighlightCol = 20
-				$ExcelWarnInitCol = 6
 			} elseif ($SortOrder -like '*Executions*') {
 				$SheetName = $SheetName + "Executions"
 				$HighlightCol = 10
-				$ExcelWarnInitCol = 21
 			} elseif ($SortOrder -like '*Writes*') {
 				$SheetName = $SheetName + "Writes"
 				$HighlightCol = 28
-				$ExcelWarnInitCol = 16
 			} elseif ($SortOrder -like '*Spills*') {
 				$SheetName = $SheetName + "Spills"
 				$HighlightCol = 43
-				$ExcelWarnInitCol = 26
 			} elseif ("'Duplicate'", "'Query Hash'" -contains $SortOrder) {
 				$SheetName = $SheetName + "Dupl & Single Use"
 				$HighlightCol = 0
 			} elseif ($SortOrder -like '*Memory*') {
 				$SheetName = $SheetName + "Mem & Recent Comp"
 				$HighlightCol = 37
-				$ExcelWarnInitCol = 31
 			} elseif ($SortOrder -eq "'Recent compilations'") {
 				$SheetName = $SheetName + "Mem & Recent Comp"
 				$HighlightCol = 47
-				$ExcelWarnInitCol = 31
 			}
 	
 			if ($script:StepOutcome -eq "Success") {
@@ -3710,21 +3713,17 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 					Convert-TableToExcel $BlitzCacheTbl $ExcelSheet -StartRow $ExcelStartRow -DebugInfo:$DebugInfo -ExclCols "Query", "Query Plan"
 
 					####Plan Cache warning
-					$SheetName = "Plan Cache Warnings"
-					#Specify worksheet
-					$ExcelSheet = Get-PSBlitzWorksheet $SheetName
-
-					#Specify at which row in the sheet to start adding the data
-					$ExcelStartRow = 3
-					#$SortOrder containing avg or xpm will export data starting with row 16
-					if (($SortOrder -like '*Average*') -or ($SortOrder -eq "'Executions per Minute'") -or ($SortOrder -eq "'Recent Compilations'")) {
-						$ExcelStartRow = 36
+					#sp_BlitzCache raises many warnings only for the queries it returned, so combine all sort orders
+					if ($null -eq $AllCacheWarnTbl) {
+						$AllCacheWarnTbl = $BlitzCacheWarnTbl.Clone()
 					}
-
-					$ExcelURLCol = $ExcelWarnInitCol + 2
-					$ExcelColNum = $ExcelWarnInitCol
-
-					Convert-TableToExcel $BlitzCacheWarnTbl $ExcelSheet -StartRow $ExcelStartRow -StartCol $ExcelWarnInitCol -ExclCols "FindingHL" -DebugInfo:$DebugInfo -URLCols "URL" -MapURLToColNum $ExcelURLCol -URLTextCol "Finding"
+					foreach ($WarnRow in $BlitzCacheWarnTbl.Rows) {
+						$WarnFinding = [string]$WarnRow["Finding"]
+						if (-not $SeenCacheWarnings.ContainsKey($WarnFinding)) {
+							$SeenCacheWarnings[$WarnFinding] = $true
+							$AllCacheWarnTbl.ImportRow($WarnRow)
+						}
+					}
 					##Saving file 
 					Save-ExcelFile $ExcelFile
 				}	
@@ -3738,6 +3737,27 @@ $SortableTable `n $htmlTable `n $JumpToTop `n $HTMLBodyEnd
 				Write-PSBlitzDebug " ->Setting @MinutesBack to NULL for the next sort order"
 				[string]$Query = $Query -replace $NewCacheMinutesBackStr, $OldCacheMinutesBackStr
 			}
+		}
+
+		##Populating the "Plan Cache Warnings" sheet
+		if ((-not $ToHTML) -and ($null -ne $AllCacheWarnTbl)) {
+			$AllCacheWarnTbl.DefaultView.Sort = "Priority, FindingsGroup, Finding"
+			$SortedCacheWarnTbl = $AllCacheWarnTbl.DefaultView.ToTable()
+			$ExcelSheet = Get-PSBlitzWorksheet "Plan Cache Warnings"
+			$splatCacheWarnings = @{
+				DataTable      = $SortedCacheWarnTbl
+				ExcelSheet     = $ExcelSheet
+				StartRow       = 3
+				ExclCols       = "FindingHL"
+				URLCols        = "URL"
+				MapURLToColNum = 3
+				URLTextCol     = "Finding"
+				DebugInfo      = $DebugInfo
+			}
+			Convert-TableToExcel @splatCacheWarnings
+			##Saving file 
+			Save-ExcelFile $ExcelFile
+			Invoke-ClearVariables AllCacheWarnTbl, SortedCacheWarnTbl
 		}
 	}
 

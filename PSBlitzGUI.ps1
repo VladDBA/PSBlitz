@@ -7,6 +7,25 @@
  Provides a Windows Forms GUI for configuring and launching PSBlitz.ps1.
  Must reside in the same directory as PSBlitz.ps1.
 
+.PARAMETER ServerName
+ Pre-fills the Server field. When provided, all the connection fields are set from the parameters below,
+ replacing any remembered connection settings. Used by the PSBlitz SSMS extension.
+
+.PARAMETER CheckDB
+ Pre-fills the Database field. Only used with -ServerName.
+
+.PARAMETER SQLLogin
+ Pre-fills the SQL Login field. Only used with -ServerName.
+
+.PARAMETER AADAuth
+ Ticks the Microsoft Entra ID (Azure AD) authentication box. Only used with -ServerName.
+
+.PARAMETER AADLogin
+ Pre-fills the AAD Login field. Only used with -ServerName and -AADAuth.
+
+.PARAMETER Encrypt
+ Ticks the Encrypt SQL connection box. Only used with -ServerName.
+
 .NOTES
  Author: Vlad Drumea (VladDBA)
  Website: https://vladdba.com/
@@ -17,6 +36,15 @@
 .LINK
  https://github.com/VladDBA/PSBlitz
 #>
+[CmdletBinding()]
+param(
+    [string]$ServerName,
+    [string]$CheckDB,
+    [string]$SQLLogin,
+    [switch]$AADAuth,
+    [string]$AADLogin,
+    [switch]$Encrypt
+)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -59,9 +87,10 @@ $SettingsFile = Join-Path -Path $SettingsDir -ChildPath "gui.json"
 $PSExe = if ($PSVersionTable.PSVersion.Major -ge 7) { "pwsh" } else { "powershell" }
 
 ###Helper: escape single quotes for embedding in PS single-quoted strings
+###PowerShell also treats the typographic single quotes as string delimiters
 function EscSQ {
     param([string]$s)
-    return $s.Replace("'", "''")
+    return [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s)
 }
 
 ###Shared fonts and colours
@@ -742,6 +771,18 @@ $btnRun.Add_Click({
 ###Restore remembered settings; the file only exists if "Remember settings" was ticked
 if (Import-GuiSettings) {
     $cRemember.Checked = $true
+}
+
+###A connection passed as parameters replaces the remembered one
+if (-not [string]::IsNullOrWhiteSpace($ServerName)) {
+    #Every connection field is set so that values remembered for another server don't carry over
+    $cAADAuth.Checked = $AADAuth.IsPresent
+    $tServer.Text = $ServerName
+    $tLogin.Text = if ($AADAuth) { "" } else { $SQLLogin }
+    $tAADLogin.Text = if ($AADAuth) { $AADLogin } else { "" }
+    $tTenantId.Text = ""
+    $cEncrypt.Checked = $Encrypt.IsPresent
+    $tDB.Text = $CheckDB
 }
 
 ###Unticking "Remember settings" forgets the saved file immediately

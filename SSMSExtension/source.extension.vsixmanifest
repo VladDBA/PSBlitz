@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+  <Metadata>
+    <!-- Id must never change after the first release: the installer uses it to find upgrades.
+         Version must increase for every build handed to a user (same or lower versions are refused). -->
+    <Identity Id="PSBlitzSsms.b1c8cc94-4e71-483e-a40e-5202155ef71e" Version="1.0.2" Language="en-US" Publisher="Vlad Drumea" />
+    <DisplayName>PSBlitz</DisplayName>
+    <Description xml:space="preserve">Run PSBlitz against the server or database you&apos;re connected to in SSMS.</Description>
+    <Tags>SSMS, SQL Server</Tags>
+  </Metadata>
+  <Installation>
+    <!-- SSMS 22 only. The upper bound keeps the extension off an untested future major version. -->
+    <InstallationTarget Id="Microsoft.VisualStudio.Ssms" Version="[22.0,23.0)">
+      <ProductArchitecture>amd64</ProductArchitecture>
+    </InstallationTarget>
+    <InstallationTarget Id="Microsoft.VisualStudio.Ssms" Version="[22.0,23.0)">
+      <ProductArchitecture>arm64</ProductArchitecture>
+    </InstallationTarget>
+  </Installation>
+  <Dependencies>
+    <Dependency Id="Microsoft.Framework.NDP" DisplayName="Microsoft .NET Framework" d:Source="Manual" Version="[4.8,)" />
+  </Dependencies>
+  <Prerequisites>
+    <Prerequisite Id="Microsoft.VisualStudio.Component.CoreEditor" Version="[17.0,)" DisplayName="Visual Studio core editor" />
+  </Prerequisites>
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.VsPackage" d:Source="Project" d:ProjectName="%CurrentProject%" Path="|%CurrentProject%;PkgdefProjectOutputGroup|" />
+  </Assets>
+</PackageManifest>

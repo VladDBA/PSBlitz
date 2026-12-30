@@ -355,6 +355,8 @@ When using SQL authentication in the GUI, enter the SQL login in the form. PSBli
 
 In `PSBlitzGUI.ps1`, the Options tab includes a **Remember settings for next time** checkbox, which is off by default. When enabled, GUI settings are saved to `%APPDATA%\PSBlitz\gui.json` after a successful launch and restored the next time the GUI opens. Passwords and Query Store interval dates are not saved. Unchecking the option deletes the saved settings.
 
+You can also run PSBlitz from SQL Server Management Studio 22, using the server or database you're connected to, with the [PSBlitz SSMS extension](SSMSExtension/README.md).
+
 Otherwise you can navigate in PowerShell to the directory where the script is and execute it by providing parameters and appropriate values.
 
 - Examples:
