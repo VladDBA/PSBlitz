@@ -48,7 +48,8 @@ internal static class PsBlitzLauncher
         }
 
         var command = PsBlitzCommand.Build(
-            script, run, target, options.QuickSnapshotOutput == SnapshotOutput.Html, snapshotFolder);
+            script, run, target, options.QuickSnapshotOutput == SnapshotOutput.Html, snapshotFolder,
+            options.QuickSnapshotInterval);
         var startInfo = new ProcessStartInfo
         {
             FileName = FindPowerShell(options.PowerShellPath),

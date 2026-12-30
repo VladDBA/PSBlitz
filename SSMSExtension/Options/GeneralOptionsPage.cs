@@ -40,6 +40,19 @@ public sealed class GeneralOptionsPage : DialogPage
     [Editor(typeof(System.Windows.Forms.Design.FolderNameEditor), typeof(System.Drawing.Design.UITypeEditor))]
     public string QuickSnapshotFolder { get; set; } = string.Empty;
 
+    private int _quickSnapshotInterval = 10;
+
+    [Category("General")]
+    [DisplayName("Quick snapshot capture interval")]
+    [Description("Seconds between session activity captures during a quick snapshot (1-120). The PSBlitz GUI has its own setting.")]
+    [DefaultValue(10)]
+    public int QuickSnapshotInterval
+    {
+        get => _quickSnapshotInterval;
+        // The range PSBlitz accepts for -BlitzWhoDelay.
+        set => _quickSnapshotInterval = value < 1 ? 1 : value > 120 ? 120 : value;
+    }
+
     [Category("General")]
     [DisplayName("PowerShell executable")]
     [Description("Full path of the PowerShell to run PSBlitz with. Leave empty to use PowerShell 7 if it's installed, otherwise Windows PowerShell.")]

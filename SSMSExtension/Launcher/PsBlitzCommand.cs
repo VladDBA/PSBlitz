@@ -40,8 +40,10 @@ internal static class PsBlitzCommand
     /// <param name="target">Null opens the script without a connection.</param>
     /// <param name="snapshotAsHtml">Only used for <see cref="PsBlitzRun.QuickSnapshot"/>.</param>
     /// <param name="snapshotFolder">Only used for <see cref="PsBlitzRun.QuickSnapshot"/>. Empty for PSBlitz's default.</param>
+    /// <param name="snapshotInterval">Only used for <see cref="PsBlitzRun.QuickSnapshot"/>. Seconds between session captures.</param>
     public static string Build(
-        string scriptPath, PsBlitzRun run, PsBlitzTarget? target, bool snapshotAsHtml, string snapshotFolder)
+        string scriptPath, PsBlitzRun run, PsBlitzTarget? target,
+        bool snapshotAsHtml, string snapshotFolder, int snapshotInterval)
     {
         var command = new StringBuilder("& ").Append(Quote(scriptPath));
         if (target is null)
@@ -115,6 +117,8 @@ internal static class PsBlitzCommand
             {
                 command.Append(" -OutputDir ").Append(Quote(snapshotFolder));
             }
+
+            command.Append(" -BlitzWhoDelay ").Append(snapshotInterval);
         }
 
         return command.ToString();
