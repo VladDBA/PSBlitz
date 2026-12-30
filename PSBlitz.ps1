@@ -128,7 +128,12 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
 
 .PARAMETER Encrypt
  Encrypt SQL Server connections using TLS. Microsoft Entra authentication always encrypts connections.
- When enabled, the server must present a certificate trusted by the client.
+ When enabled, the server must present a certificate trusted by the client, unless -TrustServerCertificate is used.
+
+.PARAMETER TrustServerCertificate
+ Switch used to skip validation of the server's TLS certificate, for example when it's self-signed.
+ The connection can then be intercepted by someone impersonating the server, so only use it with servers
+ you trust on networks you trust. Off by default.
 
 .PARAMETER AADAuth
  Switch used to authenticate with Microsoft Entra ID (Azure AD) instead of a SQL login or integrated security.
@@ -332,6 +337,7 @@ param(
 	[string]$SQLPass,
 	[switch]$AADAuth,
 	[switch]$Encrypt,
+	[switch]$TrustServerCertificate,
 	[string]$AADLogin,
 	[string]$TenantId,
 	[switch]$InDepth,
@@ -453,8 +459,10 @@ function Get-PSBlitzHelp {
 		the script will use integrated security
 -SQLPass		- the password for the SQL login provided via the -SQLLogin parameter,
 		omit to be prompted securely; avoid passing passwords on the command line
--Encrypt		- encrypt SQL Server connections using TLS; the server must present a certificate trusted by the client.
-		Entra authentication always encrypts connections.
+-Encrypt		- encrypt SQL Server connections using TLS; the server must present a certificate trusted by the client,
+		unless -TrustServerCertificate is used. Entra authentication always encrypts connections.
+-TrustServerCertificate	- switch to skip validation of the server's TLS certificate (e.g. self-signed);
+		only use it with servers and networks you trust
 -AADAuth		- switch to authenticate via Azure Active Directory (Entra ID) instead of SQL login
 		or integrated security; supports MFA. Requires the Az PowerShell module
 		(Install-Module Az -Scope CurrentUser)
@@ -1463,7 +1471,7 @@ function Get-PSBlitzConnectionString {
 	$csb["Connect Timeout"] = $ConnTimeout
 	$csb["Application Name"] = "PSBlitz " + $Vers
 	$csb["Encrypt"] = $EncryptConnection
-	$csb["TrustServerCertificate"] = $false
+	$csb["TrustServerCertificate"] = $TrustServerCertificate.IsPresent
 	if ($AADAuth) {
 		$csb["Integrated Security"] = $false
 	} elseif (-not [string]::IsNullOrEmpty($SQLLogin)) {

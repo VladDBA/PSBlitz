@@ -35,14 +35,25 @@ internal static class PsBlitzLauncher
             return;
         }
 
+        var settings = new LaunchSettings
+        {
+            TrustCertificateIfSsmsDoes = options.TrustServerCertificate,
+            SnapshotAsHtml = options.QuickSnapshotOutput == SnapshotOutput.Html,
+            SnapshotFolder = options.QuickSnapshotFolder.Trim().Trim('"'),
+            SnapshotInterval = options.QuickSnapshotInterval,
+        };
+
         // Older releases either reject these parameters or, in the GUI's case, silently ignore them.
         var requiredParameter = isGui ? @"\[string\]\s*\$ServerName\b" : @"\[switch\]\s*\$Now\b";
-        if ((target is not null || !isGui) && !Regex.IsMatch(File.ReadAllText(script), requiredParameter))
+        var content = File.ReadAllText(script);
+        if (((target is not null || !isGui) && !Regex.IsMatch(content, requiredParameter)) ||
+            (PsBlitzCommand.TrustsCertificate(target, settings) &&
+                !Regex.IsMatch(content, @"\[switch\]\s*\$TrustServerCertificate\b")))
         {
             throw new InvalidOperationException($"This PSBlitz version is too old. Update the copy in {folder}.");
         }
 
-        var snapshotFolder = options.QuickSnapshotFolder.Trim().Trim('"');
+        var snapshotFolder = settings.SnapshotFolder;
         // PSBlitz silently saves to its own folder when the one it's given doesn't exist.
         if (run == PsBlitzRun.QuickSnapshot && snapshotFolder.Length > 0 &&
             (!Path.IsPathRooted(snapshotFolder) || !Directory.Exists(snapshotFolder)))
@@ -51,9 +62,7 @@ internal static class PsBlitzLauncher
                 $"The quick snapshot output folder {snapshotFolder} was not found. Check it under {OptionsPath}.");
         }
 
-        var command = PsBlitzCommand.Build(
-            script, run, target, options.QuickSnapshotOutput == SnapshotOutput.Html, snapshotFolder,
-            options.QuickSnapshotInterval);
+        var command = PsBlitzCommand.Build(script, run, target, settings);
         var startInfo = new ProcessStartInfo
         {
             FileName = FindPowerShell(options.PowerShellPath),

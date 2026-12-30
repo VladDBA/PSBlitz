@@ -54,6 +54,12 @@ public sealed class GeneralOptionsPage : DialogPage
     }
 
     [Category("General")]
+    [DisplayName("Trust server certificate if SSMS does")]
+    [Description("When SSMS trusts the server certificate for a connection, have PSBlitz trust it too and keep the connection encrypted. The certificate is then not validated.")]
+    [DefaultValue(false)]
+    public bool TrustServerCertificate { get; set; }
+
+    [Category("General")]
     [DisplayName("PowerShell executable")]
     [Description("Full path of the PowerShell to run PSBlitz with. Leave empty to use PowerShell 7 if it's installed, otherwise Windows PowerShell.")]
     [DefaultValue("")]

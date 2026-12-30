@@ -26,6 +26,9 @@
 .PARAMETER Encrypt
  Ticks the Encrypt SQL connection box. Only used with -ServerName.
 
+.PARAMETER TrustServerCertificate
+ Ticks the Trust server certificate box. Only used with -ServerName.
+
 .NOTES
  Author: Vlad Drumea (VladDBA)
  Website: https://vladdba.com/
@@ -43,8 +46,8 @@ param(
     [string]$SQLLogin,
     [switch]$AADAuth,
     [string]$AADLogin,
-    [switch]$Encrypt
-)
+    [switch]$Encrypt,
+    [switch]$TrustServerCertificate)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -203,8 +206,12 @@ $notePassword.ForeColor = $GrayColor
 $tabConn.Controls.Add($notePassword)
 
 $y += 35
-$cEncrypt = New-Chk "Encrypt SQL connection (requires trusted certificate)" 10 $y 490
+$cEncrypt = New-Chk "Encrypt SQL connection" 10 $y 490
 $tabConn.Controls.Add($cEncrypt)
+
+$y += 28
+$cTrustCert = New-Chk "Trust server certificate (don't validate it)" 10 $y 490
+$tabConn.Controls.Add($cTrustCert)
 
 $y += 35
 $cAADAuth = New-Chk "Use Azure AD (MFA) authentication" 10 $y 490
@@ -437,6 +444,7 @@ $PersistedControls = [ordered]@{
     Server           = $tServer
     SQLLogin         = $tLogin
     Encrypt          = $cEncrypt
+    TrustServerCert  = $cTrustCert
     AADLogin         = $tAADLogin
     TenantId         = $tTenantId
     Database         = $tDB
@@ -533,8 +541,12 @@ CONNECTION TAB
                 HostName, or an Azure endpoint.
   - SQL Login     Leave blank for Windows integrated security.
                 When specified, PSBlitz prompts for the password in the console after launch.
-  - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server certificate.
+  - Encrypt       Opt in to TLS encryption for SQL/Windows authentication; requires a trusted server
+                certificate unless Trust server certificate is ticked.
                 Microsoft Entra authentication always encrypts connections.
+  - Trust server certificate
+                Skips validation of the server's TLS certificate (e.g. self-signed). Only use it with
+                servers and networks you trust. Off by default.
   - Database      Leave blank to run against the whole instance.
                 Specify a name to focus index, cache, and lock
                 checks on one database.
@@ -653,6 +665,9 @@ $btnRun.Add_Click({
         }
         if ($cEncrypt.Checked -and -not $cAADAuth.Checked) {
             [void]$cmd.Append(" -Encrypt")
+        }
+        if ($cTrustCert.Checked) {
+            [void]$cmd.Append(" -TrustServerCertificate")
         }
 
         $dbVal = $tDB.Text.Trim()
@@ -782,6 +797,7 @@ if (-not [string]::IsNullOrWhiteSpace($ServerName)) {
     $tAADLogin.Text = if ($AADAuth) { $AADLogin } else { "" }
     $tTenantId.Text = ""
     $cEncrypt.Checked = $Encrypt.IsPresent
+    $cTrustCert.Checked = $TrustServerCertificate.IsPresent
     $tDB.Text = $CheckDB
 }
 

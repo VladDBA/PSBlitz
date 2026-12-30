@@ -28,6 +28,24 @@ internal sealed class PsBlitzTarget
     public string? Login { get; set; }
 
     public bool Encrypt { get; set; }
+
+    /// <summary>Whether SSMS skips validating the server certificate for this connection.</summary>
+    public bool SsmsTrustsCertificate { get; set; }
+}
+
+/// <summary>The extension's options that affect the command.</summary>
+internal sealed class LaunchSettings
+{
+    public bool TrustCertificateIfSsmsDoes { get; set; }
+
+    /// <summary>Only used for <see cref="PsBlitzRun.QuickSnapshot"/>.</summary>
+    public bool SnapshotAsHtml { get; set; }
+
+    /// <summary>Only used for <see cref="PsBlitzRun.QuickSnapshot"/>. Empty for PSBlitz's default.</summary>
+    public string SnapshotFolder { get; set; } = string.Empty;
+
+    /// <summary>Only used for <see cref="PsBlitzRun.QuickSnapshot"/>. Seconds between session captures.</summary>
+    public int SnapshotInterval { get; set; } = 10;
 }
 
 /// <summary>Turns a target into the PowerShell command that runs PSBlitz or its GUI.</summary>
@@ -38,12 +56,8 @@ internal static class PsBlitzCommand
     /// <param name="scriptPath">PSBlitzGUI.ps1 for <see cref="PsBlitzRun.Gui"/>, otherwise PSBlitz.ps1.</param>
     /// <param name="run">What to run.</param>
     /// <param name="target">Null opens the script without a connection.</param>
-    /// <param name="snapshotAsHtml">Only used for <see cref="PsBlitzRun.QuickSnapshot"/>.</param>
-    /// <param name="snapshotFolder">Only used for <see cref="PsBlitzRun.QuickSnapshot"/>. Empty for PSBlitz's default.</param>
-    /// <param name="snapshotInterval">Only used for <see cref="PsBlitzRun.QuickSnapshot"/>. Seconds between session captures.</param>
-    public static string Build(
-        string scriptPath, PsBlitzRun run, PsBlitzTarget? target,
-        bool snapshotAsHtml, string snapshotFolder, int snapshotInterval)
+    /// <param name="settings">The extension's options.</param>
+    public static string Build(string scriptPath, PsBlitzRun run, PsBlitzTarget? target, LaunchSettings settings)
     {
         var command = new StringBuilder("& ").Append(Quote(scriptPath));
         if (target is null)
@@ -99,8 +113,15 @@ internal static class PsBlitzCommand
                 break;
         }
 
-        // PSBlitz always encrypts Microsoft Entra connections.
-        if (target.Encrypt && target.Auth != PsBlitzAuth.Entra)
+        var trustCertificate = TrustsCertificate(target, settings);
+        if (trustCertificate)
+        {
+            command.Append(" -TrustServerCertificate");
+        }
+
+        // PSBlitz always encrypts Microsoft Entra connections. Unless told to trust the certificate
+        // it validates it, so encryption isn't requested where SSMS had to skip validation.
+        if (target.Encrypt && (trustCertificate || !target.SsmsTrustsCertificate) && target.Auth != PsBlitzAuth.Entra)
         {
             command.Append(" -Encrypt");
         }
@@ -108,21 +129,25 @@ internal static class PsBlitzCommand
         if (run == PsBlitzRun.QuickSnapshot)
         {
             command.Append(" -Now -KeepPSOpen");
-            if (snapshotAsHtml)
+            if (settings.SnapshotAsHtml)
             {
                 command.Append(" -ToHTML");
             }
 
-            if (snapshotFolder.Length > 0)
+            if (settings.SnapshotFolder.Length > 0)
             {
-                command.Append(" -OutputDir ").Append(Quote(snapshotFolder));
+                command.Append(" -OutputDir ").Append(Quote(settings.SnapshotFolder));
             }
 
-            command.Append(" -BlitzWhoDelay ").Append(snapshotInterval);
+            command.Append(" -BlitzWhoDelay ").Append(settings.SnapshotInterval);
         }
 
         return command.ToString();
     }
+
+    /// <summary>The certificate is only trusted when the option is on and SSMS trusts it too.</summary>
+    public static bool TrustsCertificate(PsBlitzTarget? target, LaunchSettings settings) =>
+        settings.TrustCertificateIfSsmsDoes && target?.SsmsTrustsCertificate == true;
 
     private static bool IsUserDatabase(string? database) =>
         !string.IsNullOrEmpty(database) &&

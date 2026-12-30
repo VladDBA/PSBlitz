@@ -27,7 +27,8 @@ The extension only starts PSBlitz in a separate PowerShell process. All the chec
 
 The extension never reads or passes passwords or access tokens.
 
-- `-Encrypt` is used when SSMS encrypts the connection and does not trust the server certificate. If you ticked **Trust server certificate**, PSBlitz doesn't request encryption, because it always validates the certificate when it does.
+- `-Encrypt` is used when SSMS encrypts the connection and does not trust the server certificate.
+- If you ticked **Trust server certificate** in SSMS, PSBlitz by default doesn't request encryption, because it would validate the certificate. To keep the connection encrypted, enable **Trust server certificate if SSMS does** under **Tools > Options > PSBlitz > General** (off by default). PSBlitz then gets `-TrustServerCertificate` for connections that SSMS trusts, and only for those.
 - Connections using **Strict** encryption are not supported by PSBlitz.
 - Azure SQL DB is checked one database at a time, so run it from a user database.
 

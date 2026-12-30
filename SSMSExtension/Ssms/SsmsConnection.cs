@@ -30,8 +30,8 @@ internal static class SsmsConnection
             Database = database,
             Auth = auth,
             Login = auth == PsBlitzAuth.Windows ? null : info.UserName,
-            // PSBlitz always validates the certificate when it asks for encryption.
-            Encrypt = info.EncryptConnection && !info.TrustServerCertificate,
+            Encrypt = info.EncryptConnection,
+            SsmsTrustsCertificate = info.TrustServerCertificate,
         };
     }
 
