@@ -55,7 +55,7 @@ Close SSMS, then either double-click the `.vsix` file or run:
 .\install.ps1 -Uninstall   # remove the extension
 ```
 
-Start SSMS and set **Tools > Options > PSBlitz > General > PSBlitz folder** to the folder that contains `PSBlitz.ps1`.
+Start SSMS and set **Tools > Options > PSBlitz > General > PSBlitz folder** to the folder that contains `PSBlitz.ps1`. If the folder isn't set or doesn't contain the script, running a PSBlitz menu item offers to open that page.
 
 PSBlitz runs with PowerShell 7 if it's installed in its default location, otherwise with Windows PowerShell. To use a different one, set **PowerShell executable** to its full path.
 

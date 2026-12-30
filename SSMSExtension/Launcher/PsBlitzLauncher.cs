@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell.Interop;
 using PSBlitzSsms.Options;
 
 namespace PSBlitzSsms.Launcher;
@@ -21,14 +23,16 @@ internal static class PsBlitzLauncher
         var folder = options.PSBlitzFolder.Trim().Trim('"');
         if (folder.Length == 0)
         {
-            throw new InvalidOperationException($"Set the PSBlitz folder under {OptionsPath}.");
+            OfferOptions(package, "The PSBlitz folder isn't set.");
+            return;
         }
 
         var isGui = run == PsBlitzRun.Gui;
         var script = Path.Combine(folder, isGui ? "PSBlitzGUI.ps1" : "PSBlitz.ps1");
         if (!File.Exists(script))
         {
-            throw new FileNotFoundException($"{script} was not found. Check the PSBlitz folder under {OptionsPath}.");
+            OfferOptions(package, $"{script} was not found.");
+            return;
         }
 
         // Older releases either reject these parameters or, in the GUI's case, silently ignore them.
@@ -66,6 +70,21 @@ internal static class PsBlitzLauncher
         }
 
         Log.Info($"Started {Path.GetFileName(script)}" + (target is null ? "." : $" for {target.ServerName}."));
+    }
+
+    private static void OfferOptions(AsyncPackage package, string problem)
+    {
+        var answer = VsShellUtilities.ShowMessageBox(
+            package,
+            $"{problem}{Environment.NewLine}{Environment.NewLine}Open {OptionsPath} to set the folder?",
+            PackageIds.DisplayName,
+            OLEMSGICON.OLEMSGICON_QUERY,
+            OLEMSGBUTTON.OLEMSGBUTTON_YESNO,
+            OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+        if (answer == (int)VSConstants.MessageBoxResult.IDYES)
+        {
+            package.ShowOptionPage(typeof(GeneralOptionsPage));
+        }
     }
 
     /// <summary>Always a full path, so that nothing in SSMS's own folder can be picked up instead.</summary>
