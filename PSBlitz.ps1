@@ -378,8 +378,8 @@ param(
 
 ###Internal params
 #Version
-$Vers = "6.4.1"
-$VersDate = "2026-12-25"
+$Vers = "6.5.0"
+$VersDate = "2027-01-01"
 $TwoMonthsFromRelease = [datetime]::ParseExact("$VersDate", 'yyyy-MM-dd', $null).AddMonths(2)
 $NowDate = Get-Date
 #Get script path
