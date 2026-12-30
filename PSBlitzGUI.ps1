@@ -317,6 +317,10 @@ $cZip = New-Chk "Create a zip archive of the output files" 10 $y
 $tabOpts.Controls.Add($cZip)
 
 $y += 28
+$cOpenReport = New-Chk "Open the report when done" 10 $y
+$tabOpts.Controls.Add($cOpenReport)
+
+$y += 28
 $cKeepOpen = New-Chk "Keep console window open when done" 10 $y
 $cKeepOpen.Checked = $true
 $tabOpts.Controls.Add($cKeepOpen)
@@ -452,6 +456,7 @@ $PersistedControls = [ordered]@{
     Now              = $cNow
     ToHTML           = $cToHTML
     ZipOutput        = $cZip
+    OpenReport       = $cOpenReport
     KeepPSOpen       = $cKeepOpen
     BlitzWhoDelay    = $nDelay
     OutputDir        = $tOutDir
@@ -559,6 +564,7 @@ OPTIONS TAB
                          retrieved if a database is specified. Cannot be combined with In-depth check.
   - HTML output           Use when MS Office is not installed on this machine.
   - Zip archive           Packs all output files into a .zip.
+  - Open the report       Opens the HTML index page or the Excel file when PSBlitz is done.
   - Session capture interval    Seconds between session activity snapshots (default 10).
   - Output directory     Where to save the output folder (default: PSBlitz dir).
   - Skip Checks          Exclude specific diagnostic steps from the run.
@@ -679,6 +685,7 @@ $btnRun.Add_Click({
         if ($cInDepth.Checked -and -not $cNow.Checked) { [void]$cmd.Append(" -InDepth") }
         if ($cToHTML.Checked) { [void]$cmd.Append(" -ToHTML") }
         if ($cZip.Checked) { [void]$cmd.Append(" -ZipOutput") }
+        if ($cOpenReport.Checked) { [void]$cmd.Append(" -OpenReport") }
         if ($cKeepOpen.Checked) { [void]$cmd.Append(" -KeepPSOpen") }
 
         if ($nDelay.Value -ne 10) {

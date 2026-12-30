@@ -54,6 +54,12 @@ public sealed class GeneralOptionsPage : DialogPage
     }
 
     [Category("General")]
+    [DisplayName("Open quick snapshot report when done")]
+    [Description("Open the HTML index page or the Excel file once a quick snapshot finishes. The PSBlitz GUI has its own setting.")]
+    [DefaultValue(false)]
+    public bool OpenQuickSnapshotReport { get; set; }
+
+    [Category("General")]
     [DisplayName("Trust server certificate if SSMS does")]
     [Description("When SSMS trusts the server certificate for a connection, have PSBlitz trust it too and keep the connection encrypted. The certificate is then not validated.")]
     [DefaultValue(false)]

@@ -46,6 +46,9 @@ internal sealed class LaunchSettings
 
     /// <summary>Only used for <see cref="PsBlitzRun.QuickSnapshot"/>. Seconds between session captures.</summary>
     public int SnapshotInterval { get; set; } = 10;
+
+    /// <summary>Only used for <see cref="PsBlitzRun.QuickSnapshot"/>.</summary>
+    public bool OpenSnapshotReport { get; set; }
 }
 
 /// <summary>Turns a target into the PowerShell command that runs PSBlitz or its GUI.</summary>
@@ -140,6 +143,10 @@ internal static class PsBlitzCommand
             }
 
             command.Append(" -BlitzWhoDelay ").Append(settings.SnapshotInterval);
+            if (settings.OpenSnapshotReport)
+            {
+                command.Append(" -OpenReport");
+            }
         }
 
         return command.ToString();

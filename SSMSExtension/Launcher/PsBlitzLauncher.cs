@@ -41,6 +41,7 @@ internal static class PsBlitzLauncher
             SnapshotAsHtml = options.QuickSnapshotOutput == SnapshotOutput.Html,
             SnapshotFolder = options.QuickSnapshotFolder.Trim().Trim('"'),
             SnapshotInterval = options.QuickSnapshotInterval,
+            OpenSnapshotReport = options.OpenQuickSnapshotReport,
         };
 
         // Older releases either reject these parameters or, in the GUI's case, silently ignore them.
@@ -48,7 +49,9 @@ internal static class PsBlitzLauncher
         var content = File.ReadAllText(script);
         if (((target is not null || !isGui) && !Regex.IsMatch(content, requiredParameter)) ||
             (PsBlitzCommand.TrustsCertificate(target, settings) &&
-                !Regex.IsMatch(content, @"\[switch\]\s*\$TrustServerCertificate\b")))
+                !Regex.IsMatch(content, @"\[switch\]\s*\$TrustServerCertificate\b")) ||
+            (run == PsBlitzRun.QuickSnapshot && settings.OpenSnapshotReport &&
+                !Regex.IsMatch(content, @"\[switch\]\s*\$OpenReport\b")))
         {
             throw new InvalidOperationException($"This PSBlitz version is too old. Update the copy in {folder}.");
         }

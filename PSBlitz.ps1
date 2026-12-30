@@ -239,6 +239,10 @@ dark-mode.js, PSBlitzGUI.ps1, and styles.css, is held by Vlad Drumea, 2026 as de
 .PARAMETER ForceExcelApp
  Switched used to force PSBlitz to write the report using the Excel app even if the ImportExcel PS module is installed. 
 
+.PARAMETER OpenReport
+ Switch used to open the report once PSBlitz is done: the index page in the default browser for HTML output,
+ otherwise the Excel file. Off by default.
+
 .PARAMETER DebugInfo
  Switch used to get more information for debugging and troubleshooting purposes.
 
@@ -368,6 +372,7 @@ param(
 	[switch]$KeepPSOpen = $False,
 	[switch]$GUI = $False,
 	[switch]$ForceExcelApp = $False,
+	[switch]$OpenReport = $False,
 	[switch]$RetryOnTimeout = $False
 )
 
@@ -481,6 +486,7 @@ function Get-PSBlitzHelp {
 		Defaults to PSBlitz.ps1's directory if not specified or a non-existent path is provided.
 -ToHTML			- switch used output the report as HTML instead of an Excel file.
 -ZipOutput		- switch used to create a zip archive of the output files.
+-OpenReport		- switch used to open the HTML index page or the Excel file once PSBlitz is done.
 -BlitzWhoDelay	- used to specify the number of seconds between each sp_BlitzWho execution.
 		Defaults to 10 if not specified
 -CacheTop       - used to specify if more/less than the default top 10 queries should be returned 
@@ -4740,9 +4746,9 @@ $SortableTable `n $htmlTable
 		}
 		###Rename output file 
 		if (!([string]::IsNullOrEmpty($CheckDB))) {
-			$OutExcelFName = "PSBlitzOutput_$InstName_$CheckDB.xlsx"
+			$OutExcelFName = "PSBlitzOutput_${InstName}_${CheckDB}.xlsx"
 		} else {
-			$OutExcelFName = "PSBlitzOutput_$InstName.xlsx"
+			$OutExcelFName = "PSBlitzOutput_${InstName}.xlsx"
 		}
 		Rename-Item -Path $OutExcelF -NewName $OutExcelFName -Force
 	}
@@ -5180,6 +5186,16 @@ $SortableTable `n $htmlTable
 	}
 	Write-Host " "
 	Write-Host $("-" * 80)
+
+	#Only once the report is saved, closed, and zipped, since the app that opens it may lock the file
+	if ($OpenReport) {
+		$ReportName = if ($ToHTML) { $IndexFileName } else { $OutExcelFName }
+		try {
+			Invoke-Item -LiteralPath (Join-Path -Path $OutDir -ChildPath $ReportName) -ErrorAction Stop
+		} catch {
+			Write-Host " Could not open the report: $($_.Exception.Message)" -Fore Yellow
+		}
+	}
 
 	Write-PSBlitzDebug "  If you want to report an issue, please use GitHub and read this first:"
 	Write-PSBlitzDebug "      >>>>>>>  https://github.com/VladDBA/PSBlitz/issues/216 <<<<<<<"

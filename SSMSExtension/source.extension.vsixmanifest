@@ -3,7 +3,7 @@
   <Metadata>
     <!-- Id must never change after the first release: the installer uses it to find upgrades.
          Version must increase for every build handed to a user (same or lower versions are refused). -->
-    <Identity Id="PSBlitzSsms.b1c8cc94-4e71-483e-a40e-5202155ef71e" Version="1.0.7" Language="en-US" Publisher="Vlad Drumea" />
+    <Identity Id="PSBlitzSsms.b1c8cc94-4e71-483e-a40e-5202155ef71e" Version="1.0.8" Language="en-US" Publisher="Vlad Drumea" />
     <DisplayName>PSBlitz</DisplayName>
     <Description xml:space="preserve">Run PSBlitz against the server or database you&apos;re connected to in SSMS.</Description>
     <Tags>SSMS, SQL Server</Tags>

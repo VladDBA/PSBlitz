@@ -201,6 +201,7 @@ Open PSBlitzOutput.xlsx (found in PSBlitz's Resources folder) click on the first
 |`-ForceExcelApp`|Switched used to force PSBlitz to write the report using the Excel app even if the ImportExcel PS module is installed.|
 |`-GUI`|Switch used to open a GUI form to provide input parameters instead of running it from the command line.|
 |`-ZipOutput`| Switch which will tell PSBlitz.ps1 to also create a zip archive of the output files.|
+|`-OpenReport`|Switch used to open the report once PSBlitz is done: the index page in the default browser for HTML output, otherwise the Excel file. Off by default.|
 |`-BlitzWhoDelay`|Used to sepcify the number of seconds between each active session data capture. <br>Defaults to 10 if not specified, meaning that active session data will be captured every 10 seconds.|
 |`-ConnTimeout`|Can be used to increased the timeout limit in seconds for connecting to SQL Server. <br>Defaults to 45 seconds if not specified.|
 |`-MaxTimeout`|Can be used to set a higher timeout for sp_BlitzIndex and Stats and Index info retrieval. <br>Defaults to 1000 (16.6 minutes).|
