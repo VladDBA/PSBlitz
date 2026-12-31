@@ -22,7 +22,8 @@ SELECT COUNT([file_id])                                                         
        CAST((SUM([unallocated_extent_page_count]) * 1.0 / 128 ) * 100 / (SUM([total_page_count]) * 1.0 / 128 ) AS DECIMAL(15, 2))   AS [percent_free],
        CAST(SUM([internal_object_reserved_page_count]) * 1.0 / 128 AS DECIMAL(15, 2))                                               AS [internal_objects_MB],
        CAST(SUM([user_object_reserved_page_count]) * 1.0 / 128 AS DECIMAL(15, 2))                                                   AS [user_objects_MB],
-       CAST(SUM([version_store_reserved_page_count]) * 1.0 / 128 AS DECIMAL(15, 2))                                                 AS [version_store_MB]
+       CAST(SUM([version_store_reserved_page_count]) * 1.0 / 128 AS DECIMAL(15, 2))                                                 AS [version_store_MB],
+       CONVERT(VARCHAR(25), @TimeOfCheck, 121)                                                                                      AS [time_of_check]
 FROM   [tempdb].[sys].[dm_db_file_space_usage];
 
 SELECT TOP(30) [tb].[name]                                             AS [table_name],
@@ -30,8 +31,7 @@ SELECT TOP(30) [tb].[name]                                             AS [table
        CAST([pst].[used_page_count] * 1.0 / 128 AS DECIMAL(15, 2))     AS [used_space_MB],
        CAST([pst].[reserved_page_count] * 1.0 / 128 AS DECIMAL(15, 2)) AS [reserved_space_MB],
 	   CONVERT(VARCHAR(25), [tb].[create_date], 121)                   AS [created],
-	   DATEDIFF(MINUTE,[tb].[create_date],@TimeOfCheck)                AS [table_lifespan_minutes],
-	   CONVERT(VARCHAR(25), @TimeOfCheck, 121)                         AS [time_of_check]
+	   DATEDIFF(MINUTE,[tb].[create_date],@TimeOfCheck)                AS [table_lifespan_minutes]
 FROM   [tempdb].[sys].[partitions] AS [prt]
        INNER JOIN [tempdb].[sys].[dm_db_partition_stats] AS [pst]
                ON [prt].[partition_id] = [pst].[partition_id]

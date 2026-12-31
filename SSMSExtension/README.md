@@ -4,6 +4,27 @@ Run [PSBlitz](../README.md) against the server or database you're connected to i
 
 The extension only starts PSBlitz in a separate PowerShell process. All the checks are done by the PSBlitz scripts.
 
+## Install
+
+You need SSMS 22 and PSBlitz 6.5.0 or later. `PSBlitz.zip` from the [releases page](https://github.com/VladDBA/PSBlitz/releases) has both: the `PSBlitz` folder with the scripts, and inside it the `SSMSExtension` folder with the extension.
+
+1. Extract the zip to a folder you want to keep, since the extension runs the scripts from there.
+2. Close SSMS.
+3. Double-click `SSMSExtension\PSBlitzSsms.vsix` and follow the installer.
+4. Start SSMS and set **Tools > Options > PSBlitz > General > PSBlitz folder** to the extracted `PSBlitz` folder, the one that contains `PSBlitz.ps1`. If the folder isn't set or doesn't contain the script, running a PSBlitz menu item offers to open that page.
+
+To update, double-click the newer `.vsix`.
+
+You can also install from a PowerShell prompt in the `SSMSExtension` folder:
+
+```powershell
+.\install.ps1              # install
+.\install.ps1 -Reinstall   # install the same or a lower version than the installed one
+.\install.ps1 -Uninstall   # remove the extension
+```
+
+PSBlitz runs with PowerShell 7 if it's installed in its default location, otherwise with Windows PowerShell. To use a different one, set **PowerShell executable** to its full path.
+
 ## Using it
 
 | Where | Menu items | What gets checked |
@@ -33,40 +54,6 @@ The extension never reads or passes passwords or access tokens.
 - Connections using **Strict** encryption are not supported by PSBlitz.
 - Azure SQL DB is checked one database at a time, so run it from a user database.
 
-## Requirements
-
-- SSMS 22
-- A copy of PSBlitz that includes this extension's support in `PSBlitzGUI.ps1`
-- .NET SDK 8 or later, to build
-
-## Build
-
-```powershell
-.\build.ps1
-```
-
-The package is written to `bin\Release\net48\PSBlitzSsms.vsix`.
-
-## Install
-
-Close SSMS, then either double-click the `.vsix` file or run:
-
-```powershell
-.\install.ps1              # install the Release build
-.\install.ps1 -Reinstall   # replace an installed build of the same version
-.\install.ps1 -Uninstall   # remove the extension
-```
-
-Start SSMS and set **Tools > Options > PSBlitz > General > PSBlitz folder** to the folder that contains `PSBlitz.ps1`. If the folder isn't set or doesn't contain the script, running a PSBlitz menu item offers to open that page.
-
-PSBlitz runs with PowerShell 7 if it's installed in its default location, otherwise with Windows PowerShell. To use a different one, set **PowerShell executable** to its full path.
-
-## Releasing a new version
-
-Increase `Version` on the `Identity` element in `source.extension.vsixmanifest`. It is the only
-place the version is stored, and the installer will not replace an installed copy with the same
-or a lower version.
-
 ## Troubleshooting
 
 - Messages from the extension appear in **View > Output**, in the **PSBlitz** pane.
@@ -76,3 +63,18 @@ or a lower version.
 
 Third-party SSMS extensions are not officially supported by Microsoft, and SSMS updates can
 change the internal APIs this extension uses.
+
+## Building from source
+
+This needs SSMS 22 and the .NET SDK 8 or later.
+
+```powershell
+.\build.ps1
+.\install.ps1 -Reinstall
+```
+
+The package is written to `bin\Release\net48\PSBlitzSsms.vsix`, which is what `install.ps1` installs when run from the repository.
+
+To release a new version, increase `Version` on the `Identity` element in `source.extension.vsixmanifest`. It is the only
+place the version is stored, and the installer will not replace an installed copy with the same
+or a lower version.

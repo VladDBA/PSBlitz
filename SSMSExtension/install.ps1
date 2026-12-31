@@ -1,18 +1,19 @@
 <#
 .SYNOPSIS
-    Installs the built extension into SSMS, or removes it, using the VSIX installer that
+    Installs the extension into SSMS, or removes it, using the VSIX installer that
     ships with SSMS.
 .DESCRIPTION
+    Works both in a release download, where PSBlitzSsms.vsix is next to this script, and in
+    the repository, where the build output is installed.
     SSMS must be closed: it reads its extensions at startup, and the installer waits for
     running instances to exit. The installer refuses a version that is the same as or lower
-    than the installed one, so increase Version in source.extension.vsixmanifest for every
-    build you want to install over an existing one (or use -Reinstall).
+    than the installed one, so use -Reinstall to install such a version.
 .PARAMETER Configuration
-    Which build output to install.
+    Which build output to install. Only used in the repository.
 .PARAMETER Uninstall
     Remove the extension instead of installing it.
 .PARAMETER Reinstall
-    Uninstall first, then install. Lets you install the same version again.
+    Uninstall first, then install. Lets you install the same or a lower version.
 .PARAMETER SsmsIdeDir
     Common7\IDE folder of the SSMS install, when it is not in the default location.
 #>
@@ -36,8 +37,21 @@ if (Get-Process -Name 'SSMS' -ErrorAction SilentlyContinue) {
     throw 'SSMS is running. Close every SSMS window and run this script again.'
 }
 
-[xml]$manifest = Get-Content (Join-Path $PSScriptRoot 'source.extension.vsixmanifest')
-$extensionId = $manifest.PackageManifest.Metadata.Identity.Id
+#Must match the Identity Id in source.extension.vsixmanifest, which never changes
+$extensionId = "PSBlitzSsms.b1c8cc94-4e71-483e-a40e-5202155ef71e"
+
+#Only the repository has the project file
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "PSBlitzSsms.csproj")) {
+    $vsix = Join-Path $PSScriptRoot "bin\$Configuration\net48\PSBlitzSsms.vsix"
+    $missingVsix = "No VSIX at $vsix. Run .\build.ps1 -Configuration $Configuration first."
+} else {
+    $vsix = Join-Path $PSScriptRoot "PSBlitzSsms.vsix"
+    $missingVsix = "PSBlitzSsms.vsix was not found next to this script."
+}
+#Checked before anything is uninstalled
+if (-not $Uninstall -and -not (Test-Path -LiteralPath $vsix)) {
+    throw $missingVsix
+}
 
 function Invoke-Installer([string[]]$Arguments, [string]$Action) {
     $process = Start-Process -FilePath $installer -ArgumentList $Arguments -Wait -PassThru
@@ -59,11 +73,11 @@ if ($Uninstall -or $Reinstall) {
     if ($Uninstall) { return }
 }
 
-$vsix = Join-Path $PSScriptRoot "bin\$Configuration\net48\PSBlitzSsms.vsix"
-if (-not (Test-Path $vsix)) {
-    throw "No VSIX at $vsix. Run .\build.ps1 -Configuration $Configuration first."
-}
-
 Write-Host "Installing $vsix"
 Invoke-Installer @('/quiet', "`"$vsix`"") 'Install'
 Write-Host 'Installed. Start SSMS and look for the extension under the Tools menu.'
+
+$psblitzFolder = Split-Path -Parent $PSScriptRoot
+if (Test-Path -LiteralPath (Join-Path $psblitzFolder "PSBlitz.ps1")) {
+    Write-Host "Set Tools > Options > PSBlitz > General > PSBlitz folder to: $psblitzFolder"
+}
